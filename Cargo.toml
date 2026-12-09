@@ -1,0 +1,24 @@
+[workspace]
+members = [
+    "crates/gately-core",
+    "crates/gately-module",
+    "crates/gately-i18n",
+    "crates/gately-http",
+    "crates/gately-fwopen",
+    "crates/gately-registry",
+]
+resolver = "2"
+
+[package]
+name = "gately"
+version = "0.7.6-dev"
+edition = "2021"
+description = "Rust reimplementation of Gately"
+license = "Apache-2.0"
+
+[[bin]]
+name = "gately"
+path = "src/main.rs"
+
+[dependencies]
+gately-registry = { path = "crates/gately-registry" }

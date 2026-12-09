@@ -1,0 +1,10 @@
+/target/
+**/target/
+/.cargo/
+/.rustup/
+/rustup-init.exe
+/data/
+*.log
+.tmp-*
+.DS_Store
+Thumbs.db
