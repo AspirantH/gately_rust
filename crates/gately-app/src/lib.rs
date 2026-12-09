@@ -9,6 +9,7 @@ use gately_module::{Env, Module, Runtime};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +351,58 @@ pub fn validate_disabled(
     Ok(())
 }
 
+/// 生成 `uci set/delete gately.main.safe_path` 的参数，保持 Go 版写法。
+pub fn uci_safe_path_args(safe_path: &str) -> Vec<String> {
+    if safe_path.is_empty() {
+        vec!["-q".into(), "delete".into(), "gately.main.safe_path".into()]
+    } else {
+        vec![
+            "-q".into(),
+            "set".into(),
+            format!("gately.main.safe_path={safe_path}"),
+        ]
+    }
+}
+
+/// 在 OpenWrt 上把安全入口回写到 UCI；非 Linux、缺少 `uci` 或缺少配置文件时静默跳过。
+pub fn sync_uci_safe_path(safe_path: &str) -> Result<bool, AppError> {
+    if cfg!(not(target_os = "linux")) || !Path::new("/etc/config/gately").exists() {
+        return Ok(false);
+    }
+    let Some(uci) = find_in_path("uci") else {
+        return Ok(false);
+    };
+    let args = uci_safe_path_args(safe_path);
+    let status = Command::new(&uci)
+        .args(&args)
+        .output()
+        .map_err(|err| AppError(err.to_string()))?;
+    if !status.status.success() {
+        return Err(AppError(format!(
+            "uci 写入 safe_path 失败: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        )));
+    }
+    let commit = Command::new(uci)
+        .args(["commit", "gately"])
+        .output()
+        .map_err(|err| AppError(err.to_string()))?;
+    if !commit.status.success() {
+        return Err(AppError(format!(
+            "uci commit 失败: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        )));
+    }
+    Ok(true)
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{resolve_enabled, validate_disabled, App, Options, RouteStatus};
@@ -413,6 +466,18 @@ mod tests {
         fn routes(&self) -> Vec<Route> {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn uci_arguments_follow_openwrt_contract() {
+        assert_eq!(
+            super::uci_safe_path_args("/secret"),
+            vec!["-q", "set", "gately.main.safe_path=/secret"]
+        );
+        assert_eq!(
+            super::uci_safe_path_args(""),
+            vec!["-q", "delete", "gately.main.safe_path"]
+        );
     }
 
     fn requires_webservice() -> HashMap<String, Vec<String>> {
