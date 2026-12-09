@@ -17,6 +17,7 @@ members = [
     "crates/gately-http",
     "crates/gately-fwopen",
     "crates/gately-registry",
+    "crates/gately-app",
 ]
 resolver = "2"
 
@@ -32,4 +33,5 @@ name = "gately"
 path = "src/main.rs"
 
 [dependencies]
+gately-app = { path = "crates/gately-app" }
 gately-registry = { path = "crates/gately-registry" }

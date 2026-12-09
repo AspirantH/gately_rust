@@ -1,7 +1,19 @@
-use gately_module::Info;
+//! Go 版 `internal/modules/registry` 的 Rust 对应物。
+//!
+//! `Cargo.toml` 中的 `no_<module>` feature 对应 Go 的 `//go:build !no_<module>` build tag。
+//! 默认构建包含全部 28 个模块，顺序与 `contracts/modules.json` 一致。
 
+use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+#[cfg(all(feature = "no_storage", not(feature = "no_backup")))]
+compile_error!("backup 依赖 storage：请同时启用 no_backup，或保留 storage 模块");
+
+/// 不参与条件编译的核心模块。
 pub const CORE_MODULES: &[&str] = &["portforward", "ssl", "webservice"];
 
+/// 全部模块（含未编译模块）的唯一显示顺序表。
 pub const MODULE_IDS: &[&str] = &[
     "portforward",
     "protoroute",
@@ -34,7 +46,21 @@ pub const MODULE_IDS: &[&str] = &[
 ];
 
 pub fn catalog() -> impl Iterator<Item = Info> {
-    MODULE_IDS.iter().map(|id| Info { id, title: id })
+    MODULE_IDS.iter().map(|id| Info::new(id, id))
+}
+
+pub fn title_of(id: &str) -> &'static str {
+    match MODULE_IDS.iter().find(|item| **item == id) {
+        Some(id) => id,
+        None => "",
+    }
+}
+
+pub fn order(id: &str) -> usize {
+    MODULE_IDS
+        .iter()
+        .position(|item| *item == id)
+        .unwrap_or(usize::MAX)
 }
 
 pub fn requires(id: &str) -> &'static [&'static str] {
@@ -46,19 +72,343 @@ pub fn requires(id: &str) -> &'static [&'static str] {
 }
 
 #[cfg(test)]
+fn is_built(id: &str) -> bool {
+    match id {
+        "portforward" | "ssl" | "webservice" => true,
+        "protoroute" => !cfg!(feature = "no_protoroute"),
+        "ddns" => !cfg!(feature = "no_ddns"),
+        "stun" => !cfg!(feature = "no_stun"),
+        "tailscale" => !cfg!(feature = "no_tailscale"),
+        "netbird" => !cfg!(feature = "no_netbird"),
+        "easytier" => !cfg!(feature = "no_easytier"),
+        "frp" => !cfg!(feature = "no_frp"),
+        "cloudflared" => !cfg!(feature = "no_cloudflared"),
+        "waf" => !cfg!(feature = "no_waf"),
+        "guard" => !cfg!(feature = "no_guard"),
+        "knock" => !cfg!(feature = "no_knock"),
+        "wol" => !cfg!(feature = "no_wol"),
+        "webterminal" => !cfg!(feature = "no_webterminal"),
+        "cron" => !cfg!(feature = "no_cron"),
+        "docker" => !cfg!(feature = "no_docker"),
+        "webdav" => !cfg!(feature = "no_webdav"),
+        "ftp" => !cfg!(feature = "no_ftp"),
+        "smb" => !cfg!(feature = "no_smb"),
+        "filebrowser" => !cfg!(feature = "no_filebrowser"),
+        "storage" => !cfg!(feature = "no_storage"),
+        "notify" => !cfg!(feature = "no_notify"),
+        "ntfy" => !cfg!(feature = "no_ntfy"),
+        "perf" => !cfg!(feature = "no_perf"),
+        "nettools" => !cfg!(feature = "no_nettools"),
+        "backup" => !cfg!(feature = "no_backup"),
+        _ => false,
+    }
+}
+
+/// 模块装配过程中共享的能力表，对应 Go 的 `wiring`。
+#[derive(Debug, Clone, Default)]
+pub struct Wiring {
+    pub config_dir: PathBuf,
+    capabilities: HashSet<&'static str>,
+}
+
+impl Wiring {
+    fn new(config_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            capabilities: HashSet::new(),
+        }
+    }
+
+    fn prepare(&mut self, capability: &'static str) {
+        self.capabilities.insert(capability);
+    }
+
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.contains(capability)
+    }
+}
+
+type CreateFn = fn(&Wiring, &'static str) -> Box<dyn Module>;
+
+/// 一个模块的注册信息：先按 `order` 排序，再执行 `prepare`，最后执行 `create`。
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub id: &'static str,
+    pub order: usize,
+    pub requires: &'static [&'static str],
+    prepare_capability: Option<&'static str>,
+    create: CreateFn,
+}
+
+impl Part {
+    pub fn new(id: &'static str, create: CreateFn) -> Self {
+        Self {
+            id,
+            order: order(id),
+            requires: requires(id),
+            prepare_capability: None,
+            create,
+        }
+    }
+
+    pub fn with_capability(mut self, capability: &'static str) -> Self {
+        self.prepare_capability = Some(capability);
+        self
+    }
+}
+
+macro_rules! part {
+    ($id:expr) => {
+        Part::new($id, placeholder_module)
+    };
+    ($id:expr, $capability:expr) => {
+        Part::new($id, placeholder_module).with_capability($capability)
+    };
+}
+
+fn default_parts() -> Vec<Part> {
+    let mut parts = vec![part!("portforward")];
+    #[cfg(not(feature = "no_protoroute"))]
+    parts.push(part!("protoroute"));
+    #[cfg(not(feature = "no_ddns"))]
+    parts.push(part!("ddns"));
+    #[cfg(not(feature = "no_stun"))]
+    parts.push(part!("stun"));
+    #[cfg(not(feature = "no_tailscale"))]
+    parts.push(part!("tailscale"));
+    #[cfg(not(feature = "no_netbird"))]
+    parts.push(part!("netbird"));
+    #[cfg(not(feature = "no_easytier"))]
+    parts.push(part!("easytier"));
+    #[cfg(not(feature = "no_frp"))]
+    parts.push(part!("frp"));
+    #[cfg(not(feature = "no_cloudflared"))]
+    parts.push(part!("cloudflared"));
+    parts.push(part!("ssl", "certs"));
+    #[cfg(not(feature = "no_waf"))]
+    parts.push(part!("waf", "waf"));
+    parts.push(part!("webservice", "web"));
+    #[cfg(not(feature = "no_guard"))]
+    parts.push(part!("guard"));
+    #[cfg(not(feature = "no_knock"))]
+    parts.push(part!("knock"));
+    #[cfg(not(feature = "no_wol"))]
+    parts.push(part!("wol"));
+    #[cfg(not(feature = "no_webterminal"))]
+    parts.push(part!("webterminal"));
+    #[cfg(not(feature = "no_cron"))]
+    parts.push(part!("cron"));
+    #[cfg(not(feature = "no_docker"))]
+    parts.push(part!("docker"));
+    #[cfg(not(feature = "no_webdav"))]
+    parts.push(part!("webdav"));
+    #[cfg(not(feature = "no_ftp"))]
+    parts.push(part!("ftp"));
+    #[cfg(not(feature = "no_smb"))]
+    parts.push(part!("smb"));
+    #[cfg(not(feature = "no_filebrowser"))]
+    parts.push(part!("filebrowser"));
+    #[cfg(not(feature = "no_storage"))]
+    parts.push(part!("storage", "storage"));
+    #[cfg(not(feature = "no_notify"))]
+    parts.push(part!("notify", "notifier"));
+    #[cfg(not(feature = "no_ntfy"))]
+    parts.push(part!("ntfy"));
+    #[cfg(not(feature = "no_perf"))]
+    parts.push(part!("perf"));
+    #[cfg(not(feature = "no_nettools"))]
+    parts.push(part!("nettools"));
+    #[cfg(not(feature = "no_backup"))]
+    parts.push(part!("backup"));
+    parts
+}
+
+/// 注册表：保存已编译模块的注册信息，装配时执行两阶段 `prepare` / `create`。
+pub struct Registry {
+    parts: Vec<Part>,
+    wiring: Wiring,
+}
+
+impl Registry {
+    pub fn new(config_dir: impl Into<PathBuf>) -> Self {
+        Self::from_parts(default_parts(), config_dir)
+    }
+
+    pub fn from_parts(parts: Vec<Part>, config_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            parts,
+            wiring: Wiring::new(config_dir.into()),
+        }
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    fn sorted_parts(&self) -> Vec<Part> {
+        let mut parts = self.parts.clone();
+        parts.sort_by_key(|part| part.order);
+        parts
+    }
+
+    pub fn built(&self) -> Vec<&'static str> {
+        self.sorted_parts()
+            .into_iter()
+            .map(|part| part.id)
+            .collect()
+    }
+
+    pub fn absent(&self) -> Vec<Info> {
+        let built: HashSet<&str> = self.parts.iter().map(|part| part.id).collect();
+        MODULE_IDS
+            .iter()
+            .filter(|id| !built.contains(**id))
+            .map(|id| Info::new(id, id))
+            .collect()
+    }
+
+    /// 只保留已编译依赖的模块需求表，对应 Go 的 `Requires()`。
+    pub fn requires(&self) -> HashMap<&'static str, Vec<&'static str>> {
+        let built: HashSet<&str> = self.parts.iter().map(|part| part.id).collect();
+        self.parts
+            .iter()
+            .filter_map(|part| {
+                let deps: Vec<&'static str> = requires(part.id)
+                    .iter()
+                    .copied()
+                    .filter(|dep| built.contains(dep))
+                    .collect();
+                (!deps.is_empty()).then_some((part.id, deps))
+            })
+            .collect()
+    }
+
+    /// 先执行全部 `prepare`，再按 `order` 创建模块。
+    pub fn build(&self) -> Vec<Box<dyn Module>> {
+        let mut wiring = self.wiring.clone();
+        for part in &self.parts {
+            if let Some(capability) = part.prepare_capability {
+                wiring.prepare(capability);
+            }
+        }
+        self.sorted_parts()
+            .into_iter()
+            .map(|part| (part.create)(&wiring, part.id))
+            .collect()
+    }
+}
+
+struct PlaceholderModule {
+    info: Info,
+    config_dir: PathBuf,
+    initialized: bool,
+    started: bool,
+    stopped: bool,
+}
+
+impl PlaceholderModule {
+    fn new(id: &'static str, config_dir: PathBuf) -> Self {
+        Self {
+            info: Info::new(id, id),
+            config_dir,
+            initialized: false,
+            started: false,
+            stopped: false,
+        }
+    }
+}
+
+impl Module for PlaceholderModule {
+    fn id(&self) -> &'static str {
+        self.info.id
+    }
+
+    fn title(&self) -> &'static str {
+        self.info.title
+    }
+
+    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
+        self.config_dir = env.config_dir.clone();
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
+        if runtime.is_cancelled() {
+            return Err(ModuleError("runtime cancelled".into()));
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), ModuleError> {
+        self.stopped = true;
+        Ok(())
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        vec![Route::new("GET", format!("/api/{}/", self.info.id))]
+    }
+}
+
+fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
+    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone()))
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{catalog, requires, CORE_MODULES, MODULE_IDS};
+    use super::{catalog, is_built, order, requires, Registry, CORE_MODULES, MODULE_IDS};
 
     #[test]
     fn catalog_matches_contract_count() {
         assert_eq!(catalog().count(), 28);
         assert_eq!(MODULE_IDS.len(), 28);
+        assert_eq!(order("backup"), 27);
     }
 
     #[test]
     fn core_and_dependencies_match_go() {
         assert_eq!(CORE_MODULES, &["portforward", "ssl", "webservice"]);
         assert_eq!(requires("webservice"), &["ssl", "waf"]);
+        assert_eq!(requires("ftp"), &["ssl"]);
         assert_eq!(requires("backup"), &[] as &[&str]);
+    }
+
+    #[test]
+    fn default_registry_builds_in_catalog_order() {
+        let registry = Registry::new(".");
+        assert_eq!(registry.built(), MODULE_IDS);
+        assert!(registry.absent().is_empty());
+        let modules = registry.build();
+        assert_eq!(modules.len(), MODULE_IDS.len());
+        for (module, expected) in modules.iter().zip(MODULE_IDS.iter()) {
+            assert_eq!(module.id(), *expected);
+        }
+    }
+
+    #[test]
+    fn requires_only_keeps_compiled_dependencies() {
+        let registry = Registry::new(".");
+        let deps = registry.requires();
+        #[cfg(not(feature = "no_waf"))]
+        assert_eq!(
+            deps.get("webservice").map(Vec::as_slice),
+            Some(&["ssl", "waf"][..])
+        );
+        #[cfg(feature = "no_waf")]
+        assert_eq!(
+            deps.get("webservice").map(Vec::as_slice),
+            Some(&["ssl"][..])
+        );
+    }
+
+    #[test]
+    fn absent_modules_report_catalog_entries() {
+        let registry = Registry::new(".");
+        #[cfg(not(feature = "no_waf"))]
+        assert!(registry.absent().is_empty());
+        #[cfg(feature = "no_waf")]
+        assert!(registry.absent().iter().any(|info| info.id == "waf"));
+        assert!(is_built("portforward"));
     }
 }

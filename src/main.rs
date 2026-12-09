@@ -1,4 +1,5 @@
-use gately_registry::{catalog, requires};
+use gately_app::Options;
+use gately_registry::{catalog, requires, Registry};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -13,7 +14,16 @@ fn main() {
             }
         }
         Some("serve") | None => {
-            println!("gately-rust skeleton: server not implemented yet");
+            let registry = Registry::new("data");
+            let mut opts = Options::new("data");
+            opts.modules = registry.build();
+            match gately_app::App::new(opts) {
+                Ok(app) => println!(
+                    "gately-rust skeleton: {} modules registered, HTTP server not implemented yet",
+                    app.modules().len()
+                ),
+                Err(err) => eprintln!("configuration error: {err}"),
+            }
         }
         Some(other) => eprintln!("unknown command: {}", other),
     }

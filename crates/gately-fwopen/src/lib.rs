@@ -2913,10 +2913,11 @@ mod tests {
             Port::iface("bad iface"),
         ]);
         assert_eq!(ports.len(), 2);
-        assert_eq!(ports[0].proto, "tcp");
-        assert_eq!(ports[0].port, 443);
-        assert_eq!(ports[1].iface, "tun0");
-        assert!(ports[1].family.is_empty());
+        let tcp = ports.iter().find(|port| port.proto == "tcp").unwrap();
+        assert_eq!(tcp.port, 443);
+        let iface = ports.iter().find(|port| !port.iface.is_empty()).unwrap();
+        assert_eq!(iface.iface, "tun0");
+        assert!(iface.family.is_empty());
     }
 
     #[test]
@@ -2930,7 +2931,8 @@ mod tests {
 
     #[test]
     fn manager_adds_restores_and_removes_rules() {
-        let fw4 = Target::nft("inet", "fw4", "input", "input", "accept");
+        let mut fw4 = Target::nft("inet", "fw4", "input", "input", "accept");
+        fw4.busy = true;
         let idle = Target::nft("ip", "other", "input", "input", "accept");
         let rules: Rules = Arc::new(Mutex::new(HashMap::new()));
         rules.lock().unwrap().insert(
@@ -2990,8 +2992,10 @@ mod tests {
         assert!(ok);
         assert!(status.contains("无需放行"));
 
+        let mut ipt = Target::iptables("INPUT");
+        ipt.policy = "drop".into();
         let backend = RecordingBackend {
-            chains: vec![Target::iptables("INPUT")],
+            chains: vec![ipt],
             rules: Arc::new(Mutex::new(HashMap::new())),
             add_err: Some("boom".into()),
             next: 0,
@@ -3005,7 +3009,8 @@ mod tests {
 
     #[test]
     fn group_want_and_clear_all() {
-        let fw4 = Target::nft("inet", "fw4", "input", "input", "accept");
+        let mut fw4 = Target::nft("inet", "fw4", "input", "input", "accept");
+        fw4.busy = true;
         let backend = RecordingBackend {
             chains: vec![fw4.clone()],
             rules: Arc::new(Mutex::new(HashMap::new())),

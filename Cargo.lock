@@ -6,12 +6,22 @@ version = 4
 name = "gately"
 version = "0.7.6-dev"
 dependencies = [
+ "gately-app",
  "gately-registry",
 ]
 
 [[package]]
 name = "gately-apitoken"
 version = "0.1.0"
+
+[[package]]
+name = "gately-app"
+version = "0.1.0"
+dependencies = [
+ "gately-core",
+ "gately-logbuf",
+ "gately-module",
+]
 
 [[package]]
 name = "gately-applyhold"
@@ -68,6 +78,9 @@ version = "0.1.0"
 [[package]]
 name = "gately-module"
 version = "0.1.0"
+dependencies = [
+ "gately-logbuf",
+]
 
 [[package]]
 name = "gately-openports"
