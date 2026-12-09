@@ -44,6 +44,9 @@ version = "0.1.0"
 [[package]]
 name = "gately-fwopen"
 version = "0.1.0"
+dependencies = [
+ "gately-logbuf",
+]
 
 [[package]]
 name = "gately-http"
