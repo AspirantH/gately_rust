@@ -1,5 +1,16 @@
 [workspace]
 members = [
+    "crates/gately-config",
+    "crates/gately-logbuf",
+    "crates/gately-proc",
+    "crates/gately-events",
+    "crates/gately-openports",
+    "crates/gately-applyhold",
+    "crates/gately-outbound",
+    "crates/gately-binstall",
+    "crates/gately-apitoken",
+    "crates/gately-auth",
+    "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
     "crates/gately-i18n",

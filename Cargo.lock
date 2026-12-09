@@ -10,7 +10,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-apitoken"
+version = "0.1.0"
+
+[[package]]
+name = "gately-applyhold"
+version = "0.1.0"
+
+[[package]]
+name = "gately-auth"
+version = "0.1.0"
+
+[[package]]
+name = "gately-binstall"
+version = "0.1.0"
+
+[[package]]
+name = "gately-config"
+version = "0.1.0"
+
+[[package]]
 name = "gately-core"
+version = "0.1.0"
+
+[[package]]
+name = "gately-crud"
+version = "0.1.0"
+
+[[package]]
+name = "gately-events"
 version = "0.1.0"
 
 [[package]]
@@ -31,7 +59,23 @@ name = "gately-i18n"
 version = "0.1.0"
 
 [[package]]
+name = "gately-logbuf"
+version = "0.1.0"
+
+[[package]]
 name = "gately-module"
+version = "0.1.0"
+
+[[package]]
+name = "gately-openports"
+version = "0.1.0"
+
+[[package]]
+name = "gately-outbound"
+version = "0.1.0"
+
+[[package]]
+name = "gately-proc"
 version = "0.1.0"
 
 [[package]]
