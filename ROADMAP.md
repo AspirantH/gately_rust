@@ -11,20 +11,21 @@
 
 ## 阶段 1：基础设施 crate
 
-- `gately-config`：原子写、0600/0700、历史快照、模块配置文件名校验。
-- `gately-logbuf`：环形日志、按模块日志、落盘与回显。
-- `gately-proc`：外部程序解析、Supervisor、demo 模式短路。
-- `gately-crud`：统一规则列表 REST 接口、密钥保留、批量启停。
-- `gately-fwopen`：nft/iptables/firewalld 三组后端、30 秒对账、冲突 cleanup。
-- `gately-openports`、`gately-events`、`gately-applyhold`、`gately-outbound`。
-- `gately-binstall`：GitHub 下载、SHA-256 校验、版本回滚。
+- [x] `gately-config`：原子写、0600/0700、历史快照、模块配置文件名校验。
+- [x] `gately-logbuf`：环形日志、按模块日志、落盘与回显。
+- [x] `gately-proc`：外部程序解析、Supervisor、demo 模式短路。
+- [x] `gately-crud`：统一规则列表 REST 接口、密钥保留、批量启停。
+- [x] `gately-fwopen`：nft/iptables/firewalld 三组后端、30 秒对账、冲突 cleanup。
+- [x] `gately-openports`、`gately-events`、`gately-applyhold`、`gately-outbound`。
+- [x] `gately-binstall`：GitHub 下载、SHA-256 校验、版本回滚。
 
 ## 阶段 2：app / registry 骨架
 
-- 两阶段 `prepare`/`create` 装配，cargo feature 对应 Go build tag。
-- 依赖闭包、disabled 403 / absent 404 行为。
-- 全局设置、账号、会话令牌、API token、审计、安全入口、确认回滚。
-- HTTP 中间件顺序与 OpenAPI 文档生成。
+- [x] 两阶段 `prepare`/`create` 装配，cargo feature 对应 Go build tag。
+- [x] 依赖闭包、disabled 403 / absent 404 行为。
+- [x] 全局设置、`GitHubToken` provider 与模块生命周期。
+- [ ] 账号、会话令牌、API token、审计、安全入口 Cookie、确认回滚。
+- [ ] HTTP 中间件顺序与 OpenAPI 文档生成。
 
 ## 阶段 3：无强外部依赖模块
 

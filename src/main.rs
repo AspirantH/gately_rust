@@ -1,9 +1,61 @@
 use gately_app::Options;
 use gately_registry::{catalog, requires, Registry};
+use std::env;
+
+#[derive(Debug, Default)]
+struct Cli {
+    command: Option<String>,
+    config_dir: Option<String>,
+    listen: Option<String>,
+    safe_path: Option<String>,
+    demo: bool,
+    api_docs: bool,
+}
+
+fn parse_args(args: &[String]) -> Cli {
+    let mut cli = Cli::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-c" => {
+                if let Some(value) = args.get(index + 1) {
+                    cli.config_dir = Some(value.clone());
+                    index += 1;
+                }
+            }
+            "-listen" => {
+                if let Some(value) = args.get(index + 1) {
+                    cli.listen = Some(value.clone());
+                    index += 1;
+                }
+            }
+            "-safe-path" => {
+                if let Some(value) = args.get(index + 1) {
+                    cli.safe_path = Some(value.clone());
+                    index += 1;
+                }
+            }
+            "-demo" => cli.demo = true,
+            "-api-docs" => cli.api_docs = true,
+            "-version" => cli.command = Some("version".into()),
+            "-modules" => cli.command = Some("modules".into()),
+            "version" | "modules" | "serve" => {
+                cli.command = Some(args[index].clone());
+            }
+            other => eprintln!("unknown argument: {other}"),
+        }
+        index += 1;
+    }
+    cli
+}
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cli = parse_args(&args);
+    if cli.demo {
+        env::set_var("GATELY_DEMO", "1");
+    }
+    match cli.command.as_deref() {
         Some("version") => println!("gately-rust {}", env!("CARGO_PKG_VERSION")),
         Some("modules") => {
             for module in catalog() {
@@ -14,17 +66,50 @@ fn main() {
             }
         }
         Some("serve") | None => {
-            let registry = Registry::new("data");
-            let mut opts = Options::new("data");
+            let config_dir = cli
+                .config_dir
+                .unwrap_or_else(|| env::var("GATELY_CONFIG_DIR").unwrap_or_else(|_| "data".into()));
+            let registry = Registry::new(&config_dir);
+            let mut opts = Options::new(&config_dir);
+            opts.listen = cli.listen;
+            opts.safe_path = cli.safe_path;
             opts.modules = registry.build();
             match gately_app::App::new(opts) {
-                Ok(app) => println!(
-                    "gately-rust skeleton: {} modules registered, HTTP server not implemented yet",
-                    app.modules().len()
-                ),
+                Ok(app) => {
+                    if cli.api_docs {
+                        println!("gately-rust api docs generation not implemented yet");
+                    }
+                    println!(
+                        "gately-rust skeleton: {} modules registered, HTTP server not implemented yet",
+                        app.modules().len()
+                    );
+                }
                 Err(err) => eprintln!("configuration error: {err}"),
             }
         }
-        Some(other) => eprintln!("unknown command: {}", other),
+        Some(other) => eprintln!("unknown command: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    #[test]
+    fn parses_openwrt_init_arguments() {
+        let args = vec![
+            "-c".into(),
+            "/etc/gately".into(),
+            "-listen".into(),
+            ":16681".into(),
+            "-safe-path".into(),
+            "/entry".into(),
+            "-demo".into(),
+        ];
+        let cli = parse_args(&args);
+        assert_eq!(cli.config_dir.as_deref(), Some("/etc/gately"));
+        assert_eq!(cli.listen.as_deref(), Some(":16681"));
+        assert_eq!(cli.safe_path.as_deref(), Some("/entry"));
+        assert!(cli.demo);
     }
 }
