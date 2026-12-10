@@ -550,6 +550,14 @@ impl JailRunner {
         }
     }
 
+    /// 处理一行日志；命中过滤规则时计数。
+    pub fn line(&self, text: &str) {
+        let Some(addr) = self.matches_line(text) else {
+            return;
+        };
+        self.record(addr, &|| text.to_owned());
+    }
+
     /// 记录一次命中；`line` 只在触发封禁时调用。
     pub fn record(&self, addr: IpAddr, line: &dyn Fn() -> String) {
         self.stats.matches.fetch_add(1, Ordering::Relaxed);
@@ -914,6 +922,27 @@ impl Module {
         }
     }
 
+    /// 把一行日志交给指定规则；事件、Web 与 TLS 规则不参与日志计数。
+    pub fn on_log_line(&self, key: &str, line: &str) {
+        let runners: Vec<Arc<JailRunner>> = {
+            let state = self.state.lock().unwrap();
+            state
+                .config
+                .iter()
+                .filter(|jail| jail.key == key)
+                .filter(|jail| {
+                    !matches!(jail.source.as_str(), SOURCE_EVENT | SOURCE_WEB | SOURCE_TLS)
+                })
+                .filter_map(|jail| state.runners.get(&jail.key))
+                .filter(|entry| entry.runner.active())
+                .map(|entry| Arc::clone(&entry.runner))
+                .collect()
+        };
+        for runner in runners {
+            runner.line(line);
+        }
+    }
+
     /// 处理内部事件中的来源地址。
     pub fn on_event(&self, event: Event) {
         let Some(ip) = event.fields.get("ip").and_then(|value| parse_addr(value)) else {
@@ -1079,6 +1108,7 @@ impl ModuleTrait for GuardModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gately_guardrules::SOURCE_FILE;
     use gately_webprobe::{
         report, report_tls, tls_enabled, TLS_ALERT, TLS_EOF, TLS_NO_CERT, TLS_PROTOCOL, TLS_RESET,
     };
@@ -1532,5 +1562,52 @@ mod tests {
         assert!(module.remove_ban("2001:db8::1"));
         assert!(!store.banned(addr("2001:db8::1")));
         assert!(!module.remove_ban("2001:db8::1"));
+    }
+
+    #[test]
+    fn log_lines_count_and_ban() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let store = Arc::new(Store::new());
+        let module = Module::new(Arc::clone(&store));
+        module.start();
+
+        let mut jail = Jail {
+            key: "l1".to_owned(),
+            name: "ssh".to_owned(),
+            enable: true,
+            source: SOURCE_FILE.to_owned(),
+            target: "/var/log/auth.log".to_owned(),
+            filter: "from <HOST> port".to_owned(),
+            max_retry: 3,
+            find_time: 60,
+            ..Jail::default()
+        };
+        jail.validate().unwrap();
+        module.upsert_jail(jail.clone());
+
+        let line = |ip: &str| format!("auth failure from {ip} port 22");
+        for _ in 0..5 {
+            module.on_log_line("l1", &line("192.168.1.5"));
+        }
+        assert!(!store.banned(addr("192.168.1.5")));
+        module.on_log_line("other", &line("203.0.113.5"));
+        assert!(!store.banned(addr("203.0.113.5")));
+        module.on_log_line("l1", &line("203.0.113.5"));
+        module.on_log_line("l1", &line("203.0.113.5"));
+        assert!(!store.banned(addr("203.0.113.5")));
+        module.on_log_line("l1", &line("203.0.113.5"));
+        let ban = store.get("203.0.113.5").unwrap();
+        assert_eq!(ban.source, format!("{SOURCE_JAIL_PREFIX}l1"));
+        assert!(ban.reason.contains("失败 3 次"));
+        assert_eq!(module.jail_view(&jail).matches, 8);
+
+        jail.enable = false;
+        module.upsert_jail(jail);
+        for _ in 0..5 {
+            module.on_log_line("l1", &line("198.51.100.5"));
+        }
+        assert!(!store.banned(addr("198.51.100.5")));
+        module.stop();
     }
 }
