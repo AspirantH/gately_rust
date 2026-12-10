@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 gately-module = { path = "../gately-module" }
+gately-nettools = { path = "../gately-nettools" }
 
 [features]
 default = []

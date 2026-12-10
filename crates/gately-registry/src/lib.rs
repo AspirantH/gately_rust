@@ -4,6 +4,8 @@
 //! 默认构建包含全部 28 个模块，顺序与 `contracts/modules.json` 一致。
 
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
+#[cfg(not(feature = "no_nettools"))]
+use gately_nettools::Module as NettoolsModule;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -217,7 +219,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_perf"))]
     parts.push(part!("perf"));
     #[cfg(not(feature = "no_nettools"))]
-    parts.push(part!("nettools"));
+    parts.push(Part::new("nettools", nettools_module));
     #[cfg(not(feature = "no_backup"))]
     parts.push(part!("backup"));
     parts
@@ -355,6 +357,11 @@ fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
     Box::new(PlaceholderModule::new(id, wiring.config_dir.clone()))
 }
 
+#[cfg(not(feature = "no_nettools"))]
+fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(NettoolsModule::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{catalog, is_built, order, requires, Registry, CORE_MODULES, MODULE_IDS};
@@ -410,5 +417,28 @@ mod tests {
         #[cfg(feature = "no_waf")]
         assert!(registry.absent().iter().any(|info| info.id == "waf"));
         assert!(is_built("portforward"));
+    }
+
+    #[cfg(not(feature = "no_nettools"))]
+    #[test]
+    fn nettools_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "nettools")
+            .expect("nettools 应已注册");
+        assert_eq!(module.title(), "网络诊断");
+        assert_eq!(
+            module.routes(),
+            vec![
+                gately_module::Route::new("POST", "run"),
+                gately_module::Route::new("GET", "tasks"),
+                gately_module::Route::new("GET", "tasks/{id}"),
+                gately_module::Route::new("DELETE", "tasks/{id}"),
+                gately_module::Route::new("GET", "settings"),
+                gately_module::Route::new("PUT", "settings"),
+                gately_module::Route::new("GET", "networks"),
+            ]
+        );
     }
 }

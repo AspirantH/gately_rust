@@ -31,6 +31,11 @@
 
 `nettools` → `cron` → `notify` → `webterminal` → `docker`。
 
+- [x] `gately-nettools` 纯函数边界：端口解析、禁止探测列表、扫描网段与地址展开、MAC/ARP 文本、测速 URL、任务标题。
+- [x] `nettools` 模块骨架接入 registry：模块 ID、标题、7 条路由与生命周期。
+- [ ] `nettools` 后台任务执行器、设置持久化、本机网段发现与 HTTP 处理器。
+- [ ] `cron`、`notify`、`webterminal`、`docker` 迁移。
+
 ## 阶段 4：能力提供方
 
 `storage`（先 local/SMB，再 rclone）→ `ssl` → `waf` → `ftp` / `webdav`。

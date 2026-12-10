@@ -16,6 +16,7 @@ members = [
     "crates/gately-i18n",
     "crates/gately-http",
     "crates/gately-fwopen",
+    "crates/gately-nettools",
     "crates/gately-registry",
     "crates/gately-app",
 ]

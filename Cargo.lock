@@ -83,6 +83,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-nettools"
+version = "0.1.0"
+dependencies = [
+ "gately-module",
+]
+
+[[package]]
 name = "gately-openports"
 version = "0.1.0"
 
@@ -99,4 +106,5 @@ name = "gately-registry"
 version = "0.1.0"
 dependencies = [
  "gately-module",
+ "gately-nettools",
 ]
