@@ -10,6 +10,7 @@ members = [
     "crates/gately-binstall",
     "crates/gately-apitoken",
     "crates/gately-auth",
+    "crates/gately-iplist",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
