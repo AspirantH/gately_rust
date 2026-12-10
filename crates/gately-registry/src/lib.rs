@@ -8,6 +8,8 @@ use gately_cron::Module as CronModule;
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 #[cfg(not(feature = "no_nettools"))]
 use gately_nettools::Module as NettoolsModule;
+#[cfg(not(feature = "no_notify"))]
+use gately_notify::Module as NotifyModule;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -215,7 +217,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_storage"))]
     parts.push(part!("storage", "storage"));
     #[cfg(not(feature = "no_notify"))]
-    parts.push(part!("notify", "notifier"));
+    parts.push(Part::new("notify", notify_module).with_capability("notifier"));
     #[cfg(not(feature = "no_ntfy"))]
     parts.push(part!("ntfy"));
     #[cfg(not(feature = "no_perf"))]
@@ -369,6 +371,11 @@ fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(NettoolsModule::new())
 }
 
+#[cfg(not(feature = "no_notify"))]
+fn notify_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(NotifyModule::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{catalog, is_built, order, requires, Registry, CORE_MODULES, MODULE_IDS};
@@ -476,5 +483,29 @@ mod tests {
                 gately_module::Route::new("POST", "parse"),
             ]
         );
+    }
+
+    #[cfg(not(feature = "no_notify"))]
+    #[test]
+    fn notify_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "notify")
+            .expect("notify 应已注册");
+        assert_eq!(module.title(), "通知中心");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 29);
+        for route in [
+            gately_module::Route::new("GET", "channels"),
+            gately_module::Route::new("GET", "channels/{key}/secrets"),
+            gately_module::Route::new("GET", "rules"),
+            gately_module::Route::new("PUT", "settings"),
+            gately_module::Route::new("GET", "event-types"),
+            gately_module::Route::new("POST", "channels/test-webhook"),
+            gately_module::Route::new("DELETE", "pending"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
     }
 }

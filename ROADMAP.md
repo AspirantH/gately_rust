@@ -37,7 +37,10 @@
 - [x] `gately-cron` 纯函数边界：任务校验、重试边界、cron 表达式与下次执行时间、Webhook/代理配置、URL 错误脱敏、输出摘要。
 - [x] `cron` 模块骨架接入 registry：模块 ID、标题、13 条 CRUD/执行路由与生命周期。
 - [ ] `cron` 调度器、命令/HTTP 执行器、重试与失败事件、设置持久化。
-- [ ] `notify`、`webterminal`、`docker` 迁移。
+- [x] `gately-notify` 纯函数边界：渠道/规则/设置校验与默认值、规则匹配与静默去重、密钥合并/脱敏、消息构造、PushPlus 转义、邮件头/MIME、重试退避。
+- [x] `notify` 模块骨架接入 registry：模块 ID、标题、29 条路由与生命周期。
+- [ ] `notify` 真实投递、SMTP/HTTP 发送、Bark 加密、补推队列与配置持久化。
+- [ ] `webterminal`、`docker` 迁移。
 
 ## 阶段 4：能力提供方
 

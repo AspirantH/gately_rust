@@ -97,6 +97,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-notify"
+version = "0.1.0"
+dependencies = [
+ "gately-module",
+]
+
+[[package]]
 name = "gately-openports"
 version = "0.1.0"
 
@@ -115,4 +122,5 @@ dependencies = [
  "gately-cron",
  "gately-module",
  "gately-nettools",
+ "gately-notify",
 ]
