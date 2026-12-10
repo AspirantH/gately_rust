@@ -5,6 +5,7 @@
 //! 防火墙同步、真实 HTTP 处理器、诱饵端口与扫描检测留给后续切片。
 
 pub mod firewall;
+pub mod handshake;
 pub mod iptables;
 pub mod runtime;
 pub mod state;
