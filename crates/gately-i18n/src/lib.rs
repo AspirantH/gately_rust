@@ -1,4 +1,22 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+const SOURCE_LANG: &str = "zh-CN";
+
+pub const ALL_LANGS: &[Lang] = &[
+    Lang::ZhCN,
+    Lang::En,
+    Lang::ZhTW,
+    Lang::Ja,
+    Lang::Ko,
+    Lang::Es,
+    Lang::Fr,
+    Lang::De,
+    Lang::Ru,
+    Lang::PtBR,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
     ZhCN,
     En,
@@ -13,9 +31,36 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// 把任意语言标识规整为受支持的语言，行为对齐 Go 版 `Normalize`。
     pub fn parse(value: &str) -> Option<Self> {
-        match value.to_ascii_lowercase().replace('_', "-").as_str() {
-            "zh-cn" | "zh" => Some(Self::ZhCN),
+        Self::normalize(value)
+    }
+
+    pub fn normalize(value: &str) -> Option<Self> {
+        let mut tag = value.trim().to_ascii_lowercase();
+        if let Some(i) = tag.find(['.', '@']) {
+            tag.truncate(i);
+        }
+        tag = tag.replace('_', "-");
+        if tag.is_empty() || tag == "c" || tag == "posix" {
+            return None;
+        }
+        if tag.starts_with("zh-tw")
+            || tag.starts_with("zh-hk")
+            || tag.starts_with("zh-mo")
+            || tag.starts_with("zh-hant")
+        {
+            return Some(Self::ZhTW);
+        }
+        if tag == "zh" || tag.starts_with("zh-") {
+            return Some(Self::ZhCN);
+        }
+        if tag.starts_with("pt") {
+            return Some(Self::PtBR);
+        }
+        let base = tag.split_once('-').map_or(tag.as_str(), |(base, _)| base);
+        match base {
+            "zh-cn" => Some(Self::ZhCN),
             "en" => Some(Self::En),
             "zh-tw" => Some(Self::ZhTW),
             "ja" => Some(Self::Ja),
@@ -24,14 +69,14 @@ impl Lang {
             "fr" => Some(Self::Fr),
             "de" => Some(Self::De),
             "ru" => Some(Self::Ru),
-            "pt-br" | "pt" => Some(Self::PtBR),
+            "pt-br" => Some(Self::PtBR),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ZhCN => "zh-CN",
+            Self::ZhCN => SOURCE_LANG,
             Self::En => "en",
             Self::ZhTW => "zh-TW",
             Self::Ja => "ja",
@@ -45,19 +90,1149 @@ impl Lang {
     }
 }
 
-/// 当前骨架阶段直接返回中文原文；后续按 locales/*.json 实现输出边界翻译。
-pub fn tr(_lang: Lang, source: &str) -> String {
-    source.to_string()
+/// 解析 Accept-Language，返回第一个受支持的语言。
+pub fn from_accept_language(header: &str) -> Option<Lang> {
+    header
+        .split(',')
+        .filter_map(|part| Lang::normalize(part.split(';').next().unwrap_or("").trim()))
+        .next()
+}
+
+/// 按 GATELY_LANG、LC_ALL、LC_MESSAGES、LANG 的顺序读取系统语言。
+pub fn from_env() -> Lang {
+    env_lang().unwrap_or_else(fallback_lang)
+}
+
+fn env_lang() -> Option<Lang> {
+    ["GATELY_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find_map(|value| Lang::normalize(&value))
+}
+
+pub fn fallback_lang() -> Lang {
+    Lang::En
+}
+
+static SERVER_LANG: RwLock<Option<Lang>> = RwLock::new(None);
+static UI_LANG: RwLock<Option<Lang>> = RwLock::new(None);
+
+pub fn set_server_lang(value: &str) {
+    let lang = Lang::normalize(value);
+    let mut guard = SERVER_LANG.write().unwrap_or_else(|e| e.into_inner());
+    *guard = lang;
+}
+
+pub fn set_ui_lang(value: &str) {
+    let lang = Lang::normalize(value);
+    let mut guard = UI_LANG.write().unwrap_or_else(|e| e.into_inner());
+    *guard = lang;
+}
+
+/// 服务端语言：设置值优先，其次是环境变量，再次是最近一次界面语言。
+pub fn server_lang() -> Lang {
+    if let Some(lang) = *SERVER_LANG.read().unwrap_or_else(|e| e.into_inner()) {
+        return lang;
+    }
+    if let Some(lang) = env_lang() {
+        return lang;
+    }
+    if let Some(lang) = *UI_LANG.read().unwrap_or_else(|e| e.into_inner()) {
+        return lang;
+    }
+    fallback_lang()
+}
+
+pub fn request_lang(accept_language: &str) -> Lang {
+    from_accept_language(accept_language).unwrap_or_else(server_lang)
+}
+
+static LOCALES: &[(Lang, &str)] = &[
+    (Lang::En, include_str!("../../../contracts/locales/en.json")),
+    (
+        Lang::ZhTW,
+        include_str!("../../../contracts/locales/zh-TW.json"),
+    ),
+    (Lang::Ja, include_str!("../../../contracts/locales/ja.json")),
+    (Lang::Ko, include_str!("../../../contracts/locales/ko.json")),
+    (Lang::Es, include_str!("../../../contracts/locales/es.json")),
+    (Lang::Fr, include_str!("../../../contracts/locales/fr.json")),
+    (Lang::De, include_str!("../../../contracts/locales/de.json")),
+    (Lang::Ru, include_str!("../../../contracts/locales/ru.json")),
+    (
+        Lang::PtBR,
+        include_str!("../../../contracts/locales/pt-BR.json"),
+    ),
+];
+
+static ZH_CN_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static EN_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static ZH_TW_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static JA_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static KO_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static ES_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static FR_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static DE_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static RU_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static PT_BR_CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+fn catalog(lang: Lang) -> &'static Catalog {
+    let (once, source) = match lang {
+        Lang::ZhCN => return ZH_CN_CATALOG.get_or_init(Catalog::empty),
+        Lang::En => (&EN_CATALOG, LOCALES[0].1),
+        Lang::ZhTW => (&ZH_TW_CATALOG, LOCALES[1].1),
+        Lang::Ja => (&JA_CATALOG, LOCALES[2].1),
+        Lang::Ko => (&KO_CATALOG, LOCALES[3].1),
+        Lang::Es => (&ES_CATALOG, LOCALES[4].1),
+        Lang::Fr => (&FR_CATALOG, LOCALES[5].1),
+        Lang::De => (&DE_CATALOG, LOCALES[6].1),
+        Lang::Ru => (&RU_CATALOG, LOCALES[7].1),
+        Lang::PtBR => (&PT_BR_CATALOG, LOCALES[8].1),
+    };
+    once.get_or_init(|| {
+        let entries = parse_locale(source).unwrap_or_default();
+        Catalog::build(&entries)
+    })
+}
+
+/// 把中文原文翻译到目标语言；未知文案与源语言原样返回。
+pub fn tr(lang: Lang, source: &str) -> String {
+    if lang == Lang::ZhCN || source.is_empty() || !has_han(source) {
+        return source.to_string();
+    }
+    translate(catalog(lang), source, 0)
+}
+
+/// 只按整句或源码格式串精确匹配，避免用户填写的名称被句中片段替换。
+pub fn tr_exact(lang: Lang, source: &str) -> String {
+    translate_exact(catalog(lang), source)
+}
+
+/// 逐行翻译，换行符原样保留。
+pub fn tr_lines(lang: Lang, source: &str) -> String {
+    if lang == Lang::ZhCN || !has_han(source) {
+        return source.to_string();
+    }
+    let cat = catalog(lang);
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        out.push_str(&translate(cat, body, 0));
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+/// 翻译日志回显行方括号中的来源标签。
+pub fn tr_log_source(lang: Lang, source: &str) -> String {
+    if lang == Lang::ZhCN || !has_han(source) {
+        return source.to_string();
+    }
+    let wrapped = format!("[{source}] ");
+    let out = tr(lang, &wrapped);
+    if out.starts_with('[') && out.ends_with("] ") {
+        out[1..out.len() - 2].to_string()
+    } else {
+        source.to_string()
+    }
+}
+
+/// 已知格式串与参数字节长度时，直接按译文模板翻译，避免从渲染后的文本反推格式串。
+pub fn tr_format(lang: Lang, format: &str, msg: &str, arg_lens: &[usize]) -> String {
+    tr_format_in(catalog(lang), format, msg, arg_lens, false)
+}
+
+/// 与 `tr_format` 相同，但无法按格式串翻译时逐行回退。
+pub fn tr_format_lines(lang: Lang, format: &str, msg: &str, arg_lens: &[usize]) -> String {
+    tr_format_in(catalog(lang), format, msg, arg_lens, true)
+}
+
+fn tr_format_in(
+    cat: &Catalog,
+    format: &str,
+    msg: &str,
+    arg_lens: &[usize],
+    line_fallback: bool,
+) -> String {
+    if msg.is_empty() || !has_han(msg) {
+        return msg.to_string();
+    }
+    if let Some(value) = cat.exact.get(msg) {
+        return value.clone();
+    }
+    let Some(&index) = cat.by_key.get(format) else {
+        return if line_fallback {
+            tr_lines_in(cat, msg)
+        } else {
+            translate(cat, msg, 0)
+        };
+    };
+    if arg_lens.is_empty() {
+        return if line_fallback {
+            tr_lines_in(cat, msg)
+        } else {
+            translate(cat, msg, 0)
+        };
+    }
+    let template = &cat.templates[index];
+    let Some(mut args) = cut(template, msg, arg_lens) else {
+        return if line_fallback {
+            tr_lines_in(cat, msg)
+        } else {
+            translate(cat, msg, 0)
+        };
+    };
+    for arg in &mut args {
+        if has_han(arg) {
+            *arg = translate(cat, arg, 1);
+        }
+    }
+    fill(template, &args)
+}
+
+fn tr_lines_in(cat: &Catalog, source: &str) -> String {
+    if !has_han(source) {
+        return source.to_string();
+    }
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        out.push_str(&translate(cat, body, 0));
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+fn translate_exact(cat: &Catalog, source: &str) -> String {
+    if source.is_empty() || !has_han(source) {
+        return source.to_string();
+    }
+    cat.exact
+        .get(source)
+        .cloned()
+        .unwrap_or_else(|| source.to_string())
+}
+
+fn has_han(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+const CACHE_ENTRIES: usize = 4096;
+const CACHE_BYTES: usize = 1 << 20;
+const CACHE_MAX_ENTRY: usize = 16 << 10;
+
+#[derive(Default)]
+struct GenCache {
+    cur: HashMap<String, String>,
+    old: HashMap<String, String>,
+    cur_bytes: usize,
+}
+
+impl GenCache {
+    fn get(&self, key: &str) -> Option<String> {
+        self.cur.get(key).or_else(|| self.old.get(key)).cloned()
+    }
+
+    fn put(&mut self, key: &str, value: &str) {
+        if key.len() + value.len() > CACHE_MAX_ENTRY {
+            return;
+        }
+        if self.cur.len() >= CACHE_ENTRIES || self.cur_bytes >= CACHE_BYTES {
+            self.old = std::mem::take(&mut self.cur);
+            self.cur_bytes = 0;
+        }
+        if !self.cur.contains_key(key) {
+            self.cur_bytes += key.len() + value.len();
+        }
+        self.cur.insert(key.to_string(), value.to_string());
+    }
+}
+
+struct Catalog {
+    exact: HashMap<String, String>,
+    templates: Vec<Template>,
+    by_key: HashMap<String, usize>,
+    segs: Vec<String>,
+    tmpl_idx: HashMap<char, Vec<u32>>,
+    tmpl_any: Vec<u32>,
+    seg_idx: HashMap<char, Vec<u32>>,
+    cache: Mutex<GenCache>,
+}
+
+impl Catalog {
+    fn empty() -> Self {
+        Self {
+            exact: HashMap::new(),
+            templates: Vec::new(),
+            by_key: HashMap::new(),
+            segs: Vec::new(),
+            tmpl_idx: HashMap::new(),
+            tmpl_any: Vec::new(),
+            seg_idx: HashMap::new(),
+            cache: Mutex::new(GenCache::default()),
+        }
+    }
+
+    fn build(entries: &HashMap<String, String>) -> Self {
+        let mut exact = HashMap::new();
+        let mut templates = Vec::new();
+        let mut by_key = HashMap::new();
+        for (key, value) in entries {
+            if value.is_empty() {
+                continue;
+            }
+            exact.insert(key.clone(), value.clone());
+            let verbs: Vec<Token> = verb_tokens(key)
+                .into_iter()
+                .filter(|token| token.kind == TokenKind::Verb)
+                .collect();
+            if verbs.is_empty() {
+                continue;
+            }
+            let template = build_template(key, value, &verbs);
+            by_key.insert(key.clone(), templates.len());
+            templates.push(template);
+        }
+
+        let mut segs: Vec<String> = exact
+            .keys()
+            .filter(|key| segment_ok(key) && verb_tokens(key).is_empty())
+            .cloned()
+            .collect();
+        segs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        templates.sort_by(|a, b| b.nlit.cmp(&a.nlit).then_with(|| a.key.cmp(&b.key)));
+
+        let mut cat = Self {
+            exact,
+            templates,
+            by_key,
+            segs,
+            tmpl_idx: HashMap::new(),
+            tmpl_any: Vec::new(),
+            seg_idx: HashMap::new(),
+            cache: Mutex::new(GenCache::default()),
+        };
+        cat.build_index();
+        cat
+    }
+
+    fn build_index(&mut self) {
+        let mut freq: HashMap<char, usize> = HashMap::new();
+        let mut count = |text: &str| {
+            let mut seen = HashSet::new();
+            for ch in text.chars() {
+                if seen.insert(ch) {
+                    *freq.entry(ch).or_default() += 1;
+                }
+            }
+        };
+        for template in &self.templates {
+            count(&template.must);
+        }
+        for seg in &self.segs {
+            count(seg);
+        }
+        for (i, template) in self.templates.iter().enumerate() {
+            if template.must.is_empty() {
+                self.tmpl_any.push(i as u32);
+            } else {
+                let ch = rarest_char(&template.must, &freq);
+                self.tmpl_idx.entry(ch).or_default().push(i as u32);
+            }
+        }
+        for (i, seg) in self.segs.iter().enumerate() {
+            let ch = rarest_char(seg, &freq);
+            self.seg_idx.entry(ch).or_default().push(i as u32);
+        }
+    }
+}
+
+fn rarest_char(text: &str, freq: &HashMap<char, usize>) -> char {
+    let mut best = None;
+    let mut best_freq = 0;
+    for ch in text.chars() {
+        let n = freq.get(&ch).copied().unwrap_or(0);
+        if best.is_none() || n < best_freq {
+            best = Some(ch);
+            best_freq = n;
+        }
+    }
+    best.unwrap_or('\0')
+}
+
+fn candidates(
+    idx: &HashMap<char, Vec<u32>>,
+    always: &[u32],
+    source: &str,
+    from: usize,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = always
+        .iter()
+        .copied()
+        .filter(|&i| i as usize >= from)
+        .map(|i| i as usize)
+        .collect();
+    let mut seen = HashSet::new();
+    for ch in source.chars() {
+        if !seen.insert(ch) {
+            continue;
+        }
+        if let Some(list) = idx.get(&ch) {
+            out.extend(
+                list.iter()
+                    .copied()
+                    .filter(|&i| i as usize >= from)
+                    .map(|i| i as usize),
+            );
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    LiteralPercent,
+    Verb,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+}
+
+fn byte_at(bytes: &[u8], i: usize) -> Option<u8> {
+    bytes.get(i).copied()
+}
+
+/// 与 Go 版 `verbRe` 一致：`%%|%(\[\d+\])?[-+# 0]*\d*(\.\d+)?[a-zA-Z]`。
+fn verb_tokens(value: &str) -> Vec<Token> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        if byte_at(bytes, i + 1) == Some(b'%') {
+            out.push(Token {
+                start: i,
+                end: i + 2,
+                kind: TokenKind::LiteralPercent,
+            });
+            i += 2;
+            continue;
+        }
+        let mut p = i + 1;
+        if byte_at(bytes, p) == Some(b'[') {
+            p += 1;
+            while byte_at(bytes, p).is_some_and(|b| b.is_ascii_digit()) {
+                p += 1;
+            }
+            if byte_at(bytes, p) == Some(b']') {
+                p += 1;
+            } else {
+                i += 1;
+                continue;
+            }
+        }
+        while byte_at(bytes, p).is_some_and(|b| matches!(b, b'-' | b'+' | b'#' | b' ' | b'0')) {
+            p += 1;
+        }
+        while byte_at(bytes, p).is_some_and(|b| b.is_ascii_digit()) {
+            p += 1;
+        }
+        if byte_at(bytes, p) == Some(b'.') {
+            p += 1;
+            let digits = p;
+            while byte_at(bytes, p).is_some_and(|b| b.is_ascii_digit()) {
+                p += 1;
+            }
+            if p == digits {
+                i += 1;
+                continue;
+            }
+        }
+        if byte_at(bytes, p).is_some_and(|b| b.is_ascii_alphabetic()) {
+            out.push(Token {
+                start: i,
+                end: p + 1,
+                kind: TokenKind::Verb,
+            });
+            i = p + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn replace_percent_escapes(value: &str) -> String {
+    value.replace("%%", "%")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapKind {
+    Digit,
+    AnyLazy,
+    AnyGreedy,
+}
+
+#[derive(Debug, Clone)]
+struct FillPart {
+    lit: String,
+    arg: isize,
+}
+
+struct Template {
+    key: String,
+    lits: Vec<String>,
+    caps: Vec<CapKind>,
+    nlit: usize,
+    must: String,
+    lead: bool,
+    parts: Vec<FillPart>,
+}
+
+fn build_template(key: &str, value: &str, verbs: &[Token]) -> Template {
+    let mut lits = Vec::with_capacity(verbs.len() + 1);
+    let mut caps = Vec::with_capacity(verbs.len());
+    let mut nlit = 0;
+    let mut must = String::new();
+    let mut prev = 0;
+    for token in verbs {
+        let lit = replace_percent_escapes(&key[prev..token.start]);
+        nlit += lit.chars().count();
+        if lit.len() > must.len() {
+            must = lit.clone();
+        }
+        lits.push(lit);
+        let verb = key.as_bytes()[token.end - 1];
+        caps.push(if verb == b'd' {
+            CapKind::Digit
+        } else if token.end == key.len() {
+            CapKind::AnyGreedy
+        } else {
+            CapKind::AnyLazy
+        });
+        prev = token.end;
+    }
+    let tail = replace_percent_escapes(&key[prev..]);
+    nlit += tail.chars().count();
+    if tail.len() > must.len() {
+        must = tail.clone();
+    }
+    lits.push(tail);
+    Template {
+        key: key.to_string(),
+        parts: parse_fill(value),
+        lits,
+        caps,
+        nlit,
+        must,
+        lead: verbs[0].start == 0,
+    }
+}
+
+fn parse_fill(out: &str) -> Vec<FillPart> {
+    let mut parts = Vec::new();
+    let mut next: isize = 0;
+    let mut prev = 0;
+    for token in verb_tokens(out) {
+        let mut lit = out[prev..token.start].to_string();
+        prev = token.end;
+        let spec = &out[token.start..token.end];
+        if token.kind == TokenKind::LiteralPercent {
+            lit.push('%');
+            parts.push(FillPart { lit, arg: -1 });
+            continue;
+        }
+        let idx = if let Some(rest) = spec.strip_prefix("%[") {
+            match rest
+                .split_once(']')
+                .and_then(|(n, _)| n.parse::<isize>().ok())
+            {
+                Some(n) => n - 1,
+                None => next,
+            }
+        } else {
+            let idx = next;
+            next += 1;
+            idx
+        };
+        parts.push(FillPart { lit, arg: idx });
+    }
+    parts.push(FillPart {
+        lit: out[prev..].to_string(),
+        arg: -1,
+    });
+    parts
+}
+
+fn fill(template: &Template, args: &[String]) -> String {
+    let mut size = 0;
+    for part in &template.parts {
+        size += part.lit.len();
+        if part.arg >= 0 {
+            if let Some(arg) = args.get(part.arg as usize) {
+                size += arg.len();
+            }
+        }
+    }
+    let mut out = String::with_capacity(size);
+    for part in &template.parts {
+        out.push_str(&part.lit);
+        if part.arg >= 0 {
+            if let Some(arg) = args.get(part.arg as usize) {
+                out.push_str(arg);
+            }
+        }
+    }
+    out
+}
+
+fn cut(template: &Template, msg: &str, arg_lens: &[usize]) -> Option<Vec<String>> {
+    if arg_lens.len() + 1 != template.lits.len() {
+        return None;
+    }
+    let mut rest = msg;
+    let mut args = Vec::with_capacity(arg_lens.len());
+    for (i, &len) in arg_lens.iter().enumerate() {
+        let lit = &template.lits[i];
+        if rest.len() < lit.len() + len || !rest.starts_with(lit) {
+            return None;
+        }
+        args.push(rest[lit.len()..lit.len() + len].to_string());
+        rest = &rest[lit.len() + len..];
+    }
+    if rest != template.lits[arg_lens.len()] {
+        return None;
+    }
+    Some(args)
+}
+
+fn segment_ok(key: &str) -> bool {
+    if key.chars().count() >= 4 {
+        return true;
+    }
+    let trimmed = key.trim_end_matches(' ');
+    trimmed.ends_with(':') || trimmed.ends_with('：')
+}
+
+struct Match {
+    start: usize,
+    end: usize,
+    caps: Vec<(usize, usize)>,
+}
+
+fn char_ends_after(source: &str, pos: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut p = pos;
+    while p < source.len() {
+        let ch = source[p..].chars().next().unwrap();
+        p += ch.len_utf8();
+        out.push(p);
+    }
+    out
+}
+
+fn capture_ends(source: &str, kind: CapKind, pos: usize) -> Vec<usize> {
+    match kind {
+        CapKind::Digit => {
+            let bytes = source.as_bytes();
+            let mut p = pos;
+            if byte_at(bytes, p) == Some(b'-') {
+                p += 1;
+            }
+            let first_digit = p;
+            while byte_at(bytes, p).is_some_and(|b| b.is_ascii_digit()) {
+                p += 1;
+            }
+            if p == first_digit {
+                return Vec::new();
+            }
+            (first_digit + 1..=p).rev().collect()
+        }
+        CapKind::AnyGreedy => {
+            let mut ends = char_ends_after(source, pos);
+            ends.reverse();
+            ends
+        }
+        CapKind::AnyLazy => char_ends_after(source, pos),
+    }
+}
+
+fn match_from(
+    template: &Template,
+    source: &str,
+    lit_index: usize,
+    pos: usize,
+    caps: &mut Vec<(usize, usize)>,
+) -> Option<usize> {
+    let lit = &template.lits[lit_index];
+    if !source.get(pos..).is_some_and(|rest| rest.starts_with(lit)) {
+        return None;
+    }
+    let pos = pos + lit.len();
+    if lit_index == template.caps.len() {
+        return Some(pos);
+    }
+    for end in capture_ends(source, template.caps[lit_index], pos) {
+        caps.push((pos, end));
+        if let Some(found) = match_from(template, source, lit_index + 1, end, caps) {
+            return Some(found);
+        }
+        caps.pop();
+    }
+    None
+}
+
+fn match_at(template: &Template, source: &str, start: usize) -> Option<Match> {
+    let mut caps = Vec::with_capacity(template.caps.len());
+    let end = match_from(template, source, 0, start, &mut caps)?;
+    Some(Match { start, end, caps })
+}
+
+fn find_full(template: &Template, source: &str) -> Option<Match> {
+    let found = match_at(template, source, 0)?;
+    (found.end == source.len()).then_some(found)
+}
+
+fn find_any(template: &Template, source: &str) -> bool {
+    source
+        .char_indices()
+        .any(|(start, _)| match_at(template, source, start).is_some())
+}
+
+fn find_all(template: &Template, source: &str) -> Vec<Match> {
+    let mut out = Vec::new();
+    let mut scan = 0;
+    while scan < source.len() {
+        let mut found = None;
+        for (offset, _) in source[scan..].char_indices() {
+            let start = scan + offset;
+            if let Some(found_match) = match_at(template, source, start) {
+                found = Some(found_match);
+                break;
+            }
+        }
+        match found {
+            Some(found_match) => {
+                scan = found_match.end;
+                out.push(found_match);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn translate(cat: &Catalog, source: &str, depth: usize) -> String {
+    if let Some(value) = cat.exact.get(source) {
+        return value.clone();
+    }
+    if depth > 1 {
+        return translate_slow(cat, source, depth);
+    }
+    if let Some(value) = cat
+        .cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(source)
+    {
+        return value;
+    }
+    let out = translate_slow(cat, source, depth);
+    cat.cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(source, &out);
+    out
+}
+
+fn translate_slow(cat: &Catalog, source: &str, depth: usize) -> String {
+    if let Some(value) = cat.exact.get(source) {
+        return value.clone();
+    }
+    if depth > 4 {
+        return source.to_string();
+    }
+
+    let mut cands = candidates(&cat.tmpl_idx, &cat.tmpl_any, source, 0);
+    for ci in 0..cands.len() {
+        let template = &cat.templates[cands[ci]];
+        if !template.must.is_empty() && !source.contains(&template.must) {
+            continue;
+        }
+        let Some(matched) = find_full(template, source) else {
+            continue;
+        };
+        if template.lead && longer_inside(cat, source, &cands[..ci], template.nlit) {
+            break;
+        }
+        let args = capture(cat, source, &matched.caps, depth);
+        return fill(template, &args);
+    }
+
+    let mut out = source.to_string();
+    let mut ci = 0;
+    while ci < cands.len() {
+        if !has_han(&out) {
+            break;
+        }
+        let template = &cat.templates[cands[ci]];
+        if !template.must.is_empty() && !out.contains(&template.must) {
+            ci += 1;
+            continue;
+        }
+        let cur = out.clone();
+        let matches = find_all(template, &cur);
+        if !matches.is_empty() {
+            let mut next = String::with_capacity(cur.len());
+            let mut last = 0;
+            for matched in matches {
+                next.push_str(&cur[last..matched.start]);
+                let args = capture(cat, &cur, &matched.caps, depth);
+                next.push_str(&fill(template, &args));
+                last = matched.end;
+            }
+            next.push_str(&cur[last..]);
+            out = next;
+        }
+        if out != cur {
+            let from = cands[ci] + 1;
+            cands = candidates(&cat.tmpl_idx, &cat.tmpl_any, &out, from);
+            ci = 0;
+        } else {
+            ci += 1;
+        }
+    }
+
+    let mut segs = candidates(&cat.seg_idx, &[], &out, 0);
+    let mut si = 0;
+    while si < segs.len() {
+        if !has_han(&out) {
+            break;
+        }
+        let key = &cat.segs[segs[si]];
+        if let Some(value) = cat.exact.get(key) {
+            if out.contains(key) {
+                out = out.replace(key, value);
+                let from = segs[si] + 1;
+                segs = candidates(&cat.seg_idx, &[], &out, from);
+                si = 0;
+                continue;
+            }
+        }
+        si += 1;
+    }
+    out
+}
+
+fn longer_inside(cat: &Catalog, source: &str, before: &[usize], nlit: usize) -> bool {
+    for &index in before {
+        let template = &cat.templates[index];
+        if template.nlit <= nlit {
+            break;
+        }
+        if !template.must.is_empty() && !source.contains(&template.must) {
+            continue;
+        }
+        if find_any(template, source) {
+            return true;
+        }
+    }
+    false
+}
+
+fn capture(cat: &Catalog, source: &str, ranges: &[(usize, usize)], depth: usize) -> Vec<String> {
+    ranges
+        .iter()
+        .map(|&(start, end)| translate(cat, &source[start..end], depth + 1))
+        .collect()
+}
+
+fn parse_locale(data: &str) -> Option<HashMap<String, String>> {
+    let bytes = data.as_bytes();
+    let mut i = 0;
+    let mut out = HashMap::new();
+    skip_ws(bytes, &mut i);
+    if byte_at(bytes, i) != Some(b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(bytes, &mut i);
+        match byte_at(bytes, i) {
+            Some(b'}') => return Some(out),
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let key = parse_json_string(data, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if byte_at(bytes, i) != Some(b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        let value = parse_json_string(data, &mut i)?;
+        out.insert(key, value);
+    }
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while byte_at(bytes, *i).is_some_and(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t')) {
+        *i += 1;
+    }
+}
+
+fn parse_json_string(data: &str, i: &mut usize) -> Option<String> {
+    let bytes = data.as_bytes();
+    if byte_at(bytes, *i) != Some(b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    loop {
+        let b = byte_at(bytes, *i)?;
+        match b {
+            b'"' => {
+                *i += 1;
+                return Some(out);
+            }
+            b'\\' => {
+                *i += 1;
+                match byte_at(bytes, *i)? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let first = parse_hex4(bytes, i)?;
+                        let code = if (0xd800..=0xdbff).contains(&first) {
+                            if byte_at(bytes, *i + 1) != Some(b'\\')
+                                || byte_at(bytes, *i + 2) != Some(b'u')
+                            {
+                                return None;
+                            }
+                            *i += 2;
+                            let second = parse_hex4(bytes, i)?;
+                            if (0xdc00..=0xdfff).contains(&second) {
+                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+                            } else {
+                                0xfffd
+                            }
+                        } else if (0xdc00..=0xdfff).contains(&first) {
+                            0xfffd
+                        } else {
+                            first
+                        };
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    _ => return None,
+                }
+                *i += 1;
+            }
+            _ => {
+                let ch = data[*i..].chars().next()?;
+                out.push(ch);
+                *i += ch.len_utf8();
+            }
+        }
+    }
+}
+
+fn parse_hex4(bytes: &[u8], i: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let digit = (byte_at(bytes, *i + 1)? as char).to_digit(16)?;
+        value = value * 16 + digit;
+        *i += 1;
+    }
+    Some(value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Lang;
+    use super::*;
+
+    fn test_catalog(entries: &[(&str, &str)]) -> Catalog {
+        let map: HashMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Catalog::build(&map)
+    }
 
     #[test]
     fn parses_language_codes() {
         assert_eq!(Lang::parse("pt-BR"), Some(Lang::PtBR));
+        assert_eq!(Lang::parse("pt"), Some(Lang::PtBR));
+        assert_eq!(Lang::parse("pt-PT"), Some(Lang::PtBR));
         assert_eq!(Lang::parse("zh_TW"), Some(Lang::ZhTW));
+        assert_eq!(Lang::parse("zh-Hant-TW"), Some(Lang::ZhTW));
+        assert_eq!(Lang::parse("zh-HK"), Some(Lang::ZhTW));
+        assert_eq!(Lang::parse("zh_CN.UTF-8"), Some(Lang::ZhCN));
+        assert_eq!(Lang::parse("ja_JP.UTF-8"), Some(Lang::Ja));
+        assert_eq!(Lang::parse("C"), None);
         assert_eq!(Lang::parse("unknown"), None);
+    }
+
+    #[test]
+    fn parses_accept_language() {
+        assert_eq!(
+            from_accept_language("fr-CH, fr;q=0.9, en;q=0.8"),
+            Some(Lang::Fr)
+        );
+        assert_eq!(from_accept_language("de-DE"), Some(Lang::De));
+        assert_eq!(from_accept_language("xx, yy"), None);
+    }
+
+    #[test]
+    fn locale_contracts_are_complete() {
+        assert_eq!(LOCALES.len(), 9);
+        let mut seen = HashSet::new();
+        for &(lang, source) in LOCALES {
+            assert!(seen.insert(lang));
+            let entries = parse_locale(source).expect("locale JSON 必须可解析");
+            assert!(entries.len() > 1000, "{} 译文过少", lang.as_str());
+        }
+        for lang in ALL_LANGS {
+            assert!(!catalog(*lang).exact.is_empty() || *lang == Lang::ZhCN);
+        }
+    }
+
+    #[test]
+    fn translates_from_contracts() {
+        assert_eq!(tr(Lang::En, "测试"), "Test");
+        assert_eq!(tr(Lang::En, "配置备份"), "Configuration backup");
+        assert_eq!(tr(Lang::En, "请求体为空"), "Request body is empty");
+        assert_eq!(tr(Lang::ZhCN, "测试"), "测试");
+        assert_eq!(tr(Lang::En, "English only"), "English only");
+        assert_eq!(
+            tr(Lang::En, "完全不存在的火星文案九七三"),
+            "完全不存在的火星文案九七三"
+        );
+        assert_eq!(
+            tr_lines(Lang::En, "测试\n请求体为空\n"),
+            "Test\nRequest body is empty\n"
+        );
+    }
+
+    #[test]
+    fn exact_template_and_wrap() {
+        let cat = test_catalog(&[
+            ("创建目录失败: ", "failed to create directory: "),
+            ("端口 %d 已被占用", "port %d is in use"),
+            ("加载 %s 失败: %w", "failed to load %[1]s: %[2]s"),
+            ("模块启动失败: ", "module failed to start: "),
+            ("丢包率 %.0f%%", "packet loss %.0f%%"),
+            ("测试", "test"),
+        ]);
+        let cases = [
+            ("端口 8080 已被占用", "port 8080 is in use"),
+            (
+                "模块启动失败: 端口 80 已被占用",
+                "module failed to start: port 80 is in use",
+            ),
+            (
+                "加载 配置 失败: 创建目录失败: permission",
+                "failed to load 配置: failed to create directory: permission",
+            ),
+            ("丢包率 12%", "packet loss 12%"),
+            ("测试", "test"),
+            ("English only", "English only"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(translate(&cat, input, 0), want, "输入 {input}");
+        }
+        assert_eq!(translate_exact(&cat, "配置备份"), "配置备份");
+        assert_eq!(translate_exact(&cat, "测试"), "test");
+    }
+
+    #[test]
+    fn specific_template_inside_prefixed_line() {
+        let cat = test_catalog(&[
+            ("%s失败: %v", "%s failed: %v"),
+            ("来自 %s 的登录失败: %v", "Sign-in from %s failed: %v"),
+            ("用户名或密码错误", "Incorrect username or password"),
+            ("加载 %s 失败: %w", "failed to load %[1]s: %[2]s"),
+        ]);
+        let cases = [
+            (
+                "[warn] [auth] 来自 1.2.3.4 的登录失败: 用户名或密码错误",
+                "[warn] [auth] Sign-in from 1.2.3.4 failed: Incorrect username or password",
+            ),
+            (
+                "来自 1.2.3.4 的登录失败: 用户名或密码错误",
+                "Sign-in from 1.2.3.4 failed: Incorrect username or password",
+            ),
+            (
+                "加载 配置 失败: 来自 1.2.3.4 的登录失败: 用户名或密码错误",
+                "failed to load 配置: Sign-in from 1.2.3.4 failed: Incorrect username or password",
+            ),
+            ("同步失败: 超时", "同步 failed: 超时"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(translate(&cat, input, 0), want, "输入 {input}");
+        }
+    }
+
+    #[test]
+    fn literal_lead_template_keeps_whole_match() {
+        let cat = test_catalog(&[
+            (
+                "解析配置 %s 失败: %w",
+                "Failed to parse configuration %s: %w",
+            ),
+            (
+                "配置 %s 已回滚到历史版本 %s，正在重启",
+                "Configuration %s rolled back to history version %s, restarting",
+            ),
+        ]);
+        assert_eq!(
+            translate(
+                &cat,
+                "解析配置 abc 失败: 配置 abc 已回滚到历史版本 v1，正在重启",
+                0
+            ),
+            "Failed to parse configuration abc: Configuration abc rolled back to history version v1, restarting"
+        );
+    }
+
+    #[test]
+    fn translates_by_format_key() {
+        let cat = test_catalog(&[
+            ("来自 %s 的登录失败: %v", "Sign-in from %s failed: %v"),
+            ("用户名或密码错误", "Incorrect username or password"),
+        ]);
+        let msg = "来自 1.2.3.4 的登录失败: 用户名或密码错误";
+        let lens = [7, "用户名或密码错误".len()];
+        assert_eq!(
+            tr_format_in(&cat, "来自 %s 的登录失败: %v", msg, &lens, false),
+            "Sign-in from 1.2.3.4 failed: Incorrect username or password"
+        );
+        assert_eq!(
+            tr_format_in(&cat, "不存在的格式串 %s", msg, &lens, true),
+            "Sign-in from 1.2.3.4 failed: Incorrect username or password"
+        );
+    }
+
+    #[test]
+    fn translates_log_source() {
+        assert_eq!(tr_log_source(Lang::En, "Web 服务"), "Web service");
+        assert_eq!(tr_log_source(Lang::En, "家里的NAS"), "家里的NAS");
     }
 }
