@@ -34,7 +34,10 @@
 - [x] `gately-nettools` 纯函数边界：端口解析、禁止探测列表、扫描网段与地址展开、MAC/ARP 文本、测速 URL、任务标题。
 - [x] `nettools` 模块骨架接入 registry：模块 ID、标题、7 条路由与生命周期。
 - [ ] `nettools` 后台任务执行器、设置持久化、本机网段发现与 HTTP 处理器。
-- [ ] `cron`、`notify`、`webterminal`、`docker` 迁移。
+- [x] `gately-cron` 纯函数边界：任务校验、重试边界、cron 表达式与下次执行时间、Webhook/代理配置、URL 错误脱敏、输出摘要。
+- [x] `cron` 模块骨架接入 registry：模块 ID、标题、13 条 CRUD/执行路由与生命周期。
+- [ ] `cron` 调度器、命令/HTTP 执行器、重试与失败事件、设置持久化。
+- [ ] `notify`、`webterminal`、`docker` 迁移。
 
 ## 阶段 4：能力提供方
 

@@ -3,6 +3,8 @@
 //! `Cargo.toml` 中的 `no_<module>` feature 对应 Go 的 `//go:build !no_<module>` build tag。
 //! 默认构建包含全部 28 个模块，顺序与 `contracts/modules.json` 一致。
 
+#[cfg(not(feature = "no_cron"))]
+use gately_cron::Module as CronModule;
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 #[cfg(not(feature = "no_nettools"))]
 use gately_nettools::Module as NettoolsModule;
@@ -199,7 +201,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_webterminal"))]
     parts.push(part!("webterminal"));
     #[cfg(not(feature = "no_cron"))]
-    parts.push(part!("cron"));
+    parts.push(Part::new("cron", cron_module));
     #[cfg(not(feature = "no_docker"))]
     parts.push(part!("docker"));
     #[cfg(not(feature = "no_webdav"))]
@@ -357,6 +359,11 @@ fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
     Box::new(PlaceholderModule::new(id, wiring.config_dir.clone()))
 }
 
+#[cfg(not(feature = "no_cron"))]
+fn cron_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(CronModule::new())
+}
+
 #[cfg(not(feature = "no_nettools"))]
 fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(NettoolsModule::new())
@@ -438,6 +445,35 @@ mod tests {
                 gately_module::Route::new("GET", "settings"),
                 gately_module::Route::new("PUT", "settings"),
                 gately_module::Route::new("GET", "networks"),
+            ]
+        );
+    }
+
+    #[cfg(not(feature = "no_cron"))]
+    #[test]
+    fn cron_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "cron")
+            .expect("cron 应已注册");
+        assert_eq!(module.title(), "计划任务");
+        assert_eq!(
+            module.routes(),
+            vec![
+                gately_module::Route::new("GET", "tasks"),
+                gately_module::Route::new("POST", "tasks"),
+                gately_module::Route::new("POST", "tasks/{key}/copy"),
+                gately_module::Route::new("PUT", "tasks/{key}"),
+                gately_module::Route::new("DELETE", "tasks/{key}"),
+                gately_module::Route::new("PUT", "tasks/{key}/enable"),
+                gately_module::Route::new("PUT", "tasks-order"),
+                gately_module::Route::new("PUT", "tasks-enable"),
+                gately_module::Route::new("POST", "tasks-delete"),
+                gately_module::Route::new("PUT", "tasks-group"),
+                gately_module::Route::new("POST", "tasks/{key}/run"),
+                gately_module::Route::new("POST", "test"),
+                gately_module::Route::new("POST", "parse"),
             ]
         );
     }
