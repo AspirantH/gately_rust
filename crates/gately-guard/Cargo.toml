@@ -9,3 +9,4 @@ gately-banlist = { path = "../gately-banlist" }
 gately-guardrules = { path = "../gately-guardrules" }
 gately-iplist = { path = "../gately-iplist" }
 gately-webprobe = { path = "../gately-webprobe" }
+gately-module = { path = "../gately-module" }

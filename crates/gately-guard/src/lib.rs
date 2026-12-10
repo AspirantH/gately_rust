@@ -1,21 +1,28 @@
-//! Go 版 `internal/modules/guard` 的运行时规则层。
+//! Go 版 `internal/modules/guard` 的运行时规则层与模块契约。
 //!
-//! 这里实现全局设置、白名单、规则计数与 Web/TLS 探测 handler 生命周期，封禁写入注入的
-//! `gately_banlist::Store`。防火墙同步、持久化、HTTP 路由、诱饵端口与扫描检测留给后续切片。
+//! 这里实现全局设置、白名单、规则计数、Web/TLS 探测 handler 生命周期与模块路由描述符，
+//! 封禁写入注入的 `gately_banlist::Store`。防火墙同步、持久化、真实 HTTP 处理器、
+//! 诱饵端口与扫描检测留给后续切片。
 
 use gately_banlist::{
     default_store, key_for, key_prefix, prefixes_overlap, Options, Store, SOURCE_JAIL_PREFIX,
 };
 use gately_guardrules::{new_matcher, Jail, Matcher, SOURCE_EVENT, SOURCE_TLS, SOURCE_WEB};
 use gately_iplist::{unmap, Prefix};
+use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime as ModuleRuntime};
 use gately_webprobe::{set_handler, set_tls_handler, Hit, TLSFail};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const ID: &str = "guard";
+pub const TITLE: &str = "入侵防护";
+
+const SCOPE_READ: &str = "guard:read";
+const SCOPE_WRITE: &str = "guard:write";
 
 pub const DEFAULT_BAN_SECONDS: i32 = 3600;
 pub const DEFAULT_MAX_BAN_SECONDS: i32 = 7 * 24 * 3600;
@@ -846,6 +853,105 @@ impl Module {
     }
 }
 
+/// 与 Go `Module.Routes` 对应的路由描述符，顺序与注册顺序一致。
+pub fn routes() -> Vec<Route> {
+    vec![
+        Route::new("GET", "jails").scoped(SCOPE_READ),
+        Route::new("POST", "jails").scoped(SCOPE_WRITE),
+        Route::new("POST", "jails/{key}/copy").scoped(SCOPE_WRITE),
+        Route::new("PUT", "jails/{key}").scoped(SCOPE_WRITE),
+        Route::new("DELETE", "jails/{key}").scoped(SCOPE_WRITE),
+        Route::new("PUT", "jails/{key}/enable").scoped(SCOPE_WRITE),
+        Route::new("PUT", "jails-order").scoped(SCOPE_WRITE),
+        Route::new("PUT", "jails-enable").scoped(SCOPE_WRITE),
+        Route::new("POST", "jails-delete").scoped(SCOPE_WRITE),
+        Route::new("PUT", "jails-group").scoped(SCOPE_WRITE),
+        Route::new("GET", "presets").scoped(SCOPE_READ),
+        Route::new("POST", "jails/test").scoped(SCOPE_WRITE),
+        Route::new("GET", "status").scoped(SCOPE_READ),
+        Route::new("GET", "settings").scoped(SCOPE_READ),
+        Route::new("PUT", "settings").scoped(SCOPE_WRITE),
+        Route::new("GET", "bans").scoped(SCOPE_READ),
+        Route::new("POST", "bans").scoped(SCOPE_WRITE),
+        Route::new("DELETE", "bans").scoped(SCOPE_WRITE),
+        Route::new("GET", "firewall/rules").scoped(SCOPE_READ),
+    ]
+}
+
+/// 实现 `gately_module::Module` 的 guard 模块外壳。
+pub struct GuardModule {
+    runtime: Module,
+    config_dir: PathBuf,
+    initialized: bool,
+    started: bool,
+}
+
+impl Default for GuardModule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuardModule {
+    pub fn new() -> Self {
+        Self {
+            runtime: Module::with_default_store(),
+            config_dir: PathBuf::new(),
+            initialized: false,
+            started: false,
+        }
+    }
+
+    pub fn runtime(&self) -> &Module {
+        &self.runtime
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+}
+
+impl ModuleTrait for GuardModule {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn title(&self) -> &'static str {
+        TITLE
+    }
+
+    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
+        self.config_dir = env.config_dir.clone();
+        self.runtime.set_settings(Settings::default());
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn start(&mut self, runtime: &ModuleRuntime) -> Result<(), ModuleError> {
+        if runtime.is_cancelled() {
+            return Err(ModuleError("runtime cancelled".to_owned()));
+        }
+        if !self.initialized {
+            return Err(ModuleError("guard 模块尚未初始化".to_owned()));
+        }
+        self.runtime.start();
+        self.started = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), ModuleError> {
+        if self.started {
+            self.runtime.stop();
+            self.started = false;
+        }
+        Ok(())
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        routes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1290,28 @@ mod tests {
 
         module.stop();
         assert!(!tls_enabled());
+    }
+
+    #[test]
+    fn module_routes_match_go_contract() {
+        let all = routes();
+        assert_eq!(all.len(), 19);
+        assert_eq!(all[0], Route::new("GET", "jails").scoped(SCOPE_READ));
+        assert_eq!(all[9], Route::new("PUT", "jails-group").scoped(SCOPE_WRITE));
+        assert_eq!(
+            all[11],
+            Route::new("POST", "jails/test").scoped(SCOPE_WRITE)
+        );
+        assert_eq!(
+            all[18],
+            Route::new("GET", "firewall/rules").scoped(SCOPE_READ)
+        );
+        assert!(all.iter().all(|route| route.scope.is_some()));
+        assert_eq!(
+            all.iter()
+                .filter(|route| route.scope == Some(SCOPE_WRITE))
+                .count(),
+            13
+        );
     }
 }

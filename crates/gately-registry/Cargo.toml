@@ -10,6 +10,7 @@ gately-cron = { path = "../gately-cron" }
 gately-nettools = { path = "../gately-nettools" }
 gately-webterminal = { path = "../gately-webterminal" }
 gately-docker = { path = "../gately-docker" }
+gately-guard = { path = "../gately-guard" }
 gately-notify = { path = "../gately-notify" }
 
 [features]

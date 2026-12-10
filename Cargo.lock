@@ -106,6 +106,7 @@ dependencies = [
  "gately-banlist",
  "gately-guardrules",
  "gately-iplist",
+ "gately-module",
  "gately-webprobe",
 ]
 
@@ -189,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "gately-cron",
  "gately-docker",
+ "gately-guard",
  "gately-module",
  "gately-nettools",
  "gately-notify",

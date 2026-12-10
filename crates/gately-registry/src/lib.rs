@@ -7,6 +7,8 @@
 use gately_cron::Module as CronModule;
 #[cfg(not(feature = "no_docker"))]
 use gately_docker::Module as DockerModule;
+#[cfg(not(feature = "no_guard"))]
+use gately_guard::GuardModule;
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 #[cfg(not(feature = "no_nettools"))]
 use gately_nettools::Module as NettoolsModule;
@@ -199,7 +201,7 @@ fn default_parts() -> Vec<Part> {
     parts.push(part!("waf", "waf"));
     parts.push(part!("webservice", "web"));
     #[cfg(not(feature = "no_guard"))]
-    parts.push(part!("guard"));
+    parts.push(Part::new("guard", guard_module));
     #[cfg(not(feature = "no_knock"))]
     parts.push(part!("knock"));
     #[cfg(not(feature = "no_wol"))]
@@ -380,6 +382,11 @@ fn docker_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(DockerModule::new())
 }
 
+#[cfg(not(feature = "no_guard"))]
+fn guard_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(GuardModule::new())
+}
+
 #[cfg(not(feature = "no_nettools"))]
 fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(NettoolsModule::new())
@@ -490,6 +497,30 @@ mod tests {
             gately_module::Route::new("POST", "containers/{id}/upgrade"),
             gately_module::Route::new("POST", "containers/{id}/files/upload"),
             gately_module::Route::new("GET", "containers/{id}/exec"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_guard"))]
+    #[test]
+    fn guard_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "guard")
+            .expect("guard 应已注册");
+        assert_eq!(module.title(), "入侵防护");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 19);
+        for route in [
+            gately_module::Route::new("GET", "jails").scoped("guard:read"),
+            gately_module::Route::new("POST", "jails/{key}/copy").scoped("guard:write"),
+            gately_module::Route::new("PUT", "jails-group").scoped("guard:write"),
+            gately_module::Route::new("POST", "jails/test").scoped("guard:write"),
+            gately_module::Route::new("GET", "status").scoped("guard:read"),
+            gately_module::Route::new("DELETE", "bans").scoped("guard:write"),
+            gately_module::Route::new("GET", "firewall/rules").scoped("guard:read"),
         ] {
             assert!(routes.contains(&route), "缺少路由 {:?}", route);
         }
