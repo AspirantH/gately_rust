@@ -18,6 +18,7 @@ members = [
     "crates/gately-hostname",
     "crates/gately-servername",
     "crates/gately-trustsrc",
+    "crates/gately-webprobe",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
