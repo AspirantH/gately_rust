@@ -35,6 +35,16 @@ pub const TRUST_RETRY: &str = "\x00retry";
 const PROC_NET_FILES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 const TCP_LISTEN: &str = "0A";
 const TCP_ESTABLISHED: &str = "01";
+/// 防火墙状态轮询周期。
+pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// 启动后尽快刷新端口的延迟。
+pub const EARLY_POLL_DELAY: Duration = Duration::from_secs(3);
+/// 每六个周期尝试重写一次未生效的规则。
+pub const RETRY_EVERY: u64 = 6;
+/// 模块端口登记的合并延迟。
+pub const OPEN_REFRESH_DELAY: Duration = Duration::from_millis(300);
+/// 两次封禁写入之间的最短间隔。
+pub const MIN_FLUSH_GAP: Duration = Duration::from_millis(250);
 
 /// 一次应用所需的全部外部输入；`registered` 与 `ports_ready` 对应 Go 的 `openports`。
 #[derive(Debug, Clone)]
@@ -81,6 +91,119 @@ pub struct PollResult {
     pub ports_ok: bool,
     pub trust_ok: bool,
     pub kernel_trap_changed: bool,
+}
+
+/// 一次手动循环驱动的输入事件；时间由调用方注入。
+#[derive(Debug, Clone, Copy)]
+pub struct LoopInput {
+    pub now: SystemTime,
+    /// 对应 `openports.Notify()`。
+    pub ports_changed: bool,
+    /// 对应 `trustsrc.Notify()`。
+    pub trust_changed: bool,
+    /// 封禁表变化带来的写入请求。
+    pub kick: bool,
+}
+
+impl Default for LoopInput {
+    fn default() -> Self {
+        Self {
+            now: UNIX_EPOCH,
+            ports_changed: false,
+            trust_changed: false,
+            kick: false,
+        }
+    }
+}
+
+/// 本轮应执行的动作；与 Go `firewall.loop` 的 select 分支一一对应。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopActions {
+    pub poll: bool,
+    pub retry: bool,
+    pub flush: bool,
+    pub refresh_ports: bool,
+    pub refresh_trust: bool,
+    /// 对应 Go 的 `onPorts` 回调，交给上层处理用户态诱饵等附属状态。
+    pub ports_changed: bool,
+}
+
+/// Go `firewall.loop` 的手动驱动版本；不启动线程，定时器按注入时间推进。
+#[derive(Debug, Clone)]
+pub struct LoopScheduler {
+    early_at: Option<SystemTime>,
+    next_tick: SystemTime,
+    tick: u64,
+    open_at: Option<SystemTime>,
+    flush_at: Option<SystemTime>,
+    last_flush: Option<SystemTime>,
+}
+
+impl LoopScheduler {
+    pub fn new(start: SystemTime) -> Self {
+        Self {
+            early_at: Some(start + EARLY_POLL_DELAY),
+            next_tick: start + POLL_INTERVAL,
+            tick: 0,
+            open_at: None,
+            flush_at: None,
+            last_flush: None,
+        }
+    }
+
+    /// 推进到 `input.now`，合并本轮事件并返回需要执行的动作。
+    pub fn advance(&mut self, input: LoopInput) -> LoopActions {
+        let mut actions = LoopActions::default();
+        let now = input.now;
+
+        if input.trust_changed {
+            actions.refresh_trust = true;
+        }
+        if input.ports_changed && self.open_at.is_none() {
+            self.open_at = Some(now + OPEN_REFRESH_DELAY);
+        }
+        if input.kick {
+            let wait = match self.last_flush {
+                Some(last) => MIN_FLUSH_GAP
+                    .checked_sub(now.duration_since(last).unwrap_or_default())
+                    .unwrap_or_default(),
+                None => Duration::ZERO,
+            };
+            if wait.is_zero() {
+                actions.flush = true;
+                self.last_flush = Some(now);
+            } else if self.flush_at.is_none() {
+                self.flush_at = Some(now + wait);
+            }
+        }
+
+        if self.early_at.is_some_and(|at| now >= at) {
+            self.early_at = None;
+            actions.poll = true;
+        }
+        if self.open_at.is_some_and(|at| now >= at) {
+            self.open_at = None;
+            actions.refresh_ports = true;
+            actions.ports_changed = true;
+        }
+        if self.flush_at.is_some_and(|at| now >= at) {
+            self.flush_at = None;
+            actions.flush = true;
+            self.last_flush = Some(now);
+        }
+        if now >= self.next_tick {
+            self.tick += 1;
+            if self.tick.is_multiple_of(RETRY_EVERY) {
+                actions.retry = true;
+            }
+            actions.flush = true;
+            actions.poll = true;
+            actions.ports_changed = true;
+            self.last_flush = Some(now);
+            self.next_tick = now + POLL_INTERVAL;
+        }
+        actions
+    }
 }
 
 /// `portSets` 的计算结果。
@@ -1104,6 +1227,33 @@ impl Firewall {
         self.with_trap_change(result, before)
     }
 
+    /// 推进循环调度器并执行本轮动作；`ports_changed` 由调用方决定是否通知用户态诱饵。
+    pub fn drive_loop(
+        &mut self,
+        scheduler: &mut LoopScheduler,
+        input: LoopInput,
+        poll: &PollInput,
+        entries: &[Entry],
+    ) -> LoopActions {
+        let actions = scheduler.advance(input);
+        if actions.retry {
+            self.retry_once(poll.now, poll.listening.clone());
+        }
+        if actions.flush {
+            let _ = self.flush(entries, poll.now);
+        }
+        if actions.refresh_ports {
+            self.refresh_ports(poll.now, poll.listening.clone());
+        }
+        if actions.refresh_trust {
+            self.refresh_trust(poll);
+        }
+        if actions.poll {
+            self.poll_once(poll);
+        }
+        actions
+    }
+
     /// 按封禁表当前内容对账已写入的规则。
     pub fn flush(&mut self, entries: &[Entry], now: SystemTime) -> Result<(), RunError> {
         if !self.status.active || !self.dirty {
@@ -1722,5 +1872,167 @@ mod tests {
             .iter()
             .any(|call| call.contains("iptables-restore")
                 && call.contains("-s 1.2.3.4/32 -j RETURN")));
+    }
+
+    #[test]
+    fn loop_scheduler_follows_go_timers() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut scheduler = LoopScheduler::new(start);
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_secs(2),
+                ..LoopInput::default()
+            }),
+            LoopActions::default()
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_secs(3),
+                ..LoopInput::default()
+            }),
+            LoopActions {
+                poll: true,
+                ..LoopActions::default()
+            }
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_secs(10),
+                ..LoopInput::default()
+            }),
+            LoopActions {
+                poll: true,
+                flush: true,
+                ports_changed: true,
+                ..LoopActions::default()
+            }
+        );
+        for tick in 2..RETRY_EVERY {
+            let actions = scheduler.advance(LoopInput {
+                now: start + Duration::from_secs(10 * tick),
+                ..LoopInput::default()
+            });
+            assert!(!actions.retry, "tick {tick} 不应重试");
+            assert!(actions.poll && actions.flush);
+        }
+        let actions = scheduler.advance(LoopInput {
+            now: start + Duration::from_secs(10 * RETRY_EVERY),
+            ..LoopInput::default()
+        });
+        assert!(actions.retry);
+        assert!(actions.poll && actions.flush && actions.ports_changed);
+    }
+
+    #[test]
+    fn loop_scheduler_coalesces_ports_and_flush() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut scheduler = LoopScheduler::new(start);
+        scheduler.advance(LoopInput {
+            now: start + Duration::from_secs(10),
+            ..LoopInput::default()
+        });
+
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(10_100),
+                kick: true,
+                ..LoopInput::default()
+            }),
+            LoopActions::default()
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(10_200),
+                kick: true,
+                ..LoopInput::default()
+            }),
+            LoopActions::default()
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(10_250),
+                ..LoopInput::default()
+            }),
+            LoopActions {
+                flush: true,
+                ..LoopActions::default()
+            }
+        );
+
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(11_000),
+                ports_changed: true,
+                ..LoopInput::default()
+            }),
+            LoopActions::default()
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(11_200),
+                ports_changed: true,
+                ..LoopInput::default()
+            }),
+            LoopActions::default()
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(11_300),
+                ..LoopInput::default()
+            }),
+            LoopActions {
+                refresh_ports: true,
+                ports_changed: true,
+                ..LoopActions::default()
+            }
+        );
+        assert_eq!(
+            scheduler.advance(LoopInput {
+                now: start + Duration::from_millis(11_400),
+                trust_changed: true,
+                ..LoopInput::default()
+            }),
+            LoopActions {
+                refresh_trust: true,
+                ..LoopActions::default()
+            }
+        );
+    }
+
+    #[test]
+    fn drive_loop_executes_early_poll() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        firewall.apply(&input(start, Vec::new()));
+        let mut scheduler = LoopScheduler::new(start);
+        let at = start + EARLY_POLL_DELAY;
+        let poll = PollInput {
+            now: at,
+            listening: Some(HashSet::from([443])),
+            ..PollInput::default()
+        };
+
+        let actions = firewall.drive_loop(
+            &mut scheduler,
+            LoopInput {
+                now: at,
+                ..LoopInput::default()
+            },
+            &poll,
+            &[],
+        );
+        assert_eq!(
+            actions,
+            LoopActions {
+                poll: true,
+                ..LoopActions::default()
+            }
+        );
+        assert_eq!(firewall.snapshot().checked_at, Some(at));
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("nft -j list table inet gately")));
     }
 }
