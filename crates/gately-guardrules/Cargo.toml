@@ -1,0 +1,9 @@
+[package]
+name = "gately-guardrules"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-webprobe = { path = "../gately-webprobe" }
+regex = "1"
