@@ -6,7 +6,7 @@
 use crate::firewall::{
     add_counts, allow_prefixes, build_script_with, classify, clone_counts, merge_prefixes,
     parse_nft_counters, plan_nft_flush, prefix_strings, split_families, write_elements, Counts,
-    FirewallStatus, RedirPorts, BACKEND_IPT, BACKEND_NFT, REASON_DISABLED, REASON_ERROR,
+    FirewallStatus, PortHits, RedirPorts, BACKEND_IPT, BACKEND_NFT, REASON_DISABLED, REASON_ERROR,
     REASON_MISSING, REASON_UNSUPPORTED, TABLE_NAME,
 };
 use crate::iptables::{
@@ -17,7 +17,7 @@ use crate::runtime::{
     RunError, SystemLookup,
 };
 use crate::{merge_port_ranges, parse_port_ranges, PortRange, Settings};
-use gately_banlist::Entry;
+use gately_banlist::{key_for, Entry, SOURCE_SCAN, SOURCE_TRAP};
 use gately_iplist::{unmap, Prefix};
 use gately_trustsrc::Source;
 use std::collections::{HashMap, HashSet};
@@ -45,6 +45,14 @@ pub const RETRY_EVERY: u64 = 6;
 pub const OPEN_REFRESH_DELAY: Duration = Duration::from_millis(300);
 /// 两次封禁写入之间的最短间隔。
 pub const MIN_FLUSH_GAP: Duration = Duration::from_millis(250);
+/// 扫描计数的滑动窗口。
+pub const SCAN_WINDOW: Duration = Duration::from_secs(60);
+/// 同时计数的可疑来源上限。
+pub const SCAN_TRACK_MAX: usize = 16_384;
+/// 握手命中写入封禁表前的合并时间。
+pub const HS_BATCH_DELAY: Duration = Duration::from_secs(1);
+/// 每个扫描来源记录的目的端口上限。
+pub const MAX_SCAN_PORTS: usize = 64;
 
 /// 一次应用所需的全部外部输入；`registered` 与 `ports_ready` 对应 Go 的 `openports`。
 #[derive(Debug, Clone)]
@@ -204,6 +212,46 @@ impl LoopScheduler {
         }
         actions
     }
+}
+
+/// 已完成握手的连接类别，与 Go 的 `hsTrap` / `hsScan` 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeKind {
+    Trap,
+    Scan,
+}
+
+impl HandshakeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trap => "trap",
+            Self::Scan => "scan",
+        }
+    }
+}
+
+/// 一次握手的处置结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeOutcome {
+    Ignored,
+    Counted,
+    Banned,
+}
+
+/// 一个可疑来源在当前窗口内的扫描计数。
+#[derive(Debug, Clone)]
+struct ScanCount {
+    start: SystemTime,
+    count: i32,
+    ports: Vec<u16>,
+}
+
+/// 一批待导入封禁表的握手命中。
+#[derive(Debug, Clone)]
+pub struct BanBatch {
+    pub source: &'static str,
+    pub addrs: Vec<IpAddr>,
+    pub ports: PortHits,
 }
 
 /// `portSets` 的计算结果。
@@ -566,6 +614,10 @@ pub struct Firewall {
     trusted: Vec<Prefix>,
     trust_text: String,
     trust_lapsed: HashMap<TrustKey, bool>,
+    scans: HashMap<String, ScanCount>,
+    pending: HashMap<&'static str, Vec<IpAddr>>,
+    pending_ports: PortHits,
+    pending_due: Option<SystemTime>,
 }
 
 impl Firewall {
@@ -597,6 +649,10 @@ impl Firewall {
             trusted: Vec::new(),
             trust_text: String::new(),
             trust_lapsed: HashMap::new(),
+            scans: HashMap::new(),
+            pending: HashMap::new(),
+            pending_ports: PortHits::new(),
+            pending_due: None,
         }
     }
 
@@ -1225,6 +1281,125 @@ impl Firewall {
             result.reapplied = true;
         }
         self.with_trap_change(result, before)
+    }
+
+    fn count_hit(&mut self, kind: &str) {
+        *self.base_hits.entry(kind.to_owned()).or_insert(0) += 1;
+        *self.status.hits.entry(kind.to_owned()).or_insert(0) += 1;
+    }
+
+    fn queue_ban(&mut self, source: &'static str, addr: IpAddr, ports: &[u16], now: SystemTime) {
+        let addrs = self.pending.entry(source).or_default();
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+        for port in ports {
+            if *port > 0 {
+                self.pending_ports.add(addr, *port);
+            }
+        }
+        if self.pending_due.is_none() {
+            self.pending_due = Some(now + HS_BATCH_DELAY);
+        }
+    }
+
+    /// 处理一个完成握手的重定向连接；调用方负责在真实监听中完成握手并读取原目的端口。
+    pub fn on_handshake(
+        &mut self,
+        kind: HandshakeKind,
+        addr: IpAddr,
+        port: u16,
+        now: SystemTime,
+    ) -> HandshakeOutcome {
+        let addr = unmap(addr);
+        if !self.status.active
+            || !self.redir_ok
+            || addr.is_loopback()
+            || addr.is_unspecified()
+            || prefixes_contain(&allow_prefixes(&self.combined_allow()), addr)
+        {
+            return HandshakeOutcome::Ignored;
+        }
+        let settings = self.effective_settings();
+        match kind {
+            HandshakeKind::Trap => {
+                if !settings.trap.enable {
+                    return HandshakeOutcome::Ignored;
+                }
+                self.count_hit(kind.as_str());
+                self.queue_ban(SOURCE_TRAP, addr, &[port], now);
+            }
+            HandshakeKind::Scan => {
+                if !settings.scan.enable {
+                    return HandshakeOutcome::Ignored;
+                }
+                self.count_hit(kind.as_str());
+                let need = if addr.is_ipv6() && settings.scan.ipv6_strict {
+                    1
+                } else {
+                    settings.scan.threshold + 1
+                };
+                let key = key_for(addr);
+                let expired = self.scans.get(&key).is_some_and(|count| {
+                    now.duration_since(count.start).unwrap_or_default() >= SCAN_WINDOW
+                });
+                if expired || !self.scans.contains_key(&key) {
+                    if !expired && self.scans.len() >= SCAN_TRACK_MAX {
+                        self.scans.retain(|_, count| {
+                            now.duration_since(count.start).unwrap_or_default() < SCAN_WINDOW
+                        });
+                        if self.scans.len() >= SCAN_TRACK_MAX {
+                            return HandshakeOutcome::Counted;
+                        }
+                    }
+                    self.scans.insert(
+                        key.clone(),
+                        ScanCount {
+                            start: now,
+                            count: 0,
+                            ports: Vec::new(),
+                        },
+                    );
+                }
+                let count = self
+                    .scans
+                    .get_mut(&key)
+                    .expect("the scan counter was just inserted");
+                count.count += 1;
+                if port > 0 && !count.ports.contains(&port) && count.ports.len() < MAX_SCAN_PORTS {
+                    count.ports.push(port);
+                }
+                if count.count >= need {
+                    let count = self.scans.remove(&key).expect("scan counter exists");
+                    self.queue_ban(SOURCE_SCAN, addr, &count.ports, now);
+                    return HandshakeOutcome::Banned;
+                }
+                return HandshakeOutcome::Counted;
+            }
+        }
+        HandshakeOutcome::Banned
+    }
+
+    /// 取走已经到期的握手封禁批次；未到 1 秒合并时间时返回空列表。
+    pub fn flush_pending(&mut self, now: SystemTime) -> Vec<BanBatch> {
+        if self.pending_due.is_some_and(|due| now < due) {
+            return Vec::new();
+        }
+        self.pending_due = None;
+        let mut batches = Vec::new();
+        for source in [SOURCE_TRAP, SOURCE_SCAN] {
+            if let Some(addrs) = self.pending.remove(source) {
+                if !addrs.is_empty() {
+                    batches.push(BanBatch {
+                        source,
+                        addrs,
+                        ports: self.pending_ports.clone(),
+                    });
+                }
+            }
+        }
+        self.pending_ports = PortHits::new();
+        batches
     }
 
     /// 推进循环调度器并执行本轮动作；`ports_changed` 由调用方决定是否通知用户态诱饵。
@@ -2034,5 +2209,224 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.contains("nft -j list table inet gately")));
+    }
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    fn handshake_firewall(now: SystemTime, config: Settings, allow: Vec<Prefix>) -> Firewall {
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner), "nft");
+        let mut cfg = input(now, Vec::new());
+        cfg.settings = config;
+        cfg.allow = allow;
+        firewall.apply(&cfg);
+        firewall
+    }
+
+    #[test]
+    fn handshake_trap_bans_first_hit_and_batches() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut firewall = handshake_firewall(now, settings(), Vec::new());
+        let addr = ip("203.0.113.5");
+
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Trap, addr, 23, now),
+            HandshakeOutcome::Banned
+        );
+        assert_eq!(firewall.snapshot().hits["trap"], 1);
+        assert_eq!(firewall.base_hits["trap"], 1);
+        assert!(firewall
+            .flush_pending(now + HS_BATCH_DELAY - Duration::from_millis(1))
+            .is_empty());
+
+        let batches = firewall.flush_pending(now + HS_BATCH_DELAY);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].source, SOURCE_TRAP);
+        assert_eq!(batches[0].addrs, vec![addr]);
+        assert_eq!(
+            batches[0].ports.get(&key_for(addr)),
+            Some(&[23][..]),
+            "封禁原因应带原目的端口"
+        );
+        assert!(firewall.flush_pending(now + HS_BATCH_DELAY).is_empty());
+        assert!(firewall.pending_ports.is_empty());
+    }
+
+    #[test]
+    fn handshake_scan_threshold_and_window() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut config = settings();
+        config.scan.threshold = 3;
+        let mut firewall = handshake_firewall(now, config, Vec::new());
+        let scanner = ip("198.51.100.7");
+
+        for (i, port) in [1001, 1002, 1003].into_iter().enumerate() {
+            let at = now + Duration::from_secs(i as u64);
+            assert_eq!(
+                firewall.on_handshake(HandshakeKind::Scan, scanner, port, at),
+                HandshakeOutcome::Counted,
+                "第 {} 次未超过阈值，不应封禁",
+                i + 1
+            );
+            assert!(firewall.flush_pending(at + HS_BATCH_DELAY).is_empty());
+        }
+        assert_eq!(
+            firewall.on_handshake(
+                HandshakeKind::Scan,
+                scanner,
+                1004,
+                now + Duration::from_secs(3)
+            ),
+            HandshakeOutcome::Banned
+        );
+        let batches = firewall.flush_pending(now + Duration::from_secs(4));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].source, SOURCE_SCAN);
+        assert_eq!(batches[0].addrs, vec![scanner]);
+        assert_eq!(
+            batches[0].ports.get(&key_for(scanner)),
+            Some(&[1001, 1002, 1003, 1004][..])
+        );
+        assert_eq!(firewall.snapshot().hits["scan"], 4);
+
+        let other = ip("198.51.100.8");
+        for port in [2001, 2002, 2003] {
+            assert_eq!(
+                firewall.on_handshake(HandshakeKind::Scan, other, port, now),
+                HandshakeOutcome::Counted
+            );
+        }
+        let key = key_for(other);
+        assert_eq!(firewall.scans[&key].count, 3);
+        firewall.scans.get_mut(&key).unwrap().start = now - SCAN_WINDOW - Duration::from_secs(1);
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Scan, other, 2004, now),
+            HandshakeOutcome::Counted
+        );
+        assert_eq!(firewall.scans[&key].count, 1, "窗口过期后应重新计数");
+        assert_eq!(firewall.scans[&key].ports, vec![2004]);
+    }
+
+    #[test]
+    fn handshake_scan_dedups_and_caps_ports() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut config = settings();
+        config.scan.threshold = 100;
+        let mut firewall = handshake_firewall(now, config, Vec::new());
+        let scanner = ip("198.51.100.9");
+        let key = key_for(scanner);
+
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Scan, scanner, 3000, now),
+            HandshakeOutcome::Counted
+        );
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Scan, scanner, 3000, now),
+            HandshakeOutcome::Counted
+        );
+        assert_eq!(firewall.scans[&key].count, 2);
+        assert_eq!(firewall.scans[&key].ports, vec![3000]);
+
+        for offset in 0..80u16 {
+            assert_eq!(
+                firewall.on_handshake(HandshakeKind::Scan, scanner, 4000 + offset, now),
+                HandshakeOutcome::Counted
+            );
+        }
+        assert_eq!(firewall.scans[&key].count, 82);
+        assert_eq!(firewall.scans[&key].ports.len(), MAX_SCAN_PORTS);
+        assert_eq!(firewall.scans[&key].ports.first(), Some(&3000));
+    }
+
+    #[test]
+    fn handshake_ipv6_strict_bans_first_hit_after_ready() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let mut config = settings();
+        config.scan.threshold = 3;
+        config.scan.ipv6_strict = true;
+        let mut firewall = handshake_firewall(now, config, Vec::new());
+        let before_ready = ip("2001:db8:9::1");
+
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Scan, before_ready, 80, now),
+            HandshakeOutcome::Counted
+        );
+        assert!(firewall.flush_pending(now + HS_BATCH_DELAY).is_empty());
+
+        firewall.strict_ready = true;
+        let after_ready = ip("2001:db8:a::1");
+        assert_eq!(
+            firewall.on_handshake(
+                HandshakeKind::Scan,
+                after_ready,
+                81,
+                now + Duration::from_secs(2),
+            ),
+            HandshakeOutcome::Banned
+        );
+        let batches = firewall.flush_pending(now + Duration::from_secs(3));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].source, SOURCE_SCAN);
+        assert_eq!(batches[0].addrs, vec![after_ready]);
+    }
+
+    #[test]
+    fn handshake_ignores_allow_trusted_loopback_and_inactive_firewall() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let allow = vec![Prefix::parse("203.0.113.0/24").unwrap()];
+        let mut firewall = handshake_firewall(now, settings(), allow);
+        firewall.trusted = vec![Prefix::from_addr(ip("198.51.100.20"))];
+
+        for value in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "203.0.113.9",
+            "198.51.100.20",
+        ] {
+            assert_eq!(
+                firewall.on_handshake(HandshakeKind::Trap, ip(value), 23, now),
+                HandshakeOutcome::Ignored,
+                "{value} 不应计入握手封禁"
+            );
+        }
+        assert_eq!(firewall.snapshot().hits.get("trap"), None);
+
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Trap, ip("198.51.100.30"), 23, now),
+            HandshakeOutcome::Banned
+        );
+        let batches = firewall.flush_pending(now + HS_BATCH_DELAY);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].source, SOURCE_TRAP);
+        assert_eq!(batches[0].addrs, vec![ip("198.51.100.30")]);
+
+        firewall.redir_ok = false;
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Trap, ip("198.51.100.31"), 23, now),
+            HandshakeOutcome::Ignored
+        );
+        firewall.redir_ok = true;
+        firewall.status.active = false;
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Trap, ip("198.51.100.32"), 23, now),
+            HandshakeOutcome::Ignored
+        );
+        firewall.status.active = true;
+        firewall.settings.trap.enable = false;
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Trap, ip("198.51.100.33"), 23, now),
+            HandshakeOutcome::Ignored
+        );
+        firewall.settings.trap.enable = true;
+        firewall.settings.scan.enable = false;
+        assert_eq!(
+            firewall.on_handshake(HandshakeKind::Scan, ip("198.51.100.34"), 1000, now),
+            HandshakeOutcome::Ignored
+        );
+        assert_eq!(firewall.snapshot().hits["trap"], 1);
     }
 }
