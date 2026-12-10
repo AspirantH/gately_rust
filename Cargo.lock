@@ -110,6 +110,7 @@ dependencies = [
  "gately-guardrules",
  "gately-iplist",
  "gately-module",
+ "gately-trustsrc",
  "gately-webprobe",
  "serde",
  "serde_json",

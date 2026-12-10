@@ -8,6 +8,7 @@ license = "Apache-2.0"
 gately-banlist = { path = "../gately-banlist" }
 gately-guardrules = { path = "../gately-guardrules" }
 gately-iplist = { path = "../gately-iplist" }
+gately-trustsrc = { path = "../gately-trustsrc" }
 gately-webprobe = { path = "../gately-webprobe" }
 gately-module = { path = "../gately-module" }
 gately-config = { path = "../gately-config" }

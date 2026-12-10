@@ -4,8 +4,9 @@
 //! 轮询由调用方逐次驱动，握手监听、用户态诱饵与模块路由留待后续切片。
 
 use crate::firewall::{
-    add_counts, build_script_with, classify, clone_counts, parse_nft_counters, plan_nft_flush,
-    Counts, FirewallStatus, RedirPorts, BACKEND_IPT, BACKEND_NFT, REASON_DISABLED, REASON_ERROR,
+    add_counts, allow_prefixes, build_script_with, classify, clone_counts, merge_prefixes,
+    parse_nft_counters, plan_nft_flush, prefix_strings, split_families, write_elements, Counts,
+    FirewallStatus, RedirPorts, BACKEND_IPT, BACKEND_NFT, REASON_DISABLED, REASON_ERROR,
     REASON_MISSING, REASON_UNSUPPORTED, TABLE_NAME,
 };
 use crate::iptables::{
@@ -17,18 +18,23 @@ use crate::runtime::{
 };
 use crate::{merge_port_ranges, parse_port_ranges, PortRange, Settings};
 use gately_banlist::Entry;
-use gately_iplist::Prefix;
+use gately_iplist::{unmap, Prefix};
+use gately_trustsrc::Source;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const STRICT_GRACE: Duration = Duration::from_secs(15);
 /// 端口停止监听后仍视为开放的时间，与 Go 的 `portGrace` 一致。
 pub const PORT_GRACE: Duration = Duration::from_secs(600);
+/// 写入失败后的哨兵值；与任何实际来源文本都不同，保证下次轮询重试。
+pub const TRUST_RETRY: &str = "\x00retry";
 const PROC_NET_FILES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 const TCP_LISTEN: &str = "0A";
+const TCP_ESTABLISHED: &str = "01";
 
 /// 一次应用所需的全部外部输入；`registered` 与 `ports_ready` 对应 Go 的 `openports`。
 #[derive(Debug, Clone)]
@@ -50,6 +56,21 @@ pub struct FirewallInput {
 pub struct PollInput {
     pub now: SystemTime,
     pub listening: Option<HashSet<u16>>,
+    /// 本轮可信来源快照；调用方通常传入 `gately_trustsrc::all()`。
+    pub trusted: Vec<Source>,
+    /// 已建立连接对端；`None` 时从 `/proc/net/tcp{,6}` 读取。
+    pub established: Option<HashMap<u16, HashSet<IpAddr>>>,
+}
+
+impl Default for PollInput {
+    fn default() -> Self {
+        Self {
+            now: UNIX_EPOCH,
+            listening: None,
+            trusted: Vec::new(),
+            established: None,
+        }
+    }
 }
 
 /// 单次轮询产生且需要上层继续处理的状态变化。
@@ -58,6 +79,7 @@ pub struct PollResult {
     pub checked: bool,
     pub reapplied: bool,
     pub ports_ok: bool,
+    pub trust_ok: bool,
     pub kernel_trap_changed: bool,
 }
 
@@ -215,6 +237,184 @@ pub fn port_sets(
     }
 }
 
+/// 一次可信来源登记的标识；期限变化视为新的登记，与 Go 的 `trustKey` 一致。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrustKey {
+    pub addr: IpAddr,
+    pub port: i32,
+    pub until: SystemTime,
+}
+
+fn trust_key(source: &Source) -> TrustKey {
+    TrustKey {
+        addr: source
+            .addr
+            .map(unmap)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        port: source.port,
+        until: source.until,
+    }
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let pair = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(pair, 16).ok()
+        })
+        .collect()
+}
+
+fn normalize_proc_addr(raw: &mut [u8]) {
+    for word in raw.as_chunks_mut::<4>().0 {
+        let value = u32::from_be_bytes(*word);
+        let value = if cfg!(target_endian = "little") {
+            value.swap_bytes()
+        } else {
+            value
+        };
+        *word = value.to_be_bytes();
+    }
+}
+
+/// 解析 `/proc/net/tcp{,6}` 中的十六进制远端地址并还原为网络字节序。
+pub fn parse_proc_addr(text: &str) -> Option<IpAddr> {
+    let mut raw = decode_hex(text)?;
+    if raw.len() != 4 && raw.len() != 16 {
+        return None;
+    }
+    normalize_proc_addr(&mut raw);
+    let addr = match raw.len() {
+        4 => IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3])),
+        16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&raw);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+        _ => return None,
+    };
+    Some(unmap(addr))
+}
+
+/// 解析已建立连接：本机端口在 `ports` 中时，记录远端地址。
+pub fn parse_established(
+    text: &str,
+    ports: &HashSet<u16>,
+    out: &mut HashMap<u16, HashSet<IpAddr>>,
+) {
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[3] != TCP_ESTABLISHED {
+            continue;
+        }
+        let Some((_, local_port)) = fields[1].split_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(local_port, 16) else {
+            continue;
+        };
+        if !ports.contains(&port) {
+            continue;
+        }
+        let Some((remote, _)) = fields[2].split_once(':') else {
+            continue;
+        };
+        let Some(addr) = parse_proc_addr(remote) else {
+            continue;
+        };
+        out.entry(port).or_default().insert(addr);
+    }
+}
+
+fn established_peers(ports: &HashSet<u16>) -> Result<HashMap<u16, HashSet<IpAddr>>, String> {
+    let mut out = HashMap::new();
+    let mut found = false;
+    for name in PROC_NET_FILES {
+        let Ok(text) = fs::read_to_string(name) else {
+            continue;
+        };
+        found = true;
+        parse_established(&text, ports, &mut out);
+    }
+    if found {
+        Ok(out)
+    } else {
+        Err("无法读取 /proc/net/tcp".to_owned())
+    }
+}
+
+/// 计算当前有效的可信来源与永久失效的登记。
+pub fn effective_trusted(
+    list: &[Source],
+    now: SystemTime,
+    lapsed: &HashMap<TrustKey, bool>,
+    peers: &HashMap<u16, HashSet<IpAddr>>,
+    peers_ok: bool,
+) -> (Vec<Prefix>, HashMap<TrustKey, bool>) {
+    if list.is_empty() {
+        return (Vec::new(), HashMap::new());
+    }
+    let mut ports = HashSet::new();
+    for source in list {
+        let key = trust_key(source);
+        let expired = now.duration_since(source.until).is_ok();
+        if source.port > 0
+            && source.port <= i32::from(u16::MAX)
+            && expired
+            && !lapsed.get(&key).copied().unwrap_or(false)
+        {
+            ports.insert(source.port as u16);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut next = HashMap::new();
+    for source in list {
+        let Some(addr) = source.addr else {
+            continue;
+        };
+        let addr = unmap(addr);
+        if now.duration_since(source.until).is_err() {
+            out.push(Prefix::from_addr(addr));
+            continue;
+        }
+        if source.port <= 0 {
+            continue;
+        }
+        let key = trust_key(source);
+        if lapsed.get(&key).copied().unwrap_or(false) {
+            next.insert(key, true);
+            continue;
+        }
+        let connected = source.port <= i32::from(u16::MAX)
+            && peers
+                .get(&(source.port as u16))
+                .is_some_and(|addrs| addrs.contains(&addr));
+        if connected {
+            out.push(Prefix::from_addr(addr));
+        } else if peers_ok {
+            next.insert(key, true);
+        }
+    }
+    if next.is_empty() {
+        next = HashMap::new();
+    }
+    (merge_prefixes(&out), next)
+}
+
+/// 判断地址是否落在任一网段中；与 Go 的 `prefixesContain` 一致。
+pub fn prefixes_contain(list: &[Prefix], addr: IpAddr) -> bool {
+    let addr = unmap(addr);
+    list.iter().any(|prefix| prefix.contains(addr))
+}
+
 /// guard 防火墙状态容器；所有写规则都通过注入的命令执行器完成。
 pub struct Firewall {
     runner: Arc<dyn CommandRunner>,
@@ -240,6 +440,9 @@ pub struct Firewall {
     config: Option<FirewallInput>,
     own: HashSet<u16>,
     seen: HashMap<u16, SystemTime>,
+    trusted: Vec<Prefix>,
+    trust_text: String,
+    trust_lapsed: HashMap<TrustKey, bool>,
 }
 
 impl Firewall {
@@ -268,6 +471,9 @@ impl Firewall {
             config: None,
             own: HashSet::new(),
             seen: HashMap::new(),
+            trusted: Vec::new(),
+            trust_text: String::new(),
+            trust_lapsed: HashMap::new(),
         }
     }
 
@@ -668,6 +874,99 @@ impl Firewall {
         true
     }
 
+    fn combined_allow(&self) -> Vec<Prefix> {
+        let mut allow = self
+            .config
+            .as_ref()
+            .map(|config| config.allow.clone())
+            .unwrap_or_default();
+        allow.extend_from_slice(&self.trusted);
+        merge_prefixes(&allow_prefixes(&allow))
+    }
+
+    fn rewrite_allow(&mut self, allow: &[Prefix]) -> bool {
+        if !self.status.active {
+            return true;
+        }
+        if let Some(backend) = self.ipt.clone() {
+            if !self.redir_ok {
+                return true;
+            }
+            let plan = IptPlan {
+                allow: allow.to_vec(),
+                open: self.open.clone(),
+                trap: self.trap.clone(),
+                redir: self.redir,
+                ..IptPlan::default()
+            };
+            if backend
+                .restore_nat(&*self.runner, &self.effective_settings(), &plan)
+                .is_ok()
+            {
+                return true;
+            }
+            self.resync = true;
+            return false;
+        }
+        let Some(nft) = self.nft.clone() else {
+            return true;
+        };
+        let (allow4, allow6) = split_families(allow);
+        let mut script =
+            format!("flush set inet {TABLE_NAME} allow4\nflush set inet {TABLE_NAME} allow6\n");
+        write_elements(&mut script, "allow4", &prefix_strings(&allow4));
+        write_elements(&mut script, "allow6", &prefix_strings(&allow6));
+        self.runner.run(&script, &nft, &["-f", "-"]).is_ok()
+    }
+
+    fn refresh_trust(&mut self, poll: &PollInput) -> bool {
+        let mut ports = HashSet::new();
+        for source in &poll.trusted {
+            let expired = poll.now.duration_since(source.until).is_ok();
+            if source.port > 0
+                && source.port <= i32::from(u16::MAX)
+                && expired
+                && !self
+                    .trust_lapsed
+                    .get(&trust_key(source))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                ports.insert(source.port as u16);
+            }
+        }
+        let (peers, peers_ok) = if ports.is_empty() {
+            (HashMap::new(), false)
+        } else if let Some(established) = &poll.established {
+            (established.clone(), true)
+        } else {
+            match established_peers(&ports) {
+                Ok(peers) => (peers, true),
+                Err(_) => (HashMap::new(), false),
+            }
+        };
+        let (trusted, lapsed) = effective_trusted(
+            &poll.trusted,
+            poll.now,
+            &self.trust_lapsed,
+            &peers,
+            peers_ok,
+        );
+        self.trust_lapsed = lapsed;
+        let text = prefix_strings(&trusted).join(",");
+        if text == self.trust_text {
+            return true;
+        }
+        self.trusted = trusted;
+        self.trust_text = text;
+        let allow = self.combined_allow();
+        if !self.rewrite_allow(&allow) {
+            self.trust_text = TRUST_RETRY.to_owned();
+            return false;
+        }
+        true
+    }
+
     fn reapply(&mut self, now: SystemTime, supplied: Option<HashSet<u16>>) {
         let Some(mut config) = self.config.clone() else {
             return;
@@ -685,6 +984,7 @@ impl Firewall {
         config.trap = sets.trap;
         config.skipped = sets.skipped;
         config.now = now;
+        config.allow = self.combined_allow();
         self.apply_inner(&config, false);
     }
 
@@ -795,6 +1095,7 @@ impl Firewall {
 
         let ports_ok = self.refresh_ports(poll.now, poll.listening.clone());
         result.ports_ok = ports_ok;
+        result.trust_ok = self.refresh_trust(poll);
         if self.strict_due(poll.now, ports_ok) {
             self.strict_ready = true;
             self.reapply(poll.now, poll.listening.clone());
@@ -896,6 +1197,7 @@ mod tests {
         fail_nat: bool,
         nft_json: Arc<Mutex<String>>,
         list_error: Arc<Mutex<Option<String>>>,
+        allow_error: Arc<Mutex<Option<String>>>,
         save_text: Arc<Mutex<String>>,
     }
 
@@ -906,6 +1208,7 @@ mod tests {
                 fail_nat,
                 nft_json: Arc::new(Mutex::new(r#"{"nftables":[]}"#.to_owned())),
                 list_error: Arc::new(Mutex::new(None)),
+                allow_error: Arc::new(Mutex::new(None)),
                 save_text: Arc::new(Mutex::new(String::new())),
             }
         }
@@ -921,6 +1224,14 @@ mod tests {
         fn set_list_error(&self, message: impl Into<String>) {
             *self.list_error.lock().unwrap() = Some(message.into());
         }
+
+        fn set_allow_error(&self, message: impl Into<String>) {
+            *self.allow_error.lock().unwrap() = Some(message.into());
+        }
+
+        fn clear_allow_error(&self) {
+            *self.allow_error.lock().unwrap() = None;
+        }
     }
 
     impl CommandRunner for FakeRunner {
@@ -935,6 +1246,11 @@ mod tests {
                     return Err(RunError::new(message));
                 }
                 return Ok(self.nft_json.lock().unwrap().clone());
+            }
+            if stdin.contains("flush set inet gately allow4") {
+                if let Some(message) = self.allow_error.lock().unwrap().clone() {
+                    return Err(RunError::new(message));
+                }
             }
             if bin.ends_with("save") && args.contains(&"-t") {
                 return Ok(self.save_text.lock().unwrap().clone());
@@ -1138,6 +1454,7 @@ mod tests {
         let result = firewall.poll_once(&PollInput {
             now: at,
             listening: Some(HashSet::from([443])),
+            ..PollInput::default()
         });
         assert_eq!(
             result,
@@ -1145,6 +1462,7 @@ mod tests {
                 checked: true,
                 reapplied: false,
                 ports_ok: true,
+                trust_ok: true,
                 kernel_trap_changed: false,
             }
         );
@@ -1172,6 +1490,7 @@ mod tests {
         let result = firewall.poll_once(&PollInput {
             now: now + Duration::from_secs(1),
             listening: Some(HashSet::from([443])),
+            ..PollInput::default()
         });
         assert!(result.reapplied);
         assert!(firewall.active());
@@ -1197,11 +1516,13 @@ mod tests {
         let early = firewall.poll_once(&PollInput {
             now: now + Duration::from_secs(10),
             listening: Some(HashSet::from([443])),
+            ..PollInput::default()
         });
         assert!(!early.reapplied);
         let late = firewall.poll_once(&PollInput {
             now: now + Duration::from_secs(16),
             listening: Some(HashSet::from([443])),
+            ..PollInput::default()
         });
         assert!(late.reapplied);
         let calls = runner.calls();
@@ -1255,6 +1576,7 @@ mod tests {
         let result = firewall.poll_once(&PollInput {
             now: now + Duration::from_secs(1),
             listening: Some(HashSet::from([443])),
+            ..PollInput::default()
         });
         assert!(result.reapplied);
         assert!(firewall.active());
@@ -1263,5 +1585,142 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.contains("iptables-restore") && call.contains("443")));
+    }
+
+    fn source(addr: &str, port: i32, until: SystemTime) -> Source {
+        Source::new(addr.parse().unwrap(), port, until)
+    }
+
+    #[test]
+    fn parse_established_handles_proc_endianness() {
+        let text = concat!(
+            "sl  local_address                         remote_address                        st\n",
+            "  0: 00000000:1F40 0100007F:0016 01 00000000:00000000\n",
+            "  1: 00000000:1F40 0512A8C0:1F91 01 00000000:00000000\n",
+            "  2: 00000000000000000000000000000000:1F40 0000000000000000FFFF00000100007F:01BB 01 0\n",
+            "  3: 00000000:1F40 0512A8C0:1F92 0A 00000000:00000000\n",
+        );
+        let mut out = HashMap::new();
+        parse_established(text, &HashSet::from([8000]), &mut out);
+        assert_eq!(
+            out[&8000],
+            HashSet::from([
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "192.168.18.5".parse::<IpAddr>().unwrap(),
+            ])
+        );
+    }
+
+    #[test]
+    fn effective_trusted_lapses_only_when_peers_were_readable() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let expired = now - Duration::from_secs(1);
+        let future = now + Duration::from_secs(3600);
+        let list = vec![
+            source("1.2.3.4", 7000, expired),
+            source("5.6.7.8", 7001, expired),
+            source("9.9.9.9", 0, future),
+            Source::default(),
+        ];
+        let mut peers = HashMap::new();
+        peers.insert(7000, HashSet::from(["1.2.3.4".parse::<IpAddr>().unwrap()]));
+
+        let (trusted, lapsed) = effective_trusted(&list, now, &HashMap::new(), &peers, true);
+        assert_eq!(prefix_strings(&trusted), ["1.2.3.4", "9.9.9.9"]);
+        assert_eq!(lapsed.len(), 1);
+        assert!(lapsed.contains_key(&trust_key(&list[1])));
+
+        let (trusted, lapsed) =
+            effective_trusted(&list, now, &HashMap::new(), &HashMap::new(), false);
+        assert_eq!(prefix_strings(&trusted), ["9.9.9.9"]);
+        assert!(lapsed.is_empty());
+
+        let (trusted, lapsed) = effective_trusted(&list, now, &lapsed, &peers, true);
+        assert_eq!(prefix_strings(&trusted), ["1.2.3.4", "9.9.9.9"]);
+        assert_eq!(lapsed.len(), 1);
+    }
+
+    #[test]
+    fn poll_once_writes_trusted_allow_and_retries_after_failure() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        firewall.apply(&input(now, Vec::new()));
+
+        let first = PollInput {
+            now: now + Duration::from_secs(1),
+            listening: Some(HashSet::from([443])),
+            trusted: vec![source("1.2.3.4", 0, now + Duration::from_secs(3600))],
+            ..PollInput::default()
+        };
+        let result = firewall.poll_once(&first);
+        assert!(result.trust_ok);
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("add element inet gately allow4 { 1.2.3.4 }")));
+        let writes = calls
+            .iter()
+            .filter(|call| call.contains("flush set inet gately allow4"))
+            .count();
+
+        assert!(firewall.poll_once(&first).trust_ok);
+        assert_eq!(
+            runner
+                .calls()
+                .iter()
+                .filter(|call| call.contains("flush set inet gately allow4"))
+                .count(),
+            writes
+        );
+
+        runner.set_allow_error("nft busy");
+        let second = PollInput {
+            now: now + Duration::from_secs(2),
+            listening: Some(HashSet::from([443])),
+            trusted: vec![source("5.6.7.8", 0, now + Duration::from_secs(3600))],
+            ..PollInput::default()
+        };
+        assert!(!firewall.poll_once(&second).trust_ok);
+        assert_eq!(firewall.trust_text, TRUST_RETRY);
+
+        runner.clear_allow_error();
+        assert!(firewall.poll_once(&second).trust_ok);
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("add element inet gately allow4 { 5.6.7.8 }")));
+    }
+
+    #[test]
+    fn poll_once_writes_trusted_source_to_iptables_nat() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let backend = IptBackend {
+            families: vec![IptFamily {
+                bin: "iptables-legacy".to_owned(),
+                save: "iptables-save".to_owned(),
+                restore: "iptables-restore".to_owned(),
+                v6: false,
+                wait: false,
+            }],
+            ipset: "ipset".to_owned(),
+            version: String::new(),
+            redir_err: None,
+        };
+        let mut firewall = Firewall::with_ipt(Arc::new(runner.clone()), backend);
+        firewall.apply(&input(now, Vec::new()));
+        let result = firewall.poll_once(&PollInput {
+            now: now + Duration::from_secs(1),
+            listening: Some(HashSet::from([443])),
+            trusted: vec![source("1.2.3.4", 0, now + Duration::from_secs(3600))],
+            ..PollInput::default()
+        });
+        assert!(result.trust_ok);
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("iptables-restore")
+                && call.contains("-s 1.2.3.4/32 -j RETURN")));
     }
 }

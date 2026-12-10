@@ -2201,6 +2201,8 @@ mod tests {
 
     #[test]
     fn bans_save_debounce_and_expiry() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
         let dir = temp_config_dir("bans-delay");
         let store = ConfigStore::open(dir.clone()).unwrap();
         let module = Module::new(Arc::new(Store::new()));

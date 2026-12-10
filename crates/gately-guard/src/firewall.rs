@@ -157,7 +157,7 @@ pub fn timed_element(entry: &Entry, now: SystemTime) -> Option<(String, &'static
     Some((element, set, until))
 }
 
-fn write_elements(out: &mut String, set: &str, elements: &[String]) {
+pub fn write_elements(out: &mut String, set: &str, elements: &[String]) {
     for chunk in elements.chunks(ELEMENT_BATCH) {
         let _ = writeln!(
             out,
