@@ -8,6 +8,7 @@ use gately_banlist::{
     default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Entry, Options,
     Store, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
 };
+use gately_config::Store as ConfigStore;
 use gately_guardrules::{
     new_matcher, split_lines, Jail, LogMatcher, Matcher, TLSMatcher, WebMatcher, SOURCE_EVENT,
     SOURCE_TLS, SOURCE_WEB,
@@ -15,6 +16,7 @@ use gately_guardrules::{
 use gately_iplist::{unmap, Prefix};
 use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime as ModuleRuntime};
 use gately_webprobe::{classify_tls, set_handler, set_tls_handler, Hit, TLSFail};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -103,7 +105,8 @@ fn format_port_ranges(ranges: &[PortRange]) -> String {
 }
 
 /// 诱饵端口设置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct TrapSettings {
     pub enable: bool,
     pub ports: String,
@@ -122,7 +125,8 @@ impl Default for TrapSettings {
 }
 
 /// 端口扫描检测设置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScanSettings {
     pub enable: bool,
     pub threshold: i32,
@@ -145,7 +149,8 @@ impl Default for ScanSettings {
 }
 
 /// guard 模块全局设置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub firewall: bool,
     pub ban_seconds: i32,
@@ -300,6 +305,14 @@ impl Settings {
         }
         IgnoreSet { prefixes }
     }
+}
+
+/// guard.json 的文件结构。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FileConfig {
+    pub settings: Settings,
+    pub jails: Vec<Jail>,
 }
 
 /// 编译后的白名单。
@@ -752,6 +765,7 @@ struct State {
 #[derive(Clone)]
 pub struct Module {
     store: Arc<Store>,
+    config_store: Arc<RwLock<Option<ConfigStore>>>,
     settings: Arc<RwLock<Settings>>,
     local: Arc<RwLock<Vec<Prefix>>>,
     state: Arc<Mutex<State>>,
@@ -763,6 +777,7 @@ impl Module {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
+            config_store: Arc::new(RwLock::new(None)),
             settings: Arc::new(RwLock::new(Settings::default())),
             local: Arc::new(RwLock::new(Vec::new())),
             state: Arc::new(Mutex::new(State::default())),
@@ -777,6 +792,71 @@ impl Module {
 
     pub fn settings(&self) -> Settings {
         self.settings.read().unwrap().clone()
+    }
+
+    /// 当前内存配置。
+    pub fn config(&self) -> FileConfig {
+        FileConfig {
+            settings: self.settings(),
+            jails: self.state.lock().unwrap().config.clone(),
+        }
+    }
+
+    /// 用已加载的配置替换当前设置与规则；运行中的规则会按新配置重建。
+    pub fn apply_config(&self, config: FileConfig) {
+        self.set_settings(config.settings);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.config = config.jails;
+            state.runners.clear();
+        }
+        self.refresh_snapshots();
+    }
+
+    /// 从配置 store 加载 guard.json；设置无效时回退默认值，规则补全零值参数。
+    pub fn load_config(&self, store: &ConfigStore) -> Result<(), String> {
+        let raw = store.load_or_empty(ID).map_err(|err| err.to_string())?;
+        let mut config: FileConfig =
+            serde_json::from_slice(&raw).map_err(|err| format!("配置文件格式无效: {err}"))?;
+        if config.settings.validate().is_err() {
+            config.settings = Settings::default();
+        }
+        for jail in &mut config.jails {
+            jail.fill_defaults();
+        }
+        *self.config_store.write().unwrap() = Some(store.clone());
+        self.apply_config(config);
+        Ok(())
+    }
+
+    /// 保存当前配置到指定 store。
+    pub fn save_config_to(&self, store: &ConfigStore) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec_pretty(&self.config()).map_err(|err| err.to_string())?;
+        bytes.push(b'\n');
+        store.save_raw(ID, &bytes).map_err(|err| err.to_string())
+    }
+
+    /// 保存当前配置到加载时的 store。
+    pub fn save_config(&self) -> Result<(), String> {
+        let store = self
+            .config_store
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "配置 store 尚未初始化".to_owned())?;
+        self.save_config_to(&store)
+    }
+
+    /// 校验、应用并保存设置。
+    pub fn update_settings(&self, mut settings: Settings) -> Result<(), String> {
+        settings.validate()?;
+        let previous = self.settings();
+        self.set_settings(settings);
+        if let Err(err) = self.save_config() {
+            self.set_settings(previous);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn set_settings(&self, settings: Settings) {
@@ -1173,7 +1253,9 @@ impl ModuleTrait for GuardModule {
 
     fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
         self.config_dir = env.config_dir.clone();
-        self.runtime.set_settings(Settings::default());
+        let store = ConfigStore::open(env.config_dir.clone())
+            .map_err(|err| ModuleError(err.to_string()))?;
+        self.runtime.load_config(&store).map_err(ModuleError)?;
         self.initialized = true;
         Ok(())
     }
@@ -1206,7 +1288,7 @@ impl ModuleTrait for GuardModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gately_guardrules::SOURCE_FILE;
+    use gately_guardrules::{DEFAULT_FIND_TIME, DEFAULT_MAX_RETRY, SOURCE_FILE};
     use gately_webprobe::{
         report, report_tls, tls_enabled, TLS_ALERT, TLS_EOF, TLS_NO_CERT, TLS_PROTOCOL, TLS_RESET,
     };
@@ -1783,5 +1865,94 @@ mod tests {
         assert!(module
             .test_jail(&request(SOURCE_FILE, "", "", "from <HOST>"))
             .is_err());
+    }
+
+    fn temp_config_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-guard-{label}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn config_load_save_and_fallback() {
+        let dir = temp_config_dir("config");
+        let store = ConfigStore::open(dir.clone()).unwrap();
+        let settings = Settings {
+            ignore_list: vec!["203.0.113.0/24".to_owned()],
+            trap: TrapSettings {
+                ports: "3389 23".to_owned(),
+                ..TrapSettings::default()
+            },
+            ..Settings::default()
+        };
+        let config = FileConfig {
+            settings,
+            jails: vec![Jail {
+                key: "j1".to_owned(),
+                name: "probe".to_owned(),
+                enable: true,
+                source: SOURCE_FILE.to_owned(),
+                target: "/var/log/x".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Jail::default()
+            }],
+        };
+        let bytes = serde_json::to_vec(&config).unwrap();
+        store.save_raw(ID, &bytes).unwrap();
+
+        let module = Module::new(Arc::new(Store::new()));
+        module.load_config(&store).unwrap();
+        assert_eq!(module.settings().trap.ports, "23,3389");
+        let loaded = module.config();
+        assert_eq!(loaded.jails[0].max_retry, DEFAULT_MAX_RETRY);
+        assert_eq!(loaded.jails[0].find_time, DEFAULT_FIND_TIME);
+        module.save_config().unwrap();
+        let saved = store.load_raw(ID).unwrap().unwrap();
+        let text = String::from_utf8(saved).unwrap();
+        assert!(text.starts_with("{\n  \"settings\": {"));
+        assert!(text.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<FileConfig>(&text).unwrap(), loaded);
+
+        let again = Module::new(Arc::new(Store::new()));
+        again.load_config(&store).unwrap();
+        assert_eq!(again.config(), loaded);
+
+        let invalid = serde_json::json!({"settings": {"banSeconds": 5}, "jails": []});
+        store.save_raw(ID, invalid.to_string().as_bytes()).unwrap();
+        module.load_config(&store).unwrap();
+        assert_eq!(module.settings().ban_seconds, DEFAULT_BAN_SECONDS);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_missing_file_uses_defaults() {
+        let dir = temp_config_dir("missing");
+        let store = ConfigStore::open(dir.clone()).unwrap();
+        let module = Module::new(Arc::new(Store::new()));
+        module.load_config(&store).unwrap();
+        assert_eq!(module.config(), FileConfig::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_settings_rolls_back_on_save_failure() {
+        let dir = temp_config_dir("rollback");
+        let store = ConfigStore::open(dir.clone()).unwrap();
+        let module = Module::new(Arc::new(Store::new()));
+        module.load_config(&store).unwrap();
+        std::fs::create_dir(store.path(ID).unwrap()).unwrap();
+        let before = module.settings();
+
+        let settings = Settings {
+            ban_seconds: 3600,
+            ..Settings::default()
+        };
+        assert!(module.update_settings(settings).is_err());
+        assert_eq!(module.settings(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

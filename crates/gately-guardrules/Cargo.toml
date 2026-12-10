@@ -8,3 +8,4 @@ license = "Apache-2.0"
 gately-iplist = { path = "../gately-iplist" }
 gately-webprobe = { path = "../gately-webprobe" }
 regex = "1"
+serde = { version = "1", features = ["derive"] }

@@ -5,6 +5,7 @@
 use gately_iplist::unmap;
 use gately_webprobe::{Hit, TLSFail, TLS_KINDS};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -63,7 +64,8 @@ const HOMEASSISTANT_FILTER: &str =
 const PROXMOX_FILTER: &str = r"authentication (?:failure|error); rhost=(?:::ffff:)?<HOST> user=";
 
 /// 一条检测规则的相关字段。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Jail {
     pub key: String,
     pub name: String,
@@ -101,13 +103,18 @@ impl Jail {
         Ok(())
     }
 
-    fn validate_count(&mut self) -> Result<(), String> {
+    /// 为留空的失败次数与统计窗口补默认值，不做校验。
+    pub fn fill_defaults(&mut self) {
         if self.max_retry == 0 {
             self.max_retry = DEFAULT_MAX_RETRY;
         }
         if self.find_time == 0 {
             self.find_time = DEFAULT_FIND_TIME;
         }
+    }
+
+    fn validate_count(&mut self) -> Result<(), String> {
+        self.fill_defaults();
         if !(1..=1000).contains(&self.max_retry) {
             return Err("失败次数应为 1~1000".to_owned());
         }
