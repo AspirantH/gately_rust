@@ -4,6 +4,8 @@
 //! 封禁写入注入的 `gately_banlist::Store`，以及 guard.json / bans.json 持久化。
 //! 防火墙同步、真实 HTTP 处理器、诱饵端口与扫描检测留给后续切片。
 
+pub mod firewall;
+
 use gately_banlist::{
     default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Change, Entry,
     Offense, Options, Store, Subscription, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
