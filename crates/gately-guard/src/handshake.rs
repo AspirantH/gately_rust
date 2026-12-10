@@ -34,9 +34,48 @@ pub trait OrigDstPortReader: Send + Sync {
     fn port(&self, stream: &TcpStream) -> u16;
 }
 
-/// 默认读取器；Linux 的 netfilter 实现由后续切片提供，其他平台按 Go 返回 0。
+/// 默认读取器：Linux 读取 netfilter 保存的原目的地址，其他平台按 Go 返回 0。
 pub struct SystemOrigDstPort;
 
+/// netfilter 的 `SO_ORIGINAL_DST`（IPv4）与 `IP6T_SO_ORIGINAL_DST`（IPv6）取值相同。
+#[cfg(target_os = "linux")]
+const SO_ORIGINAL_DST: libc::c_int = 80;
+
+#[cfg(target_os = "linux")]
+fn getsockopt_port(fd: std::os::fd::RawFd, v4: bool) -> u16 {
+    let mut raw = [0u8; 128];
+    let mut len = raw.len() as libc::socklen_t;
+    let level = if v4 {
+        libc::IPPROTO_IP
+    } else {
+        libc::IPPROTO_IPV6
+    };
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            SO_ORIGINAL_DST,
+            raw.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if result != 0 || (len as usize) < 4 {
+        return 0;
+    }
+    // sockaddr_in 与 sockaddr_in6 的端口都在偏移 2，且为网络字节序。
+    u16::from_be_bytes([raw[2], raw[3]])
+}
+
+#[cfg(target_os = "linux")]
+impl OrigDstPortReader for SystemOrigDstPort {
+    fn port(&self, stream: &TcpStream) -> u16 {
+        use std::os::fd::AsRawFd;
+        let v4 = stream.local_addr().is_ok_and(|addr| addr.is_ipv4());
+        getsockopt_port(stream.as_raw_fd(), v4)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl OrigDstPortReader for SystemOrigDstPort {
     fn port(&self, _stream: &TcpStream) -> u16 {
         0
@@ -233,6 +272,16 @@ mod tests {
     }
 
     #[test]
+    fn system_reader_returns_zero_without_redirect() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(SystemOrigDstPort.port(&client), 0);
+        drop(server);
+        drop(client);
+    }
+
+    #[test]
     fn listen_pair_uses_same_port_for_ipv4_and_ipv6() {
         let (v4, v6, port) = listen_pair().unwrap();
         assert!(port > 0);
@@ -259,13 +308,19 @@ mod tests {
         let v6 = TcpStream::connect(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ports.scan));
 
         let got = wait_for(&events, if v6.is_ok() { 2 } else { 1 });
-        assert_eq!(got[0].kind, HandshakeKind::Trap);
-        assert_eq!(got[0].addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_eq!(got[0].port, 4321);
+        let trap = got
+            .iter()
+            .find(|event| event.kind == HandshakeKind::Trap)
+            .expect("应收到诱饵端口连接");
+        assert_eq!(trap.addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(trap.port, 4321);
         if v6.is_ok() {
-            assert_eq!(got[1].kind, HandshakeKind::Scan);
-            assert_eq!(got[1].addr, IpAddr::V6(Ipv6Addr::LOCALHOST));
-            assert_eq!(got[1].port, 4321);
+            let scan = got
+                .iter()
+                .find(|event| event.kind == HandshakeKind::Scan)
+                .expect("应收到扫描检测连接");
+            assert_eq!(scan.addr, IpAddr::V6(Ipv6Addr::LOCALHOST));
+            assert_eq!(scan.port, 4321);
         }
         drop(v4);
         drop(v6);

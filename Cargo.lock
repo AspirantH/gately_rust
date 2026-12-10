@@ -112,6 +112,7 @@ dependencies = [
  "gately-module",
  "gately-trustsrc",
  "gately-webprobe",
+ "libc",
  "serde",
  "serde_json",
  "socket2",
