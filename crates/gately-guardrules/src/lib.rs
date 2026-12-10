@@ -1,11 +1,18 @@
-//! Go 版 `internal/modules/guard` 的 Web 路径探测与 TLS 握手失败规则。
+//! Go 版 `internal/modules/guard` 的封禁规则编译与匹配。
 //!
 //! 这里只编译与匹配规则，不访问封禁表；模块生命周期与 handler 注册留给 guard 网络层。
 
+use gately_iplist::unmap;
 use gately_webprobe::{Hit, TLSFail, TLS_KINDS};
 use regex::Regex;
 use std::collections::HashSet;
+use std::net::IpAddr;
 
+pub const SOURCE_FILE: &str = "file";
+pub const SOURCE_JOURNAL: &str = "journal";
+pub const SOURCE_COMMAND: &str = "command";
+pub const SOURCE_DOCKER: &str = "docker";
+pub const SOURCE_EVENT: &str = "event";
 pub const SOURCE_WEB: &str = "web";
 pub const SOURCE_TLS: &str = "tls";
 pub const DEFAULT_MAX_RETRY: i32 = 5;
@@ -15,6 +22,14 @@ const STATUS_NOT_FOUND: i32 = 404;
 const STATUS_CLOSED: i32 = 444;
 const MAX_MATCH_PATH: usize = 4096;
 const MAX_BAN_SECONDS: i32 = 365 * 24 * 3600;
+const HOST_PATTERN: &str =
+    r"\[?(?P<host>[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]*[0-9A-Fa-f])\]?";
+const EVENT_SOURCES: &[&str] = &[
+    "auth.failed",
+    "waf.blocked",
+    "knock.failed",
+    "fileauth.failed",
+];
 
 const DECOY_PATHS: &str = "*/.env
 */.env.*
@@ -31,7 +46,23 @@ const DECOY_PATHS: &str = "*/.env
 */boaform/*
 */HNAP1*";
 
-/// 一条检测规则中与 Web/TLS 规则相关的字段。
+const SSHD_FILTER: &str = r"Failed (?:password|publickey) for (?:invalid user )?.* from <HOST> port \d+(?: ssh\d?)?\s*$
+Invalid user .* from <HOST> port \d+\s*$
+(?:Connection closed|Disconnected) by (?:invalid |authenticating )?user .* <HOST> port \d+ \[preauth\]\s*$
+maximum authentication attempts exceeded for .* from <HOST> port \d+(?: ssh\d?)?(?: \[preauth\])?\s*$
+Did not receive identification string from <HOST>(?: port \d+)?\s*$
+banner exchange: Connection from <HOST> port \d+: invalid format\s*$";
+const DROPBEAR_FILTER: &str = r"Bad password attempt for '.*' from <HOST>:\d+\s*$
+Login attempt for nonexistent user from <HOST>:\d+\s*$";
+const NGINX_AUTH_FILTER: &str = r#"user ".*":? (?:password mismatch|was not found in "[^"]*"), client: <HOST>, server: \S*, request: "\S+ \S+ HTTP/[\d.]+"(?:, host: "\S+")?(?:, referrer: "\S+")?\s*$"#;
+const NGINX_BOTSEARCH_FILTER: &str = r#"^<HOST> \S+ \S+ \[[^\]]+\] "(?:GET|POST|HEAD) [^"]*(?:wp-login\.php|xmlrpc\.php|/wp-admin|phpmyadmin|/pma/|/\.env|/\.git/|/cgi-bin/|/boaform/|/HNAP1|/vendor/phpunit|/actuator/)[^"]*" (?:400|401|403|404|405) "#;
+const VAULTWARDEN_FILTER: &str = r"Username or password is incorrect\. Try again\. IP: <HOST>\. Username:
+Invalid TOTP code! Server time: .* IP: <HOST>\s*$";
+const HOMEASSISTANT_FILTER: &str =
+    r"Login attempt or request with invalid authentication from \S+ \(<HOST>\)";
+const PROXMOX_FILTER: &str = r"authentication (?:failure|error); rhost=(?:::ffff:)?<HOST> user=";
+
+/// 一条检测规则的相关字段。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Jail {
     pub key: String,
@@ -120,7 +151,7 @@ impl Jail {
         self.validate_count()
     }
 
-    /// 校验并规范化 Web/TLS 规则；其他来源留给后续日志规则实现。
+    /// 校验并规范化规则，补全默认值。
     pub fn validate(&mut self) -> Result<(), String> {
         self.name = self.name.trim().to_owned();
         if self.name.is_empty() {
@@ -128,10 +159,65 @@ impl Jail {
         }
         self.target = self.target.trim().to_owned();
         match self.source.as_str() {
-            SOURCE_WEB => self.validate_web(),
-            SOURCE_TLS => self.validate_tls(),
-            other => Err(format!("暂不支持的来源 {other:?}")),
+            SOURCE_FILE | SOURCE_JOURNAL => {
+                self.target = split_lines(&self.target).join("\n");
+                if self.target.is_empty() {
+                    return Err(if self.source == SOURCE_FILE {
+                        "请填写日志文件路径".to_owned()
+                    } else {
+                        "请填写服务单元名".to_owned()
+                    });
+                }
+                if self.source == SOURCE_JOURNAL {
+                    for unit in split_lines(&self.target) {
+                        if unit.starts_with('-') || unit.chars().any(|c| c == ' ' || c == '\t') {
+                            return Err(format!("服务单元名 {unit:?} 无效"));
+                        }
+                    }
+                }
+            }
+            SOURCE_COMMAND => {
+                if self.target.is_empty() {
+                    return Err("请填写命令".to_owned());
+                }
+                if cfg!(windows) {
+                    return Err("Windows 不支持命令来源".to_owned());
+                }
+            }
+            SOURCE_DOCKER => {
+                if self.target.is_empty()
+                    || self
+                        .target
+                        .chars()
+                        .any(|c| c == ' ' || c == '\t' || c == '\n' || c == '/')
+                {
+                    return Err("请填写容器名".to_owned());
+                }
+            }
+            SOURCE_EVENT => {
+                if !EVENT_SOURCES.contains(&self.target.as_str()) {
+                    return Err(format!("不支持的事件类型 {:?}", self.target));
+                }
+            }
+            SOURCE_WEB => return self.validate_web(),
+            SOURCE_TLS => return self.validate_tls(),
+            other => return Err(format!("未知的日志来源 {other:?}")),
         }
+
+        let filters = compile_filters(&self.filter, true)?;
+        if filters.is_empty() && self.source != SOURCE_EVENT {
+            return Err("至少填写一条过滤规则".to_owned());
+        }
+        self.filter = split_lines(&self.filter).join("\n");
+        compile_filters(&self.ignore, false)?;
+        self.ignore = split_lines(&self.ignore).join("\n");
+        if self.any_status && self.filter.is_empty() && !self.unknown_host {
+            return Err(
+                "统计任意状态码时需要填写路径规则或只统计未知域名，否则正常访问也会被封禁"
+                    .to_owned(),
+            );
+        }
+        self.validate_count()
     }
 }
 
@@ -369,6 +455,69 @@ impl TLSMatcher {
     }
 }
 
+/// 编译日志规则，把 `<HOST>` 替换为地址匹配式；需要来源的规则必须包含该捕获组。
+pub fn compile_filters(text: &str, need_host: bool) -> Result<Vec<Regex>, String> {
+    let mut out = Vec::new();
+    for line in split_lines(text) {
+        let expr = line.replace("<HOST>", HOST_PATTERN);
+        let re = Regex::new(&expr).map_err(|err| format!("正则 {line:?} 无效: {err}"))?;
+        if need_host && !re.capture_names().flatten().any(|name| name == "host") {
+            return Err(format!("正则 {line:?} 中缺少 <HOST>"));
+        }
+        out.push(re);
+    }
+    Ok(out)
+}
+
+/// 编译后的通用日志规则。
+pub struct LogMatcher {
+    filters: Vec<Regex>,
+    ignores: Vec<Regex>,
+}
+
+impl LogMatcher {
+    pub fn new(j: &Jail) -> Result<Self, String> {
+        Ok(Self {
+            filters: compile_filters(&j.filter, true)?,
+            ignores: compile_filters(&j.ignore, false)?,
+        })
+    }
+
+    /// 返回日志行中的来源地址；不匹配、被排除或地址无效时返回 `None`。
+    pub fn match_line(&self, line: &str) -> Option<IpAddr> {
+        for re in &self.filters {
+            let Some(captures) = re.captures(line) else {
+                continue;
+            };
+            let host = captures.name("host")?.as_str();
+            let host = host.trim_matches(|c| c == '[' || c == ']');
+            let Ok(addr) = host.parse::<IpAddr>() else {
+                continue;
+            };
+            if self.ignores.iter().any(|ignore| ignore.is_match(line)) {
+                return None;
+            }
+            return Some(unmap(addr));
+        }
+        None
+    }
+}
+
+/// 一条编译后的规则，按来源区分日志、Web 路径与 TLS 握手失败。
+pub enum Matcher {
+    Log(LogMatcher),
+    Web(WebMatcher),
+    Tls(TLSMatcher),
+}
+
+pub fn new_matcher(j: &Jail) -> Result<Matcher, String> {
+    match j.source.as_str() {
+        SOURCE_WEB => Ok(Matcher::Web(WebMatcher::new(j)?)),
+        SOURCE_TLS => Ok(Matcher::Tls(TLSMatcher::new(j)?)),
+        _ => Ok(Matcher::Log(LogMatcher::new(j)?)),
+    }
+}
+
 fn preset(
     id: &str,
     name: &str,
@@ -393,9 +542,136 @@ fn preset(
     }
 }
 
-/// Web/TLS 来源的预设，顺序与 Go 版一致。
+/// 常见服务的规则预设，顺序与 Go 版一致。
 pub fn presets() -> Vec<Jail> {
-    vec![
+    let mut out = vec![
+        preset(
+            "sshd",
+            "SSH",
+            SOURCE_FILE,
+            SSHD_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "sshd-journal",
+            "SSH (journald)",
+            SOURCE_JOURNAL,
+            SSHD_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "dropbear",
+            "Dropbear",
+            SOURCE_COMMAND,
+            DROPBEAR_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "nginx-http-auth",
+            "Nginx Basic Auth",
+            SOURCE_FILE,
+            NGINX_AUTH_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "nginx-botsearch",
+            "Nginx Bot Search",
+            SOURCE_FILE,
+            NGINX_BOTSEARCH_FILTER,
+            "",
+            (false, false),
+            (3, 600, 86400),
+        ),
+        preset(
+            "vaultwarden",
+            "Vaultwarden",
+            SOURCE_DOCKER,
+            VAULTWARDEN_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "homeassistant",
+            "Home Assistant",
+            SOURCE_DOCKER,
+            HOMEASSISTANT_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "proxmox",
+            "Proxmox VE",
+            SOURCE_JOURNAL,
+            PROXMOX_FILTER,
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "gately-admin",
+            "Gately 管理后台",
+            SOURCE_EVENT,
+            "",
+            "",
+            (false, false),
+            (5, 600, 0),
+        ),
+        preset(
+            "gately-waf",
+            "WAF 拦截",
+            SOURCE_EVENT,
+            "",
+            "",
+            (false, false),
+            (5, 300, 86400),
+        ),
+        preset(
+            "gately-knock",
+            "端口敲门失败",
+            SOURCE_EVENT,
+            "",
+            "",
+            (false, false),
+            (5, 600, 86400),
+        ),
+        preset(
+            "gately-files",
+            "文件服务登录失败",
+            SOURCE_EVENT,
+            "",
+            "",
+            (false, false),
+            (10, 600, 0),
+        ),
+    ];
+    for p in &mut out {
+        match p.preset.as_str() {
+            "sshd" => p.target = "/var/log/auth.log".to_owned(),
+            "sshd-journal" => p.target = "ssh.service\nsshd.service".to_owned(),
+            "dropbear" => p.target = "logread -f".to_owned(),
+            "nginx-http-auth" => p.target = "/var/log/nginx/error.log".to_owned(),
+            "nginx-botsearch" => p.target = "/var/log/nginx/access.log".to_owned(),
+            "vaultwarden" => p.target = "vaultwarden".to_owned(),
+            "homeassistant" => p.target = "homeassistant".to_owned(),
+            "proxmox" => p.target = "pvedaemon.service".to_owned(),
+            "gately-admin" => p.target = "auth.failed".to_owned(),
+            "gately-waf" => p.target = "waf.blocked".to_owned(),
+            "gately-knock" => p.target = "knock.failed".to_owned(),
+            "gately-files" => p.target = "fileauth.failed".to_owned(),
+            _ => {}
+        }
+    }
+    out.extend([
         preset(
             "web-decoy",
             "Web 诱饵路径",
@@ -441,7 +717,8 @@ pub fn presets() -> Vec<Jail> {
             (false, false),
             (20, 60, 0),
         ),
-    ]
+    ]);
+    out
 }
 
 #[cfg(test)]
@@ -696,5 +973,201 @@ mod tests {
                 assert!(!hit(reason), "{id} 不应命中 {reason}");
             }
         }
+    }
+
+    #[test]
+    fn log_presets_match_and_resist_injection() {
+        let samples = [
+            (
+                "sshd",
+                "Oct 22 10:01:02 nas sshd[1234]: Failed password for invalid user admin from 203.0.113.5 port 52811 ssh2",
+                "203.0.113.5",
+            ),
+            (
+                "sshd-journal",
+                "Connection closed by authenticating user root 2001:db8::7 port 40122 [preauth]",
+                "2001:db8::7",
+            ),
+            (
+                "dropbear",
+                "Thu Oct 22 10:01:02 2026 authpriv.warn dropbear[2345]: Bad password attempt for 'root' from 198.51.100.9:61234",
+                "198.51.100.9",
+            ),
+            (
+                "nginx-http-auth",
+                r#"2026/10/22 10:01:02 [error] 31#31: *5 user "bob": password mismatch, client: 203.0.113.10, server: nas.example.com, request: "GET / HTTP/1.1", host: "nas.example.com""#,
+                "203.0.113.10",
+            ),
+            (
+                "nginx-botsearch",
+                r#"203.0.113.11 - - [22/Oct/2026:10:01:02 +0800] "GET /wp-login.php HTTP/1.1" 404 153 "-" "Mozilla/5.0""#,
+                "203.0.113.11",
+            ),
+            (
+                "vaultwarden",
+                "[2026-10-22 10:01:02.123][vaultwarden::api::identity][ERROR] Username or password is incorrect. Try again. IP: 203.0.113.12. Username: a@b.c.",
+                "203.0.113.12",
+            ),
+            (
+                "homeassistant",
+                "2026-10-22 10:01:02.123 WARNING (MainThread) [homeassistant.components.http.ban] Login attempt or request with invalid authentication from 203.0.113.13 (203.0.113.13). Requested URL: '/auth/login_flow'.",
+                "203.0.113.13",
+            ),
+            (
+                "proxmox",
+                "pvedaemon[1234]: authentication failure; rhost=::ffff:203.0.113.14 user=root@pam msg=Authentication failure",
+                "203.0.113.14",
+            ),
+        ];
+        for (id, line, host) in samples {
+            if id == "dropbear" && cfg!(windows) {
+                continue;
+            }
+            let mut jail = get_preset(id);
+            jail.validate().unwrap();
+            let Matcher::Log(matcher) = new_matcher(&jail).unwrap() else {
+                panic!("预设 {id} 应为日志规则");
+            };
+            let addr = matcher
+                .match_line(line)
+                .unwrap_or_else(|| panic!("预设 {id} 未命中"));
+            assert_eq!(addr.to_string(), host, "预设 {id}");
+            assert!(matcher
+                .match_line("Accepted publickey for root from 203.0.113.99 port 1 ssh2")
+                .is_none());
+        }
+
+        let injections = [
+            (
+                "sshd",
+                "sshd[1]: Invalid user x from 8.8.8.8 port 1 from 203.0.113.5 port 22",
+                "203.0.113.5",
+            ),
+            (
+                "sshd-journal",
+                "Failed password for invalid user a from 8.8.8.8 port 22 ssh2 from 203.0.113.6 port 4000 ssh2",
+                "203.0.113.6",
+            ),
+            (
+                "dropbear",
+                "Bad password attempt for 'x' from 8.8.8.8:1' from 203.0.113.7:5555",
+                "203.0.113.7",
+            ),
+            (
+                "nginx-http-auth",
+                r#"user "a": password mismatch, client: 8.8.8.8, server: x, request: "GET / HTTP/1.1", host: "h"": password mismatch, client: 203.0.113.8, server: s, request: "GET / HTTP/1.1", host: "h""#,
+                "203.0.113.8",
+            ),
+            (
+                "homeassistant",
+                "Login attempt or request with invalid authentication from 8.8.8.8 (203.0.113.9). Requested URL: '/auth/token'.",
+                "203.0.113.9",
+            ),
+        ];
+        for (id, line, host) in injections {
+            if id == "dropbear" && cfg!(windows) {
+                continue;
+            }
+            let matcher = LogMatcher::new(&get_preset(id)).unwrap();
+            let addr = matcher
+                .match_line(line)
+                .unwrap_or_else(|| panic!("预设 {id} 被注入"));
+            assert_eq!(addr.to_string(), host, "预设 {id}");
+        }
+    }
+
+    #[test]
+    fn generic_jail_validate_and_match() {
+        let bad = [
+            Jail {
+                name: String::new(),
+                source: SOURCE_FILE.to_owned(),
+                target: "/var/log/x".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_FILE.to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_FILE.to_owned(),
+                target: "/x".to_owned(),
+                filter: "no host here".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_FILE.to_owned(),
+                target: "/x".to_owned(),
+                filter: "from <HOST>(".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_JOURNAL.to_owned(),
+                target: "--all".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_DOCKER.to_owned(),
+                target: "a b".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_EVENT.to_owned(),
+                target: "ddns.changed".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: "x".to_owned(),
+                target: "y".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ..Default::default()
+            },
+            Jail {
+                name: "a".to_owned(),
+                source: SOURCE_FILE.to_owned(),
+                target: "/x".to_owned(),
+                filter: "from <HOST>".to_owned(),
+                ban_time: 5,
+                ..Default::default()
+            },
+        ];
+        for (i, mut jail) in bad.into_iter().enumerate() {
+            assert!(jail.validate().is_err(), "第 {i} 条应校验失败");
+        }
+
+        let mut jail = Jail {
+            name: " ok ".to_owned(),
+            source: SOURCE_FILE.to_owned(),
+            target: " /a \n\n /b ".to_owned(),
+            filter: "from <HOST>\n\n".to_owned(),
+            ignore: r"127\.0\.0\.1".to_owned(),
+            ..Default::default()
+        };
+        jail.validate().unwrap();
+        assert_eq!(jail.name, "ok");
+        assert_eq!(jail.target, "/a\n/b");
+        assert_eq!(jail.max_retry, DEFAULT_MAX_RETRY);
+        assert_eq!(jail.find_time, DEFAULT_FIND_TIME);
+
+        let matcher = LogMatcher::new(&Jail {
+            filter: "from <HOST>".to_owned(),
+            ignore: "trusted".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matcher.match_line("fail from 1.2.3.4 trusted").is_none());
+        let addr = matcher.match_line("fail from [2001:db8::1]:22").unwrap();
+        assert_eq!(addr.to_string(), "2001:db8::1");
     }
 }
