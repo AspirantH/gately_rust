@@ -20,6 +20,7 @@ members = [
     "crates/gately-notify",
     "crates/gately-nettools",
     "crates/gately-webterminal",
+    "crates/gately-docker",
     "crates/gately-registry",
     "crates/gately-app",
 ]

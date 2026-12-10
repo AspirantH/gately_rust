@@ -55,6 +55,13 @@ name = "gately-crud"
 version = "0.1.0"
 
 [[package]]
+name = "gately-docker"
+version = "0.1.0"
+dependencies = [
+ "gately-module",
+]
+
+[[package]]
 name = "gately-events"
 version = "0.1.0"
 
@@ -120,6 +127,7 @@ name = "gately-registry"
 version = "0.1.0"
 dependencies = [
  "gately-cron",
+ "gately-docker",
  "gately-module",
  "gately-nettools",
  "gately-notify",

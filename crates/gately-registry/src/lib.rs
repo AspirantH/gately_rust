@@ -5,6 +5,8 @@
 
 #[cfg(not(feature = "no_cron"))]
 use gately_cron::Module as CronModule;
+#[cfg(not(feature = "no_docker"))]
+use gately_docker::Module as DockerModule;
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 #[cfg(not(feature = "no_nettools"))]
 use gately_nettools::Module as NettoolsModule;
@@ -207,7 +209,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_cron"))]
     parts.push(Part::new("cron", cron_module));
     #[cfg(not(feature = "no_docker"))]
-    parts.push(part!("docker"));
+    parts.push(Part::new("docker", docker_module));
     #[cfg(not(feature = "no_webdav"))]
     parts.push(part!("webdav"));
     #[cfg(not(feature = "no_ftp"))]
@@ -373,6 +375,11 @@ fn cron_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(CronModule::new())
 }
 
+#[cfg(not(feature = "no_docker"))]
+fn docker_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(DockerModule::new())
+}
+
 #[cfg(not(feature = "no_nettools"))]
 fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(NettoolsModule::new())
@@ -460,6 +467,29 @@ mod tests {
             gately_module::Route::new("POST", "security/verify2fa"),
             gately_module::Route::new("GET", "sftp/{key}/preview-archive"),
             gately_module::Route::new("DELETE", "splitlayout"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_docker"))]
+    #[test]
+    fn docker_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "docker")
+            .expect("docker 应已注册");
+        assert_eq!(module.title(), "Docker");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 65);
+        for route in [
+            gately_module::Route::new("GET", "tasks"),
+            gately_module::Route::new("GET", "settings/secrets"),
+            gately_module::Route::new("POST", "images/upgrade-check"),
+            gately_module::Route::new("POST", "containers/{id}/upgrade"),
+            gately_module::Route::new("POST", "containers/{id}/files/upload"),
+            gately_module::Route::new("GET", "containers/{id}/exec"),
         ] {
             assert!(routes.contains(&route), "缺少路由 {:?}", route);
         }

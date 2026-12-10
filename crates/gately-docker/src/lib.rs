@@ -1,0 +1,2582 @@
+//! Go 版 `internal/modules/docker` 的可测试纯函数边界与模块骨架。
+//!
+//! 已迁移：设置合并与脱敏、容器规格校验、shell 分词、镜像引用与仓库规则、
+//! 进度格式化、路径与归档安全、日志流拆分、版本协商、状态/事件/摘要计算、
+//! 统计与磁盘用量、任务状态机、自身升级辅助规则，以及完整路由契约。
+//! Docker Engine HTTP 客户端、真实命令执行、WebSocket、定时任务与文件 IO 留到执行器阶段。
+
+use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+pub const ID: &str = "docker";
+pub const TITLE: &str = "Docker";
+
+pub const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
+pub const DEFAULT_API_VERSION: &str = "1.41";
+pub const SECRET_MASK: &str = "********";
+pub const LEGACY_SECRET_MASK: &str = "******";
+pub const DIRECT_PROXY: &str = "direct";
+pub const UPDATE_PROXY: &str = "update";
+
+pub const TASK_RUNNING: &str = "running";
+pub const TASK_DONE: &str = "done";
+pub const TASK_ERROR: &str = "error";
+pub const TASK_CANCELLED: &str = "cancelled";
+pub const ITEM_PENDING: &str = "pending";
+pub const ITEM_RUNNING: &str = "running";
+pub const ITEM_DONE: &str = "done";
+pub const ITEM_FAILED: &str = "failed";
+pub const ITEM_SKIPPED: &str = "skipped";
+
+pub const MAX_TASK_LINES: usize = 300;
+pub const MAX_TASKS: usize = 50;
+pub const MAX_UPDATE_NAMES: usize = 20;
+pub const MAX_UNUSED_VOLUMES: usize = 200;
+pub const SUMMARY_TTL: Duration = Duration::from_secs(10);
+pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub const SELF_REBUILD_ERROR: &str = "不能在 Gately 内升级或重建 Gately 自身所在的容器，请在宿主机上执行 docker pull 后重建容器（Compose 部署执行 docker compose pull && docker compose up -d）";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerError(pub String);
+
+impl DockerError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for DockerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DockerError {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registry {
+    pub server: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub host: String,
+    pub mirrors: Vec<String>,
+    pub registries: Vec<Registry>,
+    pub proxy: String,
+    pub auto_check_hours: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub checked: Option<SystemTime>,
+    pub has_update: bool,
+    pub error: String,
+    pub skipped: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Pinned,
+    Local,
+}
+
+pub fn skip_reason_message(reason: SkipReason, reference: &str) -> String {
+    match reason {
+        SkipReason::Pinned => format!("镜像引用固定了摘要，无法检查更新: {}", reference),
+        SkipReason::Local => format!("本地镜像，仓库中不存在，无法检查更新: {}", reference),
+    }
+}
+
+pub fn is_repo_missing(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "pull access denied",
+        "repository does not exist",
+        "manifest unknown",
+        "requested access to the resource is denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub fn normalize_registry(server: &str) -> String {
+    let mut value = server.trim().to_lowercase();
+    if let Some(rest) = value.strip_prefix("https://") {
+        value = rest.to_string();
+    } else if let Some(rest) = value.strip_prefix("http://") {
+        value = rest.to_string();
+    }
+    if let Some((prefix, _)) = value.split_once('/') {
+        value = prefix.to_string();
+    }
+    match value.as_str() {
+        ""
+        | "docker.io"
+        | "index.docker.io"
+        | "registry-1.docker.io"
+        | "registry.hub.docker.com" => "docker.io".to_string(),
+        _ => value,
+    }
+}
+
+pub fn registry_host(reference: &str) -> String {
+    let Some((first, _)) = reference.split_once('/') else {
+        return "docker.io".to_string();
+    };
+    if first.contains('.')
+        || first.contains(':')
+        || first == "localhost"
+        || first != first.to_lowercase()
+    {
+        normalize_registry(first)
+    } else {
+        "docker.io".to_string()
+    }
+}
+
+pub fn normalize_proxy(setting: &str) -> String {
+    let setting = setting.trim();
+    match setting.to_lowercase().as_str() {
+        DIRECT_PROXY => DIRECT_PROXY.to_string(),
+        UPDATE_PROXY => UPDATE_PROXY.to_string(),
+        _ => setting.to_string(),
+    }
+}
+
+pub fn proxy_active(setting: &str, update_proxy: Option<&str>) -> bool {
+    match normalize_proxy(setting).as_str() {
+        "" | DIRECT_PROXY => false,
+        UPDATE_PROXY => update_proxy.is_some_and(|proxy| !proxy.trim().is_empty()),
+        _ => true,
+    }
+}
+
+pub fn normalize_docker_host(host: &str) -> Result<String, DockerError> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Ok(DEFAULT_HOST.to_string());
+    }
+    let scheme = host
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_lowercase());
+    match scheme.as_deref() {
+        Some("unix") | Some("tcp") | Some("http") => Ok(host.to_string()),
+        _ => Err(DockerError::new(format!("不支持的 Docker 地址 {:?}", host))),
+    }
+}
+
+pub fn mask_settings(settings: &Settings) -> Settings {
+    let mut out = settings.clone();
+    out.mirrors = settings.mirrors.clone();
+    out.registries = settings
+        .registries
+        .iter()
+        .map(|registry| Registry {
+            password: if registry.password.is_empty() {
+                String::new()
+            } else {
+                SECRET_MASK.to_string()
+            },
+            ..registry.clone()
+        })
+        .collect();
+    out
+}
+
+/// Go 的 `mergeSettings`：镜像加速去空去重，仓库按归一化 server 去重且后者覆盖前者，掩码密码沿用旧值。
+pub fn merge_settings(old: &Settings, incoming: &Settings) -> Settings {
+    let mut out = incoming.clone();
+    out.host = incoming.host.trim().to_string();
+    out.proxy = normalize_proxy(&incoming.proxy);
+    out.mirrors.clear();
+    let mut seen_mirrors = BTreeSet::new();
+    for mirror in &incoming.mirrors {
+        let mirror = mirror.trim();
+        if mirror.is_empty() || !seen_mirrors.insert(mirror.to_string()) {
+            continue;
+        }
+        out.mirrors.push(mirror.to_string());
+    }
+
+    let mut old_passwords = BTreeMap::new();
+    for registry in &old.registries {
+        old_passwords.insert(
+            normalize_registry(&registry.server),
+            registry.password.clone(),
+        );
+    }
+    out.registries.clear();
+    let mut index = BTreeMap::new();
+    for registry in &incoming.registries {
+        let mut registry = registry.clone();
+        registry.server = registry.server.trim().to_string();
+        registry.username = registry.username.trim().to_string();
+        if registry.server.is_empty() {
+            continue;
+        }
+        let key = normalize_registry(&registry.server);
+        if registry.password == SECRET_MASK || registry.password == LEGACY_SECRET_MASK {
+            registry.password = old_passwords.get(&key).cloned().unwrap_or_default();
+        }
+        if let Some(position) = index.get(&key).copied() {
+            out.registries[position] = registry;
+        } else {
+            index.insert(key, out.registries.len());
+            out.registries.push(registry);
+        }
+    }
+    if out.auto_check_hours < 0 {
+        out.auto_check_hours = 0;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpecPort {
+    pub host_ip: String,
+    pub host: i32,
+    pub container: i32,
+    pub proto: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpecVolume {
+    pub typ: String,
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpecDevice {
+    pub host: String,
+    pub container: String,
+    pub perm: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerSpec {
+    pub name: String,
+    pub image: String,
+    pub pull: bool,
+    pub auto_start: bool,
+    pub command: String,
+    pub entrypoint: String,
+    pub env: Vec<String>,
+    pub ports: Vec<SpecPort>,
+    pub volumes: Vec<SpecVolume>,
+    pub network: String,
+    pub networks: Vec<String>,
+    pub ip: String,
+    pub aliases: Vec<String>,
+    pub restart: String,
+    pub restart_max_retries: i32,
+    pub privileged: bool,
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
+    pub devices: Vec<SpecDevice>,
+    pub user: String,
+    pub workdir: String,
+    pub hostname: String,
+    pub dns: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    pub memory_mb: i64,
+    pub cpus: f64,
+    pub tty: bool,
+    pub stdin_open: bool,
+}
+
+impl Default for ContainerSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            image: String::new(),
+            pull: false,
+            auto_start: false,
+            command: String::new(),
+            entrypoint: String::new(),
+            env: Vec::new(),
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            network: String::new(),
+            networks: Vec::new(),
+            ip: String::new(),
+            aliases: Vec::new(),
+            restart: String::new(),
+            restart_max_retries: 0,
+            privileged: false,
+            cap_add: Vec::new(),
+            cap_drop: Vec::new(),
+            devices: Vec::new(),
+            user: String::new(),
+            workdir: String::new(),
+            hostname: String::new(),
+            dns: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_mb: 0,
+            cpus: 0.0,
+            tty: false,
+            stdin_open: false,
+        }
+    }
+}
+
+pub fn valid_container_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+}
+
+pub fn valid_compose_name(name: &str) -> bool {
+    let mut chars = chars_lower(name);
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
+}
+
+fn chars_lower(value: &str) -> std::str::Chars<'_> {
+    value.chars()
+}
+
+pub fn network_mode(mode: &str) -> String {
+    if mode == "default" {
+        "bridge".to_string()
+    } else {
+        mode.to_string()
+    }
+}
+
+pub fn no_endpoint_mode(mode: &str) -> bool {
+    mode == "host" || mode == "none" || mode.starts_with("container:")
+}
+
+pub fn validate_spec(spec: &mut ContainerSpec) -> Result<(), DockerError> {
+    spec.image = spec.image.trim().to_string();
+    spec.name = spec.name.trim().to_string();
+    if spec.image.is_empty() {
+        return Err(DockerError::new("镜像不能为空"));
+    }
+    if !spec.name.is_empty() && !valid_container_name(&spec.name) {
+        return Err(DockerError::new(format!(
+            "容器名称 {:?} 无效，只能包含字母、数字、下划线、点和连字符，且以字母或数字开头",
+            spec.name
+        )));
+    }
+    match spec.restart.as_str() {
+        "" | "no" | "always" | "unless-stopped" | "on-failure" => {}
+        other => {
+            return Err(DockerError::new(format!(
+                "重启策略 {:?} 无效，可选 no / always / unless-stopped / on-failure",
+                other
+            )))
+        }
+    }
+    if spec.restart_max_retries < 0 {
+        return Err(DockerError::new("最大重启次数不能为负数"));
+    }
+    if spec.memory_mb < 0 || spec.cpus < 0.0 || !spec.cpus.is_finite() {
+        return Err(DockerError::new("内存与 CPU 限制不能为负数"));
+    }
+    if !spec.ip.is_empty() && spec.ip.parse::<IpAddr>().is_err() {
+        return Err(DockerError::new(format!("固定 IP {:?} 格式无效", spec.ip)));
+    }
+    Ok(())
+}
+
+pub fn validate_ports(ports: &[SpecPort]) -> Result<(), DockerError> {
+    let mut used = BTreeSet::new();
+    for port in ports {
+        if !(1..=65535).contains(&port.container) {
+            return Err(DockerError::new(format!(
+                "容器端口 {} 无效",
+                port.container
+            )));
+        }
+        if port.host < 0 || port.host > 65535 {
+            return Err(DockerError::new(format!("宿主机端口 {} 无效", port.host)));
+        }
+        let proto = if port.proto.is_empty() {
+            "tcp".to_string()
+        } else {
+            port.proto.to_lowercase()
+        };
+        if !matches!(proto.as_str(), "tcp" | "udp" | "sctp") {
+            return Err(DockerError::new(format!(
+                "端口协议 {:?} 无效，可选 tcp / udp / sctp",
+                port.proto
+            )));
+        }
+        if !port.host_ip.is_empty() && port.host_ip.parse::<IpAddr>().is_err() {
+            return Err(DockerError::new(format!(
+                "监听地址 {:?} 格式无效",
+                port.host_ip
+            )));
+        }
+        let key = format!("{}|{}|{}", port.host_ip, port.host, proto);
+        if !used.insert(key) {
+            return Err(DockerError::new(format!(
+                "宿主机端口 {}/{} 重复映射",
+                port.host, proto
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn posix_clean(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if rooted {
+        if joined.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", joined)
+        }
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+pub fn validate_volumes(volumes: &[SpecVolume]) -> Result<(), DockerError> {
+    let mut seen = BTreeSet::new();
+    for volume in volumes {
+        if !volume.target.starts_with('/') {
+            return Err(DockerError::new(format!(
+                "挂载目标 {:?} 必须是绝对路径",
+                volume.target
+            )));
+        }
+        let target = posix_clean(&volume.target);
+        if !seen.insert(target.clone()) {
+            return Err(DockerError::new(format!("挂载目标 {} 重复", target)));
+        }
+        if volume.source.contains(':') || volume.target.contains(':') {
+            return Err(DockerError::new(format!(
+                "挂载 {}:{} 的路径不能包含冒号",
+                volume.source, volume.target
+            )));
+        }
+        let typ = if volume.typ.is_empty() {
+            if volume.source.starts_with('/') {
+                "bind"
+            } else {
+                "volume"
+            }
+        } else {
+            volume.typ.as_str()
+        };
+        match typ {
+            "bind" => {
+                if !volume.source.starts_with('/') {
+                    return Err(DockerError::new(format!(
+                        "目录挂载的宿主机路径 {:?} 必须是绝对路径",
+                        volume.source
+                    )));
+                }
+            }
+            "volume" => {}
+            other => {
+                return Err(DockerError::new(format!(
+                    "挂载类型 {:?} 无效，可选 bind / volume",
+                    other
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_network_attachments(spec: &ContainerSpec) -> Result<(), DockerError> {
+    let mode = network_mode(&spec.network);
+    if !no_endpoint_mode(&mode) {
+        return Ok(());
+    }
+    if !spec.ports.is_empty() {
+        return Err(DockerError::new(format!(
+            "网络模式 {} 不支持端口映射，请移除端口或改用其它网络",
+            mode
+        )));
+    }
+    if !spec.aliases.is_empty() {
+        return Err(DockerError::new(format!(
+            "网络模式 {} 不支持网络别名",
+            mode
+        )));
+    }
+    if !spec.ip.is_empty() {
+        return Err(DockerError::new(format!("网络模式 {} 不支持固定 IP", mode)));
+    }
+    if !spec.networks.is_empty() {
+        return Err(DockerError::new(format!(
+            "网络模式 {} 不能再加入其它网络",
+            mode
+        )));
+    }
+    Ok(())
+}
+
+pub fn bind_parts(value: &str) -> (String, String, String) {
+    let parts: Vec<&str> = value.splitn(3, ':').collect();
+    match parts.len() {
+        1 => (String::new(), parts[0].to_string(), String::new()),
+        2 => (parts[0].to_string(), parts[1].to_string(), String::new()),
+        _ => (
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2..].join(":"),
+        ),
+    }
+}
+
+pub fn has_option(options: &str, wanted: &str) -> bool {
+    options.split(',').any(|item| item == wanted)
+}
+
+pub fn shell_split(value: &str) -> Result<Vec<String>, DockerError> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut has = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                if has {
+                    args.push(std::mem::take(&mut current));
+                    has = false;
+                }
+            }
+            '\'' => {
+                has = true;
+                index += 1;
+                while index < chars.len() && chars[index] != '\'' {
+                    current.push(chars[index]);
+                    index += 1;
+                }
+                if index >= chars.len() {
+                    return Err(DockerError::new("引号未闭合"));
+                }
+            }
+            '"' => {
+                has = true;
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    let inner = chars[index];
+                    if inner == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if inner == '\\' && index + 1 < chars.len() {
+                        let next = chars[index + 1];
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current.push(next);
+                            index += 2;
+                            continue;
+                        }
+                        if next == '\n' {
+                            index += 2;
+                            continue;
+                        }
+                    }
+                    current.push(inner);
+                    index += 1;
+                }
+                if !closed {
+                    return Err(DockerError::new("引号未闭合"));
+                }
+            }
+            '\\' => {
+                if index + 1 >= chars.len() {
+                    has = true;
+                    current.push('\\');
+                } else {
+                    index += 1;
+                    if chars[index] != '\n' {
+                        has = true;
+                        current.push(chars[index]);
+                    }
+                }
+            }
+            other => {
+                has = true;
+                current.push(other);
+            }
+        }
+        index += 1;
+    }
+    if has {
+        args.push(current);
+    }
+    Ok(args)
+}
+
+fn shell_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "_@%+=:,./-".contains(ch))
+}
+
+pub fn shell_join(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() {
+                "''".to_string()
+            } else if shell_safe(arg) {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn split_ref(reference: &str) -> (String, String) {
+    if reference.contains('@') {
+        return (reference.to_string(), String::new());
+    }
+    let slash = reference.rfind('/');
+    let colon = reference.rfind(':');
+    if let Some(colon) = colon {
+        if slash.is_none_or(|slash| colon > slash) {
+            return (
+                reference[..colon].to_string(),
+                reference[colon + 1..].to_string(),
+            );
+        }
+    }
+    (reference.to_string(), "latest".to_string())
+}
+
+const HUB_PREFIXES: &[&str] = &["docker.io/", "index.docker.io/", "registry-1.docker.io/"];
+
+fn strip_hub_prefix(reference: &str) -> String {
+    let mut value = reference.trim().to_string();
+    for prefix in HUB_PREFIXES {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            value = rest.to_string();
+        }
+    }
+    value
+}
+
+pub fn normalize_ref(reference: &str) -> (String, String, bool) {
+    let value = strip_hub_prefix(reference);
+    let (mut repo, tag) = split_ref(&value);
+    let first = repo.split('/').next().unwrap_or(&repo).to_string();
+    if repo.contains('/') && (first.contains('.') || first.contains(':') || first == "localhost") {
+        return (repo, tag, false);
+    }
+    if !repo.contains('/') {
+        repo = format!("library/{}", repo);
+    }
+    (repo, tag, true)
+}
+
+pub fn mirror_image_ref(mirror: &str, reference: &str) -> (String, bool) {
+    let mut mirror = mirror.trim();
+    if let Some(rest) = mirror.strip_prefix("https://") {
+        mirror = rest;
+    }
+    if let Some(rest) = mirror.strip_prefix("http://") {
+        mirror = rest;
+    }
+    let mirror = mirror.trim_matches('/');
+    if mirror.is_empty() {
+        return (String::new(), false);
+    }
+    let (repo, tag, _) = normalize_ref(reference);
+    if tag.is_empty() {
+        return (String::new(), false);
+    }
+    (format!("{}/{}:{}", mirror, repo, tag), true)
+}
+
+pub fn original_name(reference: &str) -> (String, String) {
+    split_ref(&strip_hub_prefix(reference))
+}
+
+pub fn human_bytes(bytes: i64) -> String {
+    if bytes < 1000 {
+        return format!("{}B", bytes);
+    }
+    let units = ["kB", "MB", "GB", "TB", "PB"];
+    let mut value = bytes as f64;
+    let mut index: i32 = -1;
+    while value >= 1000.0 && index < units.len() as i32 - 1 {
+        value /= 1000.0;
+        index += 1;
+    }
+    let text = format!("{:.1}", value);
+    let text = text.strip_suffix(".0").unwrap_or(&text);
+    format!("{}{}", text, units[index as usize])
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgressDetail {
+    pub current: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonMessage {
+    pub status: String,
+    pub id: String,
+    pub progress: ProgressDetail,
+}
+
+pub fn format_pull_message(message: &JsonMessage) -> (String, String, bool) {
+    let status = message.status.trim();
+    if status.is_empty() {
+        return (String::new(), String::new(), false);
+    }
+    if message.id.is_empty() {
+        return (String::new(), status.to_string(), false);
+    }
+    if status.starts_with("Pulling from ") {
+        return (String::new(), format!("{}:{}", status, message.id), false);
+    }
+    let mut line = format!("layer {}: {}", message.id, status);
+    if message.progress.total > 0 {
+        line.push_str(&format!(
+            " {}/{}",
+            human_bytes(message.progress.current),
+            human_bytes(message.progress.total)
+        ));
+        return (message.id.clone(), line, true);
+    }
+    (message.id.clone(), line, false)
+}
+
+pub fn build_output_lines(value: &str) -> Vec<String> {
+    value
+        .split('\n')
+        .map(|line| line.trim_end_matches(['\r', ' ']))
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn safe_filename(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        match ch {
+            '/' | ':' | '\\' | '"' => out.push('_'),
+            '\r' | '\n' => {}
+            other => out.push(other),
+        }
+    }
+    if let Some(rest) = out.strip_prefix("sha256_") {
+        out = rest.to_string();
+    }
+    while out.len() > 80 {
+        out.pop();
+    }
+    if out.is_empty() {
+        "image".to_string()
+    } else {
+        out
+    }
+}
+
+fn is_path_segment_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'_'
+                | b'.'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        )
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.as_bytes() {
+        if is_path_segment_byte(*byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub fn esc_path(reference: &str) -> String {
+    reference
+        .split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn content_disposition(name: &str) -> String {
+    format!("attachment; filename*=UTF-8''{}", percent_encode(name))
+}
+
+pub fn clean_container_path(path: &str) -> Result<String, DockerError> {
+    if path.is_empty() {
+        return Err(DockerError::new("路径不能为空"));
+    }
+    if path.contains('\0') {
+        return Err(DockerError::new("路径包含非法字符"));
+    }
+    if !path.starts_with('/') {
+        return Err(DockerError::new("路径必须是容器内的绝对路径"));
+    }
+    Ok(posix_clean(path))
+}
+
+pub fn safe_tar_rel(name: &str) -> (String, bool) {
+    let mut value = name.strip_prefix("./").unwrap_or(name).to_string();
+    while value.starts_with('/') {
+        value.remove(0);
+    }
+    if value.split('/').any(|segment| segment == "..") {
+        return (String::new(), false);
+    }
+    let cleaned = posix_clean(&value);
+    if cleaned == "." {
+        (String::new(), true)
+    } else {
+        (cleaned, true)
+    }
+}
+
+pub fn upload_file_name(name: &str) -> Result<String, DockerError> {
+    let normalized = name.replace('\\', "/");
+    let base = normalized
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("");
+    if base.is_empty() || base == "." || base == ".." || base == "/" || base.contains('\0') {
+        return Err(DockerError::new(format!("文件名 {:?} 无效", name)));
+    }
+    Ok(base.to_string())
+}
+
+pub fn trim_partial_rune(mut data: Vec<u8>) -> Vec<u8> {
+    let mut count = 0;
+    while count < 3 && !data.is_empty() && std::str::from_utf8(&data).is_err() {
+        data.pop();
+        count += 1;
+    }
+    data
+}
+
+fn demux_frames(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut rest = data;
+    let mut frames = Vec::new();
+    while rest.len() >= 8 {
+        let stream = rest[0];
+        if !matches!(stream, 0..=2) || rest[1] != 0 || rest[2] != 0 || rest[3] != 0 {
+            return None;
+        }
+        let size = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
+        if 8 + size > rest.len() {
+            return None;
+        }
+        frames.push((stream, &rest[8..8 + size]));
+        rest = &rest[8 + size..];
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(frames)
+}
+
+pub fn demux(data: &[u8]) -> String {
+    let Some(frames) = demux_frames(data) else {
+        return String::from_utf8_lossy(data).into_owned();
+    };
+    let mut out = Vec::new();
+    for (_, payload) in frames {
+        out.extend_from_slice(payload);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn demux_split(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if data.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(frames) = demux_frames(data) else {
+        return (data.to_vec(), Vec::new());
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for (stream, payload) in frames {
+        if stream == 2 {
+            stderr.extend_from_slice(payload);
+        } else {
+            stdout.extend_from_slice(payload);
+        }
+    }
+    (stdout, stderr)
+}
+
+pub fn compare_version(left: &str, right: &str) -> i32 {
+    let left: Vec<i32> = left
+        .split('.')
+        .map(|item| item.parse::<i32>().unwrap_or(0))
+        .collect();
+    let right: Vec<i32> = right
+        .split('.')
+        .map(|item| item.parse::<i32>().unwrap_or(0))
+        .collect();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        if a > b {
+            return 1;
+        }
+        if a < b {
+            return -1;
+        }
+    }
+    0
+}
+
+pub fn negotiate_version(max: &str, min: &str) -> String {
+    let mut version = DEFAULT_API_VERSION.to_string();
+    if !min.is_empty() && compare_version(min, &version) > 0 {
+        version = min.to_string();
+    }
+    if !max.is_empty() && compare_version(max, &version) < 0 {
+        version = max.to_string();
+    }
+    version
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+pub fn ingest_helper_log(input: &str) -> Vec<(LogLevel, String)> {
+    input
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            for (prefix, level) in [
+                ("[info] ", LogLevel::Info),
+                ("[warn] ", LogLevel::Warn),
+                ("[error] ", LogLevel::Error),
+            ] {
+                if let Some(message) = line.strip_prefix(prefix) {
+                    return (level, message.to_string());
+                }
+            }
+            (LogLevel::Info, line.to_string())
+        })
+        .collect()
+}
+
+pub fn daemon_platform(arch: &str) -> String {
+    let arch = arch.trim().to_lowercase();
+    let platform = match arch.as_str() {
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        "armv7l" | "armv7" => "arm/v7",
+        "armv6l" | "armv6" => "arm/v6",
+        "i386" | "i686" | "x86" => "386",
+        other => other,
+    };
+    if platform.is_empty() {
+        "linux/amd64".to_string()
+    } else {
+        format!("linux/{}", platform)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperState {
+    Running,
+    Created,
+    Restarting,
+    Other,
+}
+
+pub fn helper_pending(state: HelperState) -> bool {
+    matches!(
+        state,
+        HelperState::Running | HelperState::Created | HelperState::Restarting
+    )
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MountBinding {
+    pub source: String,
+    pub destination: String,
+}
+
+pub fn helper_docker_access(
+    mounts: &[MountBinding],
+    sock: &str,
+) -> Result<Vec<String>, DockerError> {
+    let sock = posix_clean(sock);
+    for mount in mounts {
+        let destination = posix_clean(&mount.destination);
+        if destination == sock || sock.starts_with(&format!("{}/", destination)) {
+            return Ok(vec![format!("{}:{}", mount.source, mount.destination)]);
+        }
+    }
+    Err(DockerError::new(format!(
+        "未在 Gately 容器的挂载中找到 Docker 套接字 {}，无法创建升级辅助容器，请在宿主机上执行 docker pull 后重建容器",
+        sock
+    )))
+}
+
+pub fn compose_status(total: usize, running: usize) -> &'static str {
+    if total > 0 && running == total {
+        "running"
+    } else if running > 0 {
+        "partial"
+    } else {
+        "stopped"
+    }
+}
+
+pub fn exited_code(status: &str) -> Option<i64> {
+    let rest = status.strip_prefix("Exited (")?;
+    let end = rest.find(')')?;
+    rest[..end].parse::<i64>().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryContainer {
+    pub id: String,
+    pub state: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryItem {
+    pub label: String,
+    pub value: String,
+    pub level: String,
+}
+
+pub fn build_summary(
+    containers: &[SummaryContainer],
+    updates: &BTreeMap<String, UpdateInfo>,
+) -> Vec<SummaryItem> {
+    let mut running = 0;
+    let mut stopped = 0;
+    let mut bad = 0;
+    let mut unhealthy = 0;
+    let mut updated = 0;
+    for container in containers {
+        if updates
+            .get(&container.id)
+            .is_some_and(|info| info.has_update)
+        {
+            updated += 1;
+        }
+        match container.state.as_str() {
+            "restarting" | "dead" => bad += 1,
+            "running" | "paused" => {
+                running += 1;
+                if container.status.contains("(unhealthy)") {
+                    unhealthy += 1;
+                }
+            }
+            _ => {
+                if exited_code(&container.status).is_some_and(|code| code != 0) {
+                    bad += 1;
+                } else {
+                    stopped += 1;
+                }
+            }
+        }
+    }
+    let level = if bad > 0 || unhealthy > 0 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let bad_level = if bad > 0 { "warn" } else { "ok" };
+    let mut items = vec![
+        SummaryItem {
+            label: "运行中".to_string(),
+            value: format!("{} / {}", running, containers.len()),
+            level: level.to_string(),
+        },
+        SummaryItem {
+            label: "已停止".to_string(),
+            value: stopped.to_string(),
+            level: String::new(),
+        },
+        SummaryItem {
+            label: "异常".to_string(),
+            value: bad.to_string(),
+            level: bad_level.to_string(),
+        },
+    ];
+    if unhealthy > 0 {
+        items.push(SummaryItem {
+            label: "健康检查失败".to_string(),
+            value: unhealthy.to_string(),
+            level: "warn".to_string(),
+        });
+    }
+    if updated > 0 {
+        items.push(SummaryItem {
+            label: "有更新".to_string(),
+            value: updated.to_string(),
+            level: "info".to_string(),
+        });
+    }
+    items
+}
+
+pub fn disconnected_summary() -> Vec<SummaryItem> {
+    vec![SummaryItem {
+        label: "状态".to_string(),
+        value: "未连接".to_string(),
+        level: "info".to_string(),
+    }]
+}
+
+pub fn short_id(id: &str) -> String {
+    if id.chars().count() > 12 {
+        id.chars().take(12).collect()
+    } else {
+        id.to_string()
+    }
+}
+
+pub fn clean_time(value: &str) -> String {
+    if value.starts_with("0001-01-01") {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+pub fn dedupe_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    ids.iter()
+        .filter(|id| !id.is_empty() && seen.insert((*id).clone()))
+        .cloned()
+        .collect()
+}
+
+pub fn container_event_reason(
+    kind: &str,
+    name: &str,
+    id: &str,
+    exit_code: Option<&str>,
+) -> Option<(LogLevel, String)> {
+    let display = if name.is_empty() {
+        short_id(id)
+    } else {
+        name.to_string()
+    };
+    match kind {
+        "oom" => Some((LogLevel::Error, format!("容器内存不足被终止：{}", display))),
+        "die" => {
+            let code = exit_code.unwrap_or("");
+            if code.is_empty() || code == "0" {
+                None
+            } else {
+                Some((LogLevel::Warn, format!("容器异常退出：{}", display)))
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn image_update_event(names: &[String]) -> (String, String) {
+    let count = names.len();
+    let shown = names
+        .iter()
+        .take(MAX_UPDATE_NAMES)
+        .cloned()
+        .collect::<Vec<_>>();
+    let more = if count > MAX_UPDATE_NAMES {
+        format!("等 {} 个", count)
+    } else {
+        String::new()
+    };
+    let title = format!("{} 个容器的镜像有新版本", count);
+    let mut message = format!("定时检查发现以下容器的镜像有新版本：{}。", shown.join(", "));
+    if !more.is_empty() {
+        message.push_str(&more);
+        message.push('。');
+    }
+    message.push_str("可在 Docker 页面升级，升级失败会自动回滚");
+    (title, message)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskItem {
+    pub id: String,
+    pub state: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub error: String,
+    pub lines: Vec<String>,
+    pub started: SystemTime,
+    pub finished: Option<SystemTime>,
+    pub cancelling: bool,
+    pub items: Vec<TaskItem>,
+}
+
+impl Task {
+    pub fn new(id: impl Into<String>, kind: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            kind: kind.into(),
+            title: title.into(),
+            status: TASK_RUNNING.to_string(),
+            error: String::new(),
+            lines: Vec::new(),
+            started: SystemTime::now(),
+            finished: None,
+            cancelling: false,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn append_line(&mut self, line: impl Into<String>) {
+        self.lines.push(line.into());
+        if self.lines.len() > MAX_TASK_LINES {
+            let split = self.lines.len() - MAX_TASK_LINES;
+            self.lines.drain(..split);
+        }
+    }
+
+    pub fn finish(&mut self, error: Option<&str>, cancelled: bool, now: SystemTime) {
+        self.finished = Some(now);
+        match (error, cancelled) {
+            (Some(err), true) => {
+                self.status = TASK_CANCELLED.to_string();
+                self.error = String::new();
+                self.append_line("任务已中断");
+                let _ = err;
+            }
+            (Some(err), false) => {
+                self.status = TASK_ERROR.to_string();
+                self.error = err.to_string();
+            }
+            (None, _) => self.status = TASK_DONE.to_string(),
+        }
+    }
+
+    pub fn cancel(&mut self) -> Result<(), DockerError> {
+        if self.status != TASK_RUNNING {
+            return Err(DockerError::new("任务已结束"));
+        }
+        if !self.cancelling {
+            self.cancelling = true;
+            self.append_line("已请求中断，正在停止…");
+        }
+        Ok(())
+    }
+
+    pub fn set_items(&mut self, ids: &[String]) {
+        self.items = ids
+            .iter()
+            .map(|id| TaskItem {
+                id: id.clone(),
+                state: ITEM_PENDING.to_string(),
+                error: String::new(),
+            })
+            .collect();
+    }
+
+    pub fn set_item(&mut self, index: usize, state: &str, error: Option<&str>) {
+        if let Some(item) = self.items.get_mut(index) {
+            item.state = state.to_string();
+            item.error = error.unwrap_or("").to_string();
+        }
+    }
+
+    pub fn mark_pending_skipped(&mut self, reason: &str) {
+        for item in &mut self.items {
+            if matches!(item.state.as_str(), ITEM_PENDING | ITEM_RUNNING) {
+                item.state = ITEM_SKIPPED.to_string();
+                item.error = reason.to_string();
+            }
+        }
+    }
+}
+
+pub fn prune_tasks(tasks: &mut BTreeMap<String, Task>) {
+    if tasks.len() <= MAX_TASKS {
+        return;
+    }
+    let mut removable: Vec<(String, SystemTime)> = tasks
+        .iter()
+        .filter(|(_, task)| task.status != TASK_RUNNING)
+        .map(|(id, task)| (id.clone(), task.started))
+        .collect();
+    removable.sort_by_key(|left| std::cmp::Reverse(left.1));
+    let excess = tasks.len() - MAX_TASKS;
+    for (id, _) in removable.into_iter().take(excess) {
+        tasks.remove(&id);
+    }
+}
+
+pub fn cancel_task(tasks: &mut BTreeMap<String, Task>, id: &str) -> Result<Task, DockerError> {
+    let task = tasks
+        .get_mut(id)
+        .ok_or_else(|| DockerError::new("任务不存在"))?;
+    task.cancel()?;
+    Ok(task.clone())
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatsView {
+    pub cpu_percent: f64,
+    pub mem_usage: i64,
+    pub mem_percent: f64,
+    pub mem_limit: i64,
+    pub net_rx: i64,
+    pub net_tx: i64,
+    pub block_read: i64,
+    pub block_write: i64,
+    pub pids: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetCounter {
+    pub rx_bytes: i64,
+    pub tx_bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockCounter {
+    pub op: String,
+    pub value: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RawStats {
+    pub cpu_delta: i64,
+    pub system_cpu_delta: i64,
+    pub online_cpus: usize,
+    pub percpu: Vec<i64>,
+    pub memory: BTreeMap<String, i64>,
+    pub limit: i64,
+    pub networks: BTreeMap<String, NetCounter>,
+    pub blocks: Vec<BlockCounter>,
+    pub pids: i64,
+}
+
+pub fn round2(value: f64) -> f64 {
+    (value * 100.0 + 0.5) as i64 as f64 / 100.0
+}
+
+pub fn compute_stats(raw: &RawStats) -> StatsView {
+    let mut stats = StatsView {
+        mem_limit: raw.limit,
+        pids: raw.pids,
+        ..StatsView::default()
+    };
+    if raw.cpu_delta > 0 && raw.system_cpu_delta > 0 {
+        let online = if raw.online_cpus > 0 {
+            raw.online_cpus
+        } else if !raw.percpu.is_empty() {
+            raw.percpu.len()
+        } else {
+            1
+        };
+        stats.cpu_percent =
+            round2(raw.cpu_delta as f64 / raw.system_cpu_delta as f64 * online as f64 * 100.0);
+    }
+    let usage = raw.memory.get("usage").copied().unwrap_or(0);
+    let cache = ["total_inactive_file", "inactive_file", "cache"]
+        .iter()
+        .find_map(|key| raw.memory.get(*key).copied());
+    let usage = match cache {
+        Some(cache) if cache < usage => usage - cache,
+        _ => usage,
+    };
+    stats.mem_usage = usage;
+    if raw.limit > 0 {
+        stats.mem_percent = round2(usage as f64 / raw.limit as f64 * 100.0);
+    }
+    for network in raw.networks.values() {
+        stats.net_rx += network.rx_bytes;
+        stats.net_tx += network.tx_bytes;
+    }
+    for block in &raw.blocks {
+        match block.op.to_lowercase().as_str() {
+            "read" => stats.block_read += block.value,
+            "write" => stats.block_write += block.value,
+            _ => {}
+        }
+    }
+    stats
+}
+
+pub fn pos(value: i64) -> i64 {
+    value.max(0)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageItem {
+    pub count: usize,
+    pub size: i64,
+    pub reclaimable: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnusedVolume {
+    pub name: String,
+    pub size: i64,
+    pub anonymous: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub images: UsageItem,
+    pub containers: UsageItem,
+    pub volumes: UsageItem,
+    pub build_cache: UsageItem,
+    pub unused_volumes: Vec<UnusedVolume>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfImage {
+    pub containers: usize,
+    pub size: i64,
+    pub layers_size: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfContainer {
+    pub size_rw: i64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeUsage {
+    pub size: i64,
+    pub ref_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfVolume {
+    pub name: String,
+    pub labels: BTreeMap<String, String>,
+    pub usage: Option<VolumeUsage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DfBuildCache {
+    pub size: i64,
+    pub in_use: bool,
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskUsageInput {
+    pub images: Vec<DfImage>,
+    pub containers: Vec<DfContainer>,
+    pub volumes: Vec<DfVolume>,
+    pub build_cache: Vec<DfBuildCache>,
+}
+
+pub fn disk_usage_from(input: &DiskUsageInput) -> DiskUsage {
+    let mut images = UsageItem {
+        count: input.images.len(),
+        ..UsageItem::default()
+    };
+    let image_size: i64 = input.images.iter().map(|image| pos(image.size)).sum();
+    images.size = input
+        .images
+        .iter()
+        .find(|image| image.layers_size > 0)
+        .map(|image| image.layers_size)
+        .unwrap_or(image_size);
+    images.reclaimable = input
+        .images
+        .iter()
+        .filter(|image| image.containers == 0)
+        .map(|image| pos(image.size))
+        .sum::<i64>()
+        .min(images.size);
+
+    let mut containers = UsageItem {
+        count: input.containers.len(),
+        ..UsageItem::default()
+    };
+    for container in &input.containers {
+        containers.size += pos(container.size_rw);
+        if !matches!(
+            container.state.as_str(),
+            "running" | "paused" | "restarting"
+        ) {
+            containers.reclaimable += pos(container.size_rw);
+        }
+    }
+
+    let mut volumes = UsageItem {
+        count: input.volumes.len(),
+        ..UsageItem::default()
+    };
+    let mut unused = Vec::new();
+    for volume in &input.volumes {
+        let Some(usage) = &volume.usage else {
+            continue;
+        };
+        volumes.size += pos(usage.size);
+        if usage.ref_count == 0 {
+            volumes.reclaimable += pos(usage.size);
+            unused.push(UnusedVolume {
+                name: volume.name.clone(),
+                size: usage.size,
+                anonymous: volume.labels.contains_key("com.docker.volume.anonymous"),
+            });
+        }
+    }
+    unused.sort_by_key(|left| std::cmp::Reverse(left.size));
+    unused.truncate(MAX_UNUSED_VOLUMES);
+
+    let mut build_cache = UsageItem {
+        count: input.build_cache.len(),
+        ..UsageItem::default()
+    };
+    for item in &input.build_cache {
+        if item.shared {
+            continue;
+        }
+        build_cache.size += pos(item.size);
+        if !item.in_use {
+            build_cache.reclaimable += pos(item.size);
+        }
+    }
+
+    DiskUsage {
+        images,
+        containers,
+        volumes,
+        build_cache,
+        unused_volumes: unused,
+    }
+}
+
+pub fn prune_endpoint(target: &str, all: bool) -> Option<String> {
+    match target {
+        "containers" => Some("/containers/prune".to_string()),
+        "images" => {
+            let value = if all { "false" } else { "true" };
+            Some(format!(
+                "/images/prune?filters=%7B%22dangling%22%3A%5B%22{}%22%5D%7D",
+                value
+            ))
+        }
+        "networks" => Some("/networks/prune".to_string()),
+        "volumes" => {
+            if all {
+                Some("/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D".to_string())
+            } else {
+                Some("/volumes/prune".to_string())
+            }
+        }
+        "buildcache" => {
+            if all {
+                Some("/build/prune?all=1".to_string())
+            } else {
+                Some("/build/prune".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn routes_tasks() -> Vec<Route> {
+    vec![
+        Route::new("GET", "tasks"),
+        Route::new("GET", "tasks/{id}"),
+        Route::new("POST", "tasks/{id}/cancel"),
+        Route::new("DELETE", "tasks"),
+    ]
+}
+
+fn routes_resources() -> Vec<Route> {
+    vec![
+        Route::new("GET", "images"),
+        Route::new("POST", "images/pull"),
+        Route::new("POST", "images/push"),
+        Route::new("POST", "images/search"),
+        Route::new("POST", "images/load"),
+        Route::new("POST", "images/build"),
+        Route::new("GET", "images/{id}"),
+        Route::new("POST", "images/{id}/tag"),
+        Route::new("DELETE", "images/{id}"),
+        Route::new("GET", "images/{id}/export"),
+        Route::new("GET", "networks"),
+        Route::new("POST", "networks"),
+        Route::new("DELETE", "networks/{id}"),
+        Route::new("POST", "networks/{id}/connect"),
+        Route::new("POST", "networks/{id}/disconnect"),
+        Route::new("GET", "volumes"),
+        Route::new("POST", "volumes"),
+        Route::new("DELETE", "volumes/{name}"),
+        Route::new("GET", "volumes/{name}/export"),
+        Route::new("POST", "volumes/{name}/import"),
+        Route::new("GET", "compose/projects"),
+        Route::new("POST", "compose/projects"),
+        Route::new("POST", "compose/{project}/up"),
+        Route::new("POST", "compose/{project}/pull"),
+        Route::new("POST", "compose/{project}/{action}"),
+        Route::new("GET", "compose/{project}/config"),
+        Route::new("PUT", "compose/{project}/config"),
+        Route::new("GET", "compose/{project}/logs"),
+        Route::new("DELETE", "compose/{project}"),
+    ]
+}
+
+fn routes_system() -> Vec<Route> {
+    vec![
+        Route::new("GET", "info"),
+        Route::new("GET", "disk-usage"),
+        Route::new("POST", "prune"),
+        Route::new("GET", "settings"),
+        Route::new("PUT", "settings"),
+        Route::new("GET", "settings/secrets"),
+    ]
+}
+
+fn routes_containers() -> Vec<Route> {
+    vec![
+        Route::new("GET", "containers"),
+        Route::new("POST", "containers"),
+        Route::new("POST", "containers/check-all"),
+        Route::new("POST", "containers/upgrade-batch"),
+        Route::new("POST", "images/upgrade-check"),
+        Route::new("GET", "containers/{id}"),
+        Route::new("GET", "containers/{id}/secrets"),
+        Route::new("DELETE", "containers/{id}"),
+        Route::new("POST", "containers/{id}/edit"),
+        Route::new("POST", "containers/{id}/rename"),
+        Route::new("POST", "containers/{id}/commit"),
+        Route::new("POST", "containers/{id}/check"),
+        Route::new("POST", "containers/{id}/upgrade"),
+        Route::new("POST", "containers/{id}/{action}"),
+        Route::new("GET", "containers/{id}/logs"),
+        Route::new("GET", "containers/{id}/stats"),
+        Route::new("GET", "containers/{id}/processes"),
+    ]
+}
+
+fn routes_files() -> Vec<Route> {
+    vec![
+        Route::new("GET", "containers/{id}/files/list"),
+        Route::new("GET", "containers/{id}/files/read"),
+        Route::new("GET", "containers/{id}/files/download"),
+        Route::new("POST", "containers/{id}/files/write"),
+        Route::new("POST", "containers/{id}/files/mkdir"),
+        Route::new("POST", "containers/{id}/files/rename"),
+        Route::new("POST", "containers/{id}/files/upload"),
+        Route::new("DELETE", "containers/{id}/files"),
+    ]
+}
+
+/// 对应 Go `Module.Routes`，注册顺序与 Go 一致，共 65 条模块路由。
+pub fn routes() -> Vec<Route> {
+    let mut all = routes_tasks();
+    all.extend(routes_resources());
+    all.extend(routes_system());
+    all.extend(routes_containers());
+    all.extend(routes_files());
+    all.push(Route::new("GET", "containers/{id}/exec"));
+    all
+}
+
+#[derive(Debug)]
+pub struct Module {
+    config_dir: PathBuf,
+    initialized: bool,
+    started: bool,
+    stopped: bool,
+}
+
+impl Default for Module {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Module {
+    pub fn new() -> Self {
+        Self {
+            config_dir: PathBuf::new(),
+            initialized: false,
+            started: false,
+            stopped: false,
+        }
+    }
+}
+
+impl ModuleTrait for Module {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn title(&self) -> &'static str {
+        TITLE
+    }
+
+    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
+        self.config_dir = env.config_dir.clone();
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
+        if runtime.is_cancelled() {
+            return Err(ModuleError("runtime cancelled".into()));
+        }
+        self.started = true;
+        self.stopped = false;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), ModuleError> {
+        self.started = false;
+        self.stopped = true;
+        Ok(())
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        routes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry(server: &str, username: &str, password: &str) -> Registry {
+        Registry {
+            server: server.to_string(),
+            username: username.to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    #[test]
+    fn settings_merge_mask_and_host_validation() {
+        let old = Settings {
+            registries: vec![
+                registry("GHCR.io", "u1", "secret"),
+                registry("https://index.docker.io/v1/", "h", "hp"),
+            ],
+            ..Settings::default()
+        };
+        let incoming = Settings {
+            host: " tcp://docker:2375 ".to_string(),
+            mirrors: vec![
+                " a.com ".to_string(),
+                String::new(),
+                "a.com".to_string(),
+                "b.com".to_string(),
+            ],
+            registries: vec![
+                registry("", "bad", "x"),
+                registry(" ghcr.io ", "u3", SECRET_MASK),
+                registry("https://index.docker.io/v1/", "h", "hp"),
+                registry("new.io", "n", ""),
+                registry("GHCR.IO", "u4", "new"),
+            ],
+            proxy: " DIRECT ".to_string(),
+            auto_check_hours: -5,
+        };
+        let merged = merge_settings(&old, &incoming);
+        assert_eq!(merged.host, "tcp://docker:2375");
+        assert_eq!(merged.proxy, "direct");
+        assert_eq!(merged.auto_check_hours, 0);
+        assert_eq!(merged.mirrors, vec!["a.com", "b.com"]);
+        assert_eq!(merged.registries.len(), 3);
+        assert_eq!(merged.registries[0], registry("GHCR.IO", "u4", "new"));
+        assert_eq!(
+            merged.registries[1],
+            registry("https://index.docker.io/v1/", "h", "hp")
+        );
+        assert_eq!(merged.registries[2], registry("new.io", "n", ""));
+        let masked = mask_settings(&merged);
+        assert_eq!(masked.registries[0].password, SECRET_MASK);
+        assert_eq!(masked.registries[2].password, "");
+
+        let legacy = merge_settings(
+            &old,
+            &Settings {
+                registries: vec![registry("GHCR.io", "u", LEGACY_SECRET_MASK)],
+                ..Settings::default()
+            },
+        );
+        assert_eq!(legacy.registries[0].password, "secret");
+        assert_eq!(
+            normalize_docker_host("").unwrap(),
+            "unix:///var/run/docker.sock"
+        );
+        assert!(normalize_docker_host("ftp://x").is_err());
+    }
+
+    #[test]
+    fn proxy_rules_match_go() {
+        assert!(!proxy_active("", None));
+        assert!(!proxy_active("direct", Some("http://p")));
+        assert!(!proxy_active("DIRECT", None));
+        assert!(proxy_active("http://127.0.0.1:7890", None));
+        assert!(proxy_active("socks5://u:p@h:1080", None));
+        assert!(!proxy_active("update", None));
+        assert!(proxy_active(" UPDATE ", Some("http://127.0.0.1:7890")));
+    }
+
+    #[test]
+    fn shell_split_and_join_match_go_cases() {
+        let cases = [
+            ("nginx -g 'daemon off;'", vec!["nginx", "-g", "daemon off;"]),
+            ("a \"b c\" d\\ e", vec!["a", "b c", "d e"]),
+            ("echo \"\"", vec!["echo", ""]),
+            (
+                "sh -c \"echo \\\"hi\\\" \\$HOME\"",
+                vec!["sh", "-c", "echo \"hi\" $HOME"],
+            ),
+            ("'it'\\''s'", vec!["it's"]),
+            ("\"a\\nb\"", vec!["a\\nb"]),
+            ("a \\\n b", vec!["a", "b"]),
+            ("a\nb", vec!["a", "b"]),
+            ("a'b c'd", vec!["ab cd"]),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                shell_split(input).unwrap(),
+                expected.into_iter().map(str::to_string).collect::<Vec<_>>(),
+                "输入 {:?}",
+                input
+            );
+        }
+        assert_eq!(shell_split("  \t ").unwrap(), Vec::<String>::new());
+        assert_eq!(shell_split("a 'b").unwrap_err().0, "引号未闭合");
+        assert_eq!(shell_split("\"unclosed").unwrap_err().0, "引号未闭合");
+        assert_eq!(
+            shell_join(&["nginx".into(), "-g".into(), "daemon off;".into()]),
+            "nginx -g 'daemon off;'"
+        );
+        let args = vec![
+            "echo".to_string(),
+            String::new(),
+            "it's".to_string(),
+            "a\"b".into(),
+            "$HOME".into(),
+            "x y".into(),
+        ];
+        assert_eq!(shell_split(&shell_join(&args)).unwrap(), args);
+    }
+
+    #[test]
+    fn references_registry_and_mirror_rules() {
+        assert_eq!(
+            split_ref("nginx"),
+            ("nginx".to_string(), "latest".to_string())
+        );
+        assert_eq!(
+            split_ref("registry.local:5000/app:v2"),
+            ("registry.local:5000/app".to_string(), "v2".to_string())
+        );
+        assert_eq!(
+            split_ref("ghcr.io/a/b@sha256:abcdef0123"),
+            ("ghcr.io/a/b@sha256:abcdef0123".to_string(), String::new())
+        );
+        assert_eq!(registry_host("nginx"), "docker.io");
+        assert_eq!(registry_host("library/nginx"), "docker.io");
+        assert_eq!(registry_host("GHCR.io/a/b"), "ghcr.io");
+        assert_eq!(registry_host("localhost:5000/x"), "localhost:5000");
+        assert_eq!(
+            normalize_registry("https://Registry.Example.com/v2/"),
+            "registry.example.com"
+        );
+        assert_eq!(
+            normalize_ref("nginx"),
+            ("library/nginx".into(), "latest".into(), true)
+        );
+        assert_eq!(
+            normalize_ref("docker.io/user/app:1.2"),
+            ("user/app".into(), "1.2".into(), true)
+        );
+        assert_eq!(
+            mirror_image_ref("https://docker.m.daocloud.io/", "nginx:1.27"),
+            ("docker.m.daocloud.io/library/nginx:1.27".into(), true)
+        );
+        assert_eq!(
+            mirror_image_ref("mirror.local", "ghcr.io/a/b@sha256:x"),
+            (String::new(), false)
+        );
+        assert_eq!(
+            original_name("index.docker.io/user/app:v1"),
+            ("user/app".into(), "v1".into())
+        );
+    }
+
+    #[test]
+    fn image_helpers_format_like_go() {
+        assert_eq!(human_bytes(0), "0B");
+        assert_eq!(human_bytes(999), "999B");
+        assert_eq!(human_bytes(1000), "1kB");
+        assert_eq!(human_bytes(12_300_000), "12.3MB");
+        assert_eq!(human_bytes(45_000_000), "45MB");
+        assert_eq!(human_bytes(2_500_000_000), "2.5GB");
+
+        let message = JsonMessage {
+            status: "Downloading".into(),
+            id: "abc".into(),
+            progress: ProgressDetail {
+                current: 12_300_000,
+                total: 45_000_000,
+            },
+        };
+        assert_eq!(
+            format_pull_message(&message),
+            (
+                "abc".into(),
+                "layer abc: Downloading 12.3MB/45MB".into(),
+                true
+            )
+        );
+        let pulling = JsonMessage {
+            status: "Pulling from library/nginx".into(),
+            id: "latest".into(),
+            ..JsonMessage::default()
+        };
+        assert_eq!(
+            format_pull_message(&pulling),
+            (
+                String::new(),
+                "Pulling from library/nginx:latest".into(),
+                false
+            )
+        );
+        assert_eq!(build_output_lines("a\r\n \nb \t"), vec!["a", "b \t"]);
+        assert_eq!(safe_filename("sha256_foo/bar:baz"), "foo_bar_baz");
+        assert_eq!(safe_filename(""), "image");
+        assert_eq!(esc_path("library/nginx:1.27"), "library/nginx:1.27");
+        assert_eq!(
+            content_disposition("a b.txt"),
+            "attachment; filename*=UTF-8''a%20b.txt"
+        );
+    }
+
+    #[test]
+    fn spec_validation_covers_go_constraints() {
+        let mut spec = ContainerSpec {
+            name: " web-1 ".into(),
+            image: " nginx:1.27 ".into(),
+            restart: "on-failure".into(),
+            restart_max_retries: 3,
+            memory_mb: 256,
+            cpus: 1.5,
+            ip: "127.0.0.1".into(),
+            ..ContainerSpec::default()
+        };
+        validate_spec(&mut spec).unwrap();
+        assert_eq!(spec.name, "web-1");
+        assert_eq!(spec.image, "nginx:1.27");
+        assert!(valid_container_name("A.b_1"));
+        assert!(!valid_container_name("-bad"));
+        assert!(valid_compose_name("web_app-1"));
+        assert!(!valid_compose_name("Web"));
+
+        let cases: Vec<ContainerSpec> = vec![
+            ContainerSpec::default(),
+            ContainerSpec {
+                name: "-bad".into(),
+                image: "nginx".into(),
+                ..ContainerSpec::default()
+            },
+            ContainerSpec {
+                image: "nginx".into(),
+                restart: "sometimes".into(),
+                ..ContainerSpec::default()
+            },
+            ContainerSpec {
+                image: "nginx".into(),
+                restart_max_retries: -1,
+                ..ContainerSpec::default()
+            },
+            ContainerSpec {
+                image: "nginx".into(),
+                cpus: -1.0,
+                ..ContainerSpec::default()
+            },
+            ContainerSpec {
+                image: "nginx".into(),
+                ip: "999.1.1.1".into(),
+                ..ContainerSpec::default()
+            },
+        ];
+        for mut case in cases {
+            assert!(validate_spec(&mut case).is_err());
+        }
+    }
+
+    #[test]
+    fn ports_volumes_networks_and_bind_parts_validate() {
+        let ports = vec![
+            SpecPort {
+                host_ip: "127.0.0.1".into(),
+                host: 8080,
+                container: 80,
+                proto: "tcp".into(),
+            },
+            SpecPort {
+                host: 8080,
+                container: 53,
+                proto: "udp".into(),
+                ..SpecPort::default()
+            },
+        ];
+        validate_ports(&ports).unwrap();
+        assert_eq!(
+            validate_ports(&[SpecPort {
+                host: 0,
+                container: 70000,
+                proto: String::new(),
+                ..SpecPort::default()
+            }])
+            .unwrap_err()
+            .0,
+            "容器端口 70000 无效"
+        );
+        assert!(validate_ports(&[
+            SpecPort {
+                host: 80,
+                container: 80,
+                proto: "sctp".into(),
+                ..SpecPort::default()
+            },
+            SpecPort {
+                host: 80,
+                container: 81,
+                proto: "sctp".into(),
+                ..SpecPort::default()
+            },
+        ])
+        .is_err());
+        assert!(validate_ports(&[SpecPort {
+            host: 80,
+            container: 80,
+            proto: "icmp".into(),
+            ..SpecPort::default()
+        }])
+        .is_err());
+
+        let volumes = vec![SpecVolume {
+            typ: "bind".into(),
+            source: "/data".into(),
+            target: "/data".into(),
+            read_only: true,
+        }];
+        validate_volumes(&volumes).unwrap();
+        assert!(validate_volumes(&[SpecVolume {
+            source: "data".into(),
+            target: "relative".into(),
+            ..SpecVolume::default()
+        }])
+        .is_err());
+        assert!(validate_volumes(&[SpecVolume {
+            typ: "nfs".into(),
+            source: "x".into(),
+            target: "/x".into(),
+            ..SpecVolume::default()
+        }])
+        .is_err());
+
+        assert_eq!(network_mode("default"), "bridge");
+        assert!(no_endpoint_mode("host"));
+        assert!(no_endpoint_mode("container:abc"));
+        let mut network_spec = ContainerSpec {
+            image: "nginx".into(),
+            network: "host".into(),
+            ports: vec![SpecPort {
+                host: 80,
+                container: 80,
+                proto: "tcp".into(),
+                ..SpecPort::default()
+            }],
+            ..ContainerSpec::default()
+        };
+        assert!(validate_network_attachments(&network_spec).is_err());
+        network_spec.ports.clear();
+        validate_network_attachments(&network_spec).unwrap();
+
+        assert_eq!(
+            bind_parts("/data:/data:ro,z"),
+            ("/data".into(), "/data".into(), "ro,z".into())
+        );
+        assert_eq!(
+            bind_parts("vol"),
+            (String::new(), "vol".into(), String::new())
+        );
+        assert!(has_option("ro,z", "z"));
+        assert!(!has_option("ro, z", "z"));
+    }
+
+    #[test]
+    fn container_path_and_archive_safety() {
+        assert_eq!(
+            clean_container_path("/etc/../root/./x/").unwrap(),
+            "/root/x"
+        );
+        assert_eq!(clean_container_path("//a///b").unwrap(), "/a/b");
+        assert_eq!(clean_container_path("/../..").unwrap(), "/");
+        assert_eq!(clean_container_path("").unwrap_err().0, "路径不能为空");
+        assert_eq!(
+            clean_container_path("relative").unwrap_err().0,
+            "路径必须是容器内的绝对路径"
+        );
+        assert_eq!(
+            clean_container_path("a\0b").unwrap_err().0,
+            "路径包含非法字符"
+        );
+
+        assert_eq!(safe_tar_rel("etc/hosts"), ("etc/hosts".into(), true));
+        assert_eq!(safe_tar_rel("./etc/"), ("etc".into(), true));
+        assert_eq!(safe_tar_rel("/abs/x"), ("abs/x".into(), true));
+        assert_eq!(safe_tar_rel("./"), (String::new(), true));
+        for bad in ["../evil", "a/../../b", "a/b/../c", ".."] {
+            assert_eq!(safe_tar_rel(bad), (String::new(), false));
+        }
+        assert_eq!(
+            safe_tar_rel("normal/..name"),
+            ("normal/..name".into(), true)
+        );
+
+        assert_eq!(upload_file_name("C:\\dir\\b.txt").unwrap(), "b.txt");
+        assert_eq!(upload_file_name("../../c").unwrap(), "c");
+        assert!(upload_file_name("").is_err());
+        assert!(upload_file_name("a/..").is_err());
+        assert_eq!(
+            trim_partial_rune("你好".as_bytes()[..4].to_vec()),
+            "你".as_bytes()
+        );
+    }
+
+    #[test]
+    fn docker_log_demux_and_versions() {
+        let data = b"plain tty output";
+        assert_eq!(demux(data), "plain tty output");
+        assert_eq!(demux_split(&[]), (Vec::new(), Vec::new()));
+        let mut stream = Vec::new();
+        for (channel, text) in [(1u8, "out1\n"), (2, "err\n"), (1, "out2")] {
+            stream.push(channel);
+            stream.extend_from_slice(&[0, 0, 0]);
+            stream.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            stream.extend_from_slice(text.as_bytes());
+        }
+        let (stdout, stderr) = demux_split(&stream);
+        assert_eq!(stdout, b"out1\nout2");
+        assert_eq!(stderr, b"err\n");
+        assert_eq!(demux(&stream), "out1\nerr\nout2");
+
+        assert_eq!(compare_version("1.41", "1.4"), 1);
+        assert_eq!(compare_version("1.4", "1.41"), -1);
+        assert_eq!(compare_version("1.41.0", "1.41"), 0);
+        assert_eq!(negotiate_version("1.52", "1.44"), "1.44");
+        assert_eq!(negotiate_version("1.45", "1.24"), "1.41");
+        assert_eq!(negotiate_version("1.40", "1.12"), "1.40");
+        assert_eq!(negotiate_version("", ""), "1.41");
+    }
+
+    #[test]
+    fn summary_status_and_event_rules() {
+        assert_eq!(compose_status(3, 3), "running");
+        assert_eq!(compose_status(3, 1), "partial");
+        assert_eq!(compose_status(3, 0), "stopped");
+        assert_eq!(compose_status(0, 0), "stopped");
+        assert_eq!(exited_code("Exited (137) 1 hour ago"), Some(137));
+        assert_eq!(exited_code("Exited (0)"), Some(0));
+        assert_eq!(exited_code("Up 1 hour"), None);
+
+        let containers = vec![
+            SummaryContainer {
+                id: "a".into(),
+                state: "running".into(),
+                status: "Up 1 hour".into(),
+            },
+            SummaryContainer {
+                id: "b".into(),
+                state: "running".into(),
+                status: "Up 1 hour (unhealthy)".into(),
+            },
+            SummaryContainer {
+                id: "c".into(),
+                state: "exited".into(),
+                status: "Exited (0)".into(),
+            },
+            SummaryContainer {
+                id: "d".into(),
+                state: "exited".into(),
+                status: "Exited (137)".into(),
+            },
+        ];
+        let updates = BTreeMap::from([(
+            "a".to_string(),
+            UpdateInfo {
+                has_update: true,
+                ..UpdateInfo::default()
+            },
+        )]);
+        let summary = build_summary(&containers, &updates);
+        assert_eq!(summary[0].value, "2 / 4");
+        assert_eq!(summary[0].level, "warn");
+        assert_eq!(summary[1].value, "1");
+        assert_eq!(summary[2].value, "1");
+        assert_eq!(summary[2].level, "warn");
+        assert_eq!(summary[3].label, "健康检查失败");
+        assert_eq!(summary[4].label, "有更新");
+        assert_eq!(disconnected_summary()[0].value, "未连接");
+
+        assert_eq!(
+            container_event_reason("die", "api", "abcdef0123456789", Some("0")),
+            None
+        );
+        assert_eq!(
+            container_event_reason("die", "api", "abcdef0123456789", Some("137")),
+            Some((LogLevel::Warn, "容器异常退出：api".into()))
+        );
+        assert_eq!(
+            container_event_reason("oom", "", "def012345678", None),
+            Some((LogLevel::Error, "容器内存不足被终止：def012345678".into()))
+        );
+    }
+
+    #[test]
+    fn image_update_event_and_update_errors() {
+        let names: Vec<String> = (0..25).map(|index| format!("c{}", index)).collect();
+        let (title, message) = image_update_event(&names);
+        assert_eq!(title, "25 个容器的镜像有新版本");
+        assert!(!message.contains("c20 ("));
+        assert!(message.contains("等 25 个"));
+        assert!(message.contains("升级失败会自动回滚"));
+        assert!(is_repo_missing("pull access denied for x"));
+        assert_eq!(
+            skip_reason_message(SkipReason::Pinned, "nginx@sha256:abc"),
+            "镜像引用固定了摘要，无法检查更新: nginx@sha256:abc"
+        );
+        assert!(SELF_REBUILD_ERROR.contains("docker compose pull"));
+    }
+
+    #[test]
+    fn task_state_machine_and_pruning() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut task = Task::new("t1", "upgrade", "升级");
+        task.set_items(&["a".into(), "b".into()]);
+        task.set_item(0, ITEM_FAILED, Some("boom"));
+        task.mark_pending_skipped("已中断");
+        assert_eq!(task.items[0].state, ITEM_FAILED);
+        assert_eq!(task.items[1].state, ITEM_SKIPPED);
+        task.cancel().unwrap();
+        assert!(task.cancelling);
+        assert_eq!(
+            task.lines.last().map(String::as_str),
+            Some("已请求中断，正在停止…")
+        );
+        task.finish(Some("boom"), true, now);
+        assert_eq!(task.status, TASK_CANCELLED);
+        assert!(task.lines.iter().any(|line| line == "任务已中断"));
+        assert!(task.cancel().is_err());
+
+        let mut tasks = BTreeMap::new();
+        for index in 0..=MAX_TASKS {
+            let mut item = Task::new(format!("t{}", index), "x", "x");
+            if index > 0 {
+                item.finish(None, false, now);
+            }
+            tasks.insert(item.id.clone(), item);
+        }
+        prune_tasks(&mut tasks);
+        assert_eq!(tasks.len(), MAX_TASKS);
+        assert!(tasks.contains_key("t0"));
+        assert_eq!(
+            cancel_task(&mut tasks, "missing").unwrap_err().0,
+            "任务不存在"
+        );
+    }
+
+    #[test]
+    fn helper_upgrade_rules_and_log_levels() {
+        assert!(helper_pending(HelperState::Running));
+        assert!(helper_pending(HelperState::Created));
+        assert!(helper_pending(HelperState::Restarting));
+        assert!(!helper_pending(HelperState::Other));
+        assert_eq!(daemon_platform("x86_64"), "linux/amd64");
+        assert_eq!(daemon_platform("aarch64"), "linux/arm64");
+        assert_eq!(daemon_platform("armv7l"), "linux/arm/v7");
+        assert_eq!(daemon_platform("x"), "linux/x");
+
+        let logs = ingest_helper_log("[info] a\r\n[warn] b\n[error] c\nplain\n");
+        assert_eq!(
+            logs,
+            vec![
+                (LogLevel::Info, "a".into()),
+                (LogLevel::Warn, "b".into()),
+                (LogLevel::Error, "c".into()),
+                (LogLevel::Info, "plain".into()),
+            ]
+        );
+        let mounts = vec![MountBinding {
+            source: "/run".into(),
+            destination: "/var/run".into(),
+        }];
+        assert_eq!(
+            helper_docker_access(&mounts, "/var/run/docker.sock").unwrap(),
+            vec!["/run:/var/run".to_string()]
+        );
+        assert!(helper_docker_access(&mounts, "/other/docker.sock").is_err());
+    }
+
+    #[test]
+    fn stats_and_disk_usage_match_go_assertions() {
+        let raw = RawStats {
+            cpu_delta: 2,
+            system_cpu_delta: 10,
+            online_cpus: 1,
+            percpu: Vec::new(),
+            memory: BTreeMap::from([
+                ("usage".to_string(), 100 << 20),
+                ("total_inactive_file".to_string(), 20 << 20),
+            ]),
+            limit: 400 << 20,
+            networks: BTreeMap::from([(
+                "eth0".to_string(),
+                NetCounter {
+                    rx_bytes: 11,
+                    tx_bytes: 7,
+                },
+            )]),
+            blocks: vec![
+                BlockCounter {
+                    op: "Read".into(),
+                    value: 101,
+                },
+                BlockCounter {
+                    op: "write".into(),
+                    value: 50,
+                },
+                BlockCounter {
+                    op: "other".into(),
+                    value: 999,
+                },
+            ],
+            pids: 7,
+        };
+        let stats = compute_stats(&raw);
+        assert_eq!(stats.cpu_percent, 20.0);
+        assert_eq!(stats.mem_usage, 80 << 20);
+        assert_eq!(stats.mem_percent, 20.0);
+        assert_eq!(stats.net_rx, 11);
+        assert_eq!(stats.net_tx, 7);
+        assert_eq!(stats.block_read, 101);
+        assert_eq!(stats.block_write, 50);
+        assert_eq!(stats.pids, 7);
+        assert_eq!(round2(1.006), 1.01);
+        assert_eq!(pos(-1), 0);
+
+        let input = DiskUsageInput {
+            images: vec![
+                DfImage {
+                    containers: 1,
+                    size: 400,
+                    layers_size: 0,
+                },
+                DfImage {
+                    containers: 0,
+                    size: 300,
+                    layers_size: 0,
+                },
+                DfImage {
+                    containers: 0,
+                    size: 300,
+                    layers_size: 1000,
+                },
+            ],
+            containers: vec![
+                DfContainer {
+                    size_rw: 10,
+                    state: "running".into(),
+                },
+                DfContainer {
+                    size_rw: 5,
+                    state: "exited".into(),
+                },
+            ],
+            volumes: vec![
+                DfVolume {
+                    name: "anon".into(),
+                    labels: BTreeMap::from([("com.docker.volume.anonymous".into(), "1".into())]),
+                    usage: Some(VolumeUsage {
+                        size: 70,
+                        ref_count: 0,
+                    }),
+                },
+                DfVolume {
+                    name: "data".into(),
+                    labels: BTreeMap::new(),
+                    usage: Some(VolumeUsage {
+                        size: 50,
+                        ref_count: 0,
+                    }),
+                },
+                DfVolume {
+                    name: "used".into(),
+                    labels: BTreeMap::new(),
+                    usage: Some(VolumeUsage {
+                        size: 100,
+                        ref_count: 1,
+                    }),
+                },
+            ],
+            build_cache: vec![
+                DfBuildCache {
+                    size: 30,
+                    in_use: false,
+                    shared: false,
+                },
+                DfBuildCache {
+                    size: 20,
+                    in_use: true,
+                    shared: false,
+                },
+                DfBuildCache {
+                    size: 999,
+                    in_use: false,
+                    shared: true,
+                },
+            ],
+        };
+        let usage = disk_usage_from(&input);
+        assert_eq!(
+            usage.images,
+            UsageItem {
+                count: 3,
+                size: 1000,
+                reclaimable: 600
+            }
+        );
+        assert_eq!(
+            usage.containers,
+            UsageItem {
+                count: 2,
+                size: 15,
+                reclaimable: 5
+            }
+        );
+        assert_eq!(
+            usage.volumes,
+            UsageItem {
+                count: 3,
+                size: 220,
+                reclaimable: 120
+            }
+        );
+        assert_eq!(
+            usage.build_cache,
+            UsageItem {
+                count: 3,
+                size: 50,
+                reclaimable: 30
+            }
+        );
+        assert_eq!(
+            usage.unused_volumes[0],
+            UnusedVolume {
+                name: "anon".into(),
+                size: 70,
+                anonymous: true
+            }
+        );
+    }
+
+    #[test]
+    fn prune_endpoints_and_route_contract() {
+        assert!(prune_endpoint("images", false)
+            .unwrap()
+            .contains("dangling"));
+        assert!(prune_endpoint("images", false).unwrap().contains("true"));
+        assert!(prune_endpoint("images", true).unwrap().contains("false"));
+        assert!(prune_endpoint("buildcache", true)
+            .unwrap()
+            .contains("all=1"));
+        assert_eq!(prune_endpoint("volumes", false).unwrap(), "/volumes/prune");
+        assert_eq!(prune_endpoint("system", false), None);
+
+        let module = Module::new();
+        assert_eq!(module.id(), ID);
+        assert_eq!(module.title(), TITLE);
+        let all = module.routes();
+        assert_eq!(all.len(), 65);
+        assert_eq!(all[0], Route::new("GET", "tasks"));
+        assert!(all.contains(&Route::new("GET", "settings/secrets")));
+        assert!(all.contains(&Route::new("POST", "images/upgrade-check")));
+        assert!(all.contains(&Route::new("POST", "containers/{id}/{action}")));
+        assert!(all.contains(&Route::new("DELETE", "containers/{id}/files")));
+        assert!(all.contains(&Route::new("GET", "containers/{id}/exec")));
+    }
+}
