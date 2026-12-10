@@ -11,9 +11,16 @@ pub mod runtime;
 pub mod state;
 pub mod trap;
 
+use crate::firewall::{allow_for, FirewallStatus, PortHits};
+use crate::handshake::{HandshakeEvent, HandshakeListener};
+use crate::state::{
+    effective_trusted, import_ban_batch, listening_ports, port_sets, BanBatch, Firewall,
+    FirewallInput, LoopInput, LoopScheduler, PollInput,
+};
+use crate::trap::{user_trap_ports, UserTrap};
 use gately_banlist::{
     default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Change, Entry,
-    Offense, Options, Store, Subscription, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
+    Offense, Options, Store, Subscription, SOURCE_JAIL_PREFIX, SOURCE_MANUAL, SOURCE_TRAP,
 };
 use gately_config::Store as ConfigStore;
 use gately_guardrules::{
@@ -27,8 +34,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -847,6 +855,13 @@ impl SaveScheduler {
     }
 }
 
+/// 防火墙运行时句柄；封禁表变化通过 `kick` 唤醒驱动线程。
+struct FirewallRuntime {
+    firewall: Arc<Mutex<Firewall>>,
+    cancel: Arc<AtomicBool>,
+    kick: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct State {
     started: bool,
@@ -854,6 +869,10 @@ struct State {
     runners: HashMap<String, RunnerEntry>,
     subscription: Option<Subscription>,
     save_thread: Option<JoinHandle<()>>,
+    firewall: Option<Arc<FirewallRuntime>>,
+    handshake: Option<HandshakeListener>,
+    user_trap: Option<UserTrap>,
+    firewall_thread: Option<JoinHandle<()>>,
 }
 
 /// guard 规则运行时。可克隆实例共享同一状态与封禁表。
@@ -868,6 +887,9 @@ pub struct Module {
     state: Arc<Mutex<State>>,
     web_jails: Arc<RwLock<Vec<Arc<JailRunner>>>>,
     tls_jails: Arc<RwLock<Vec<Arc<JailRunner>>>>,
+    registered: Arc<RwLock<Vec<PortRange>>>,
+    ports_ready: Arc<AtomicBool>,
+    ports_dirty: Arc<AtomicBool>,
 }
 
 impl Module {
@@ -882,6 +904,9 @@ impl Module {
             state: Arc::new(Mutex::new(State::default())),
             web_jails: Arc::new(RwLock::new(Vec::new())),
             tls_jails: Arc::new(RwLock::new(Vec::new())),
+            registered: Arc::new(RwLock::new(Vec::new())),
+            ports_ready: Arc::new(AtomicBool::new(true)),
+            ports_dirty: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -975,6 +1000,11 @@ impl Module {
     }
 
     fn on_ban_change(&self, change: Change) {
+        let runtime = self.state.lock().unwrap().firewall.clone();
+        if let Some(runtime) = runtime {
+            runtime.firewall.lock().unwrap().change();
+            runtime.kick.store(true, Ordering::Release);
+        }
         if change.expired && change.added.is_empty() {
             return;
         }
@@ -997,11 +1027,245 @@ impl Module {
         *self.settings.write().unwrap() = settings;
         if self.is_started() {
             self.apply_ignore();
+            self.apply_firewall();
         }
     }
 
     pub fn is_started(&self) -> bool {
         self.state.lock().unwrap().started
+    }
+
+    /// 当前防火墙状态快照；模块未启动时为空状态。
+    pub fn firewall_status(&self) -> FirewallStatus {
+        let runtime = self.state.lock().unwrap().firewall.clone();
+        runtime
+            .map(|runtime| runtime.firewall.lock().unwrap().snapshot())
+            .unwrap_or_default()
+    }
+
+    /// 更新模块登记的端口范围；对应 Go 的 `openports.Set`。
+    pub fn set_registered_ports(&self, ranges: Vec<PortRange>) {
+        *self.registered.write().unwrap() = merge_port_ranges(ranges);
+        self.ports_dirty.store(true, Ordering::Release);
+        self.kick_firewall();
+    }
+
+    /// 模块端口登记是否完成；对应 Go 的 `openports.Ready`。
+    pub fn set_ports_ready(&self, ready: bool) {
+        self.ports_ready.store(ready, Ordering::Release);
+        self.ports_dirty.store(true, Ordering::Release);
+        self.kick_firewall();
+    }
+
+    fn kick_firewall(&self) {
+        let runtime = self.state.lock().unwrap().firewall.clone();
+        if let Some(runtime) = runtime {
+            runtime.kick.store(true, Ordering::Release);
+        }
+    }
+
+    fn start_handshake(&self, runtime: &FirewallRuntime) -> Option<HandshakeListener> {
+        let settings = self.settings();
+        if !settings.trap.enable && !settings.scan.enable {
+            return None;
+        }
+        let firewall = Arc::clone(&runtime.firewall);
+        HandshakeListener::start(move |event: HandshakeEvent| {
+            let mut firewall = firewall.lock().unwrap();
+            firewall.on_handshake(event.kind, event.addr, event.port, SystemTime::now());
+        })
+        .ok()
+    }
+
+    fn trusted_prefixes(&self, now: SystemTime) -> Vec<Prefix> {
+        let sources = gately_trustsrc::all();
+        effective_trusted(&sources, now, &HashMap::new(), &HashMap::new(), false).0
+    }
+
+    /// 按当前设置、白名单、端口与可信来源重建防火墙规则。
+    fn apply_firewall(&self) {
+        let runtime = {
+            let state = self.state.lock().unwrap();
+            state.firewall.clone()
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let now = SystemTime::now();
+        let settings = self.settings();
+        let need_handshake = settings.trap.enable || settings.scan.enable;
+        let redir = {
+            let mut state = self.state.lock().unwrap();
+            let mut handshake = state.handshake.take();
+            if !need_handshake {
+                handshake = None;
+            } else if handshake.is_none() {
+                handshake = self.start_handshake(&runtime);
+            }
+            let redir = handshake
+                .as_ref()
+                .map(HandshakeListener::ports)
+                .unwrap_or_default();
+            state.handshake = handshake;
+            redir
+        };
+        let local = self.local.read().unwrap().clone();
+        let trusted = self.trusted_prefixes(now);
+        let allow = allow_for(&settings, &local, &trusted);
+        let listening = listening_ports().unwrap_or_default();
+        let registered = self.registered.read().unwrap().clone();
+        let ready = self.ports_ready.load(Ordering::Acquire);
+        let sets = port_sets(&settings, &listening, &registered, ready);
+        let input = FirewallInput {
+            settings,
+            entries: self.store.list(),
+            allow,
+            open: sets.open,
+            trap: sets.trap,
+            redir,
+            skipped: sets.skipped,
+            registered,
+            ports_ready: ready,
+            now,
+        };
+        runtime.firewall.lock().unwrap().apply(&input);
+        self.refresh_user_trap(&runtime);
+    }
+
+    /// 防火墙重定向生效时停止用户态诱饵；端口表变化时按 Go 的 64 端口上限重建。
+    fn refresh_user_trap(&self, runtime: &FirewallRuntime) {
+        let kernel_trap = runtime.firewall.lock().unwrap().kernel_trap();
+        let settings = self.settings();
+        let ready = self.ports_ready.load(Ordering::Acquire);
+        let registered = self.registered.read().unwrap().clone();
+        let listening = listening_ports().unwrap_or_default();
+        let current = {
+            let state = self.state.lock().unwrap();
+            state
+                .user_trap
+                .as_ref()
+                .map(|trap| trap.wanted().to_vec())
+                .unwrap_or_default()
+        };
+        let wanted = if self.is_started() && settings.trap.enable && !kernel_trap {
+            user_trap_ports(&settings, &listening, &registered, ready, &current)
+        } else {
+            Vec::new()
+        };
+        if wanted == current {
+            return;
+        }
+
+        let store = Arc::clone(&self.store);
+        let trap_settings = settings.clone();
+        let trap = UserTrap::start(&wanted, move |addr, port| {
+            let mut ports = PortHits::new();
+            ports.add(addr, port);
+            let batch = BanBatch {
+                source: SOURCE_TRAP,
+                addrs: vec![addr],
+                ports,
+            };
+            let _ = import_ban_batch(&store, &trap_settings, &batch);
+        });
+        let own = trap.listening().to_vec();
+        let old = {
+            let mut state = self.state.lock().unwrap();
+            state.user_trap.replace(trap)
+        };
+        runtime.firewall.lock().unwrap().set_own_ports(&own);
+        if let Some(old) = old {
+            old.stop();
+            old.wait();
+        }
+    }
+
+    /// 手动驱动的防火墙循环在后台线程上按注入时间推进，封禁变化通过 `kick` 唤醒。
+    fn firewall_loop(&self, runtime: Arc<FirewallRuntime>) {
+        let mut scheduler = LoopScheduler::new(SystemTime::now());
+        while !runtime.cancel.load(Ordering::Acquire) {
+            let now = SystemTime::now();
+            let kick = runtime.kick.swap(false, Ordering::AcqRel);
+            let trust_changed = gately_trustsrc::take_notice();
+            let ports_changed = self.ports_dirty.swap(false, Ordering::AcqRel);
+            let poll = PollInput {
+                now,
+                listening: None,
+                trusted: gately_trustsrc::all(),
+                established: None,
+            };
+            let entries = self.store.list();
+            let (actions, batches, trap_changed) = {
+                let mut firewall = runtime.firewall.lock().unwrap();
+                let before = firewall.kernel_trap();
+                let actions = firewall.drive_loop(
+                    &mut scheduler,
+                    LoopInput {
+                        now,
+                        ports_changed,
+                        trust_changed,
+                        kick,
+                    },
+                    &poll,
+                    &entries,
+                );
+                let batches = firewall.flush_pending(now);
+                (actions, batches, before != firewall.kernel_trap())
+            };
+            if !batches.is_empty() {
+                let settings = self.settings();
+                for batch in batches {
+                    let _ = import_ban_batch(&self.store, &settings, &batch);
+                }
+            }
+            if actions.ports_changed || trap_changed || kick || ports_changed || trust_changed {
+                self.refresh_user_trap(&runtime);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn start_firewall(&self) {
+        let runtime = Arc::new(FirewallRuntime {
+            firewall: Arc::new(Mutex::new(Firewall::with_system())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            kick: Arc::new(AtomicBool::new(false)),
+        });
+        self.state.lock().unwrap().firewall = Some(Arc::clone(&runtime));
+        self.apply_firewall();
+        let module = self.clone();
+        let thread = thread::spawn(move || module.firewall_loop(runtime));
+        self.state.lock().unwrap().firewall_thread = Some(thread);
+    }
+
+    fn stop_firewall(&self) {
+        let (runtime, handshake, user_trap, thread) = {
+            let mut state = self.state.lock().unwrap();
+            (
+                state.firewall.take(),
+                state.handshake.take(),
+                state.user_trap.take(),
+                state.firewall_thread.take(),
+            )
+        };
+        if let Some(runtime) = &runtime {
+            runtime.cancel.store(true, Ordering::Release);
+            runtime.kick.store(true, Ordering::Release);
+        }
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        if let Some(handshake) = handshake {
+            handshake.stop();
+            handshake.wait();
+        }
+        if let Some(trap) = user_trap {
+            trap.stop();
+            trap.wait();
+        }
+        if let Some(runtime) = runtime {
+            runtime.firewall.lock().unwrap().stop();
+        }
     }
 
     /// 启动模块：安装白名单、重建规则并注册 Web handler。
@@ -1051,6 +1315,7 @@ impl Module {
             state.subscription = Some(subscription);
             state.save_thread = Some(save_thread);
         }
+        self.start_firewall();
         self.refresh_snapshots();
         set_handler(Some(Arc::new(move |hit| module.on_web_hit(hit))));
     }
@@ -1066,6 +1331,7 @@ impl Module {
             state.runners.clear();
             (state.subscription.take(), state.save_thread.take())
         };
+        self.stop_firewall();
         set_handler(None);
         set_tls_handler(None);
         self.store.set_ignore(None);
@@ -1469,6 +1735,58 @@ mod tests {
             set_handler(None);
             set_tls_handler(None);
         }
+    }
+
+    #[test]
+    fn firewall_runtime_starts_and_stops_with_module() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let module = Module::new(Arc::new(Store::new()));
+
+        module.start();
+        {
+            let state = module.state.lock().unwrap();
+            assert!(state.firewall.is_some());
+            assert!(state.firewall_thread.is_some());
+            assert!(state.handshake.is_none());
+        }
+        assert!(module.firewall_status().enabled);
+
+        module.stop();
+        let state = module.state.lock().unwrap();
+        assert!(state.firewall.is_none());
+        assert!(state.firewall_thread.is_none());
+        assert!(state.handshake.is_none());
+        assert!(state.user_trap.is_none());
+    }
+
+    #[test]
+    fn enabling_trap_starts_handshake_listener() {
+        use std::net::TcpListener;
+
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let module = Module::new(Arc::new(Store::new()));
+        let mut settings = Settings::default();
+        settings.trap.enable = true;
+        settings.trap.ports = port.to_string();
+        settings.scan.enable = true;
+        module.set_settings(settings);
+        module.start();
+        {
+            let state = module.state.lock().unwrap();
+            assert!(state.handshake.is_some());
+            assert!(state.user_trap.is_some());
+        }
+
+        module.stop();
+        let state = module.state.lock().unwrap();
+        assert!(state.handshake.is_none());
+        assert!(state.user_trap.is_none());
     }
 
     #[test]
