@@ -1,0 +1,99 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh-cn\n"
+
+msgid "Admin interface"
+msgstr "管理界面"
+
+msgid "Admin port"
+msgstr "管理界面端口"
+
+msgid "Configuration directory"
+msgstr "配置目录"
+
+msgid "Default account admin / gately.cn. If you forget the password, run gately reset-password on the router."
+msgstr "默认账号 admin / gately.cn。忘记密码时，在路由器上执行 gately reset-password。"
+
+msgid "Disable start on boot"
+msgstr "停用开机自启"
+
+msgid "Disabled"
+msgstr "已停用"
+
+msgid "Enable start on boot"
+msgstr "启用开机自启"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Failed to run the action: %s"
+msgstr "操作失败：%s"
+
+msgid "Gately is an open-source network gateway: port forwarding, reverse proxy, DDNS, ACME certificates, WAF and more. Manage the service here and open the Gately admin interface for everything else."
+msgstr "Gately 是开源的网络网关：端口转发、反向代理、DDNS、ACME 证书、WAF 等。在这里管理服务，其他功能请打开 Gately 管理界面操作。"
+
+msgid "Gately is not installed. Install the gately package first."
+msgstr "未安装 Gately，请先安装 gately 软件包。"
+
+msgid "LAN only is on in the Gately global settings, so only LAN addresses can open it"
+msgstr "Gately 全局设置中开启了「仅内网访问」，只有内网地址能打开"
+
+msgid "Leave empty to use the listen address in the Gately global settings (currently %s). When set, Gately listens on this port and keeps the host part of that address; listen address changes made in Gately are saved and take effect after this field is cleared."
+msgstr "留空则使用 Gately 全局设置中的监听地址（当前为 %s）。填写后 Gately 改为监听此端口，监听地址的主机部分保持不变；在 Gately 中修改的监听地址会保存，清空此项后生效。"
+
+msgid "Memory"
+msgstr "内存占用"
+
+msgid "Not running"
+msgstr "未运行"
+
+msgid "Only reachable from the router itself (listening on %s)"
+msgstr "只能在路由器本机访问（监听 %s）"
+
+msgid "Open admin interface"
+msgstr "打开管理界面"
+
+msgid "Restart"
+msgstr "重启"
+
+msgid "Running (PID %d)"
+msgstr "运行中（PID %d）"
+
+msgid "Running state"
+msgstr "运行状态"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Start on boot"
+msgstr "开机自启"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "This port is already used by the HTTPS listen address in the Gately global settings"
+msgstr "该端口已被 Gately 全局设置中的 HTTPS 监听地址使用"
+
+msgid "Version"
+msgstr "版本"
+msgid "Security entrance"
+msgstr "安全入口"
+
+msgid "Not set"
+msgstr "未设置"
+
+msgid "Leave empty to use the safe path in the Gately global settings (currently %s). When set, Gately uses this entrance and the value is synced back to Gately."
+msgstr "留空则使用 Gately 全局设置中的安全入口（当前为 %s）。填写后 Gately 使用该入口，并会把此值同步回 Gately。"
+
+msgid "The security entry cannot start with /api or /assets and cannot contain spaces, ? or #"
+msgstr "安全入口不能以 /api 或 /assets 开头，且不能包含空格、? 或 #"
+
+msgid "The security entry needs at least 3 characters"
+msgstr "安全入口至少需要 3 个字符"

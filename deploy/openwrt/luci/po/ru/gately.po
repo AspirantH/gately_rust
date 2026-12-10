@@ -1,0 +1,99 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid "Admin interface"
+msgstr "Панель управления"
+
+msgid "Admin port"
+msgstr "Порт панели управления"
+
+msgid "Configuration directory"
+msgstr "Каталог конфигурации"
+
+msgid "Default account admin / gately.cn. If you forget the password, run gately reset-password on the router."
+msgstr "Учётная запись по умолчанию admin / gately.cn. Если вы забыли пароль, выполните на роутере gately reset-password."
+
+msgid "Disable start on boot"
+msgstr "Отключить автозапуск"
+
+msgid "Disabled"
+msgstr "Отключён"
+
+msgid "Enable start on boot"
+msgstr "Включить автозапуск"
+
+msgid "Enabled"
+msgstr "Включён"
+
+msgid "Failed to run the action: %s"
+msgstr "Не удалось выполнить действие: %s"
+
+msgid "Gately is an open-source network gateway: port forwarding, reverse proxy, DDNS, ACME certificates, WAF and more. Manage the service here and open the Gately admin interface for everything else."
+msgstr "Gately — сетевой шлюз с открытым исходным кодом: проброс портов, обратный прокси, DDNS, сертификаты ACME, WAF и многое другое. Здесь можно управлять службой, всё остальное настраивается в панели управления Gately."
+
+msgid "Gately is not installed. Install the gately package first."
+msgstr "Gately не установлен. Сначала установите пакет gately."
+
+msgid "LAN only is on in the Gately global settings, so only LAN addresses can open it"
+msgstr "В глобальных настройках Gately включён режим «Только LAN», поэтому открыть панель можно только с адресов локальной сети"
+
+msgid "Leave empty to use the listen address in the Gately global settings (currently %s). When set, Gately listens on this port and keeps the host part of that address; listen address changes made in Gately are saved and take effect after this field is cleared."
+msgstr "Оставьте пустым, чтобы использовать адрес прослушивания из глобальных настроек Gately (сейчас %s). Если указано, Gately слушает этот порт, сохраняя хост из этого адреса; изменения адреса прослушивания в Gately сохраняются и применятся после очистки этого поля."
+
+msgid "Memory"
+msgstr "Память"
+
+msgid "Not running"
+msgstr "Не запущен"
+
+msgid "Only reachable from the router itself (listening on %s)"
+msgstr "Доступно только с самого роутера (прослушивается %s)"
+
+msgid "Open admin interface"
+msgstr "Открыть панель управления"
+
+msgid "Restart"
+msgstr "Перезапустить"
+
+msgid "Running (PID %d)"
+msgstr "Работает (PID %d)"
+
+msgid "Running state"
+msgstr "Состояние службы"
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Start"
+msgstr "Запустить"
+
+msgid "Start on boot"
+msgstr "Автозапуск"
+
+msgid "Status"
+msgstr "Состояние"
+
+msgid "Stop"
+msgstr "Остановить"
+
+msgid "This port is already used by the HTTPS listen address in the Gately global settings"
+msgstr "Этот порт уже используется адресом прослушивания HTTPS в глобальных настройках Gately"
+
+msgid "Version"
+msgstr "Версия"
+msgid "Security entrance"
+msgstr "Защищённый вход"
+
+msgid "Not set"
+msgstr "Не задано"
+
+msgid "Leave empty to use the safe path in the Gately global settings (currently %s). When set, Gately uses this entrance and the value is synced back to Gately."
+msgstr "Оставьте пустым, чтобы использовать защищённый вход из глобальных настроек Gately (сейчас %s). Если указать значение, Gately будет использовать его и синхронизирует это значение обратно в Gately."
+
+msgid "The security entry cannot start with /api or /assets and cannot contain spaces, ? or #"
+msgstr "Защищённый вход не может начинаться с /api или /assets и не должен содержать пробелов, ? и #"
+
+msgid "The security entry needs at least 3 characters"
+msgstr "Защищённый вход должен содержать не менее 3 символов"

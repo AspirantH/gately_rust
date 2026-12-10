@@ -1,0 +1,449 @@
+{
+  "label": "繁體中文",
+  "lang": "zh-TW",
+  "description": "開源、可稽核的網路閘道工具集：DDNS、STUN 穿透、連接埠轉發、反向代理、憑證、WAF、Tailscale、NetBird、frp 整合在單一檔案中。",
+  "keywords": "Gately,DDNS,STUN,內網穿透,連接埠轉發,反向代理,ACME,WAF,Tailscale,NetBird,frp,NAS,飛牛,fnOS",
+  "ogTitle": "Gately - 開源可稽核的網路閘道工具集",
+  "nav": {
+    "home": "首頁",
+    "docs": "文件",
+    "tutorials": "教學",
+    "modules": "功能模組",
+    "download": "下載",
+    "changelog": "更新日誌",
+    "sponsor": "贊助"
+  },
+  "sidebar": {
+    "groups": {
+      "start": "開始使用",
+      "modules": "功能模組",
+      "security": "安全",
+      "reference": "參考"
+    },
+    "tutorialsHome": "教學首頁",
+    "tutorialGroups": {
+      "basics": "入門",
+      "advanced": "進階",
+      "scenarios": "實戰場景"
+    },
+    "items": {
+      "guide/introduction": "專案簡介",
+      "guide/quick-start": "快速開始",
+      "guide/install": "安裝部署",
+      "guide/configuration": "設定與執行參數",
+      "guide/lists": "清單分組、排序、批次操作與複製",
+      "guide/cli-mcp": "命令列與 MCP",
+      "guide/migration": "遷移指南",
+      "guide/benchmarks": "效能對比",
+      "guide/faq": "常見問題",
+      "tutorials/remote-access-without-public-ip": "沒有公網 IPv4 也能存取 NAS",
+      "tutorials/one-port-443": "一個 443 連接埠跑所有服務",
+      "tutorials/https-and-login-for-apps": "為常見應用加上 HTTPS 與登入",
+      "tutorials/wildcard-cert-ddns": "萬用字元憑證與動態網域",
+      "tutorials/migrate-from-nginx": "從 nginx 或 NPM 遷移",
+      "tutorials/replace-haproxy-nginx-fail2ban": "取代 haproxy + nginx + fail2ban",
+      "modules/index": "模組總覽",
+      "modules/ddns": "動態網域 DDNS",
+      "modules/stun": "STUN 穿透",
+      "modules/portforward": "連接埠轉發",
+      "modules/protoroute": "協定分流",
+      "modules/ssl": "SSL 憑證",
+      "modules/web": "Web 服務",
+      "modules/oidc": "OIDC 單一登入",
+      "modules/waf": "WAF 防火牆",
+      "modules/guard": "入侵防護",
+      "modules/knock": "連接埠敲門",
+      "modules/tunnels": "Tailscale / NetBird / EasyTier / frp / cloudflared",
+      "modules/docker": "Docker 管理",
+      "modules/terminal": "Web 終端機",
+      "modules/nettools": "網路診斷",
+      "modules/notify": "通知中心",
+      "modules/perf": "效能監控",
+      "modules/backup": "設定備份",
+      "modules/tools": "檔案與維運工具",
+      "guide/security": "安全模型與隱私承諾",
+      "guide/audit": "稽核與設定歷史",
+      "guide/hardening": "強化建議",
+      "guide/verify": "驗證發佈檔案",
+      "reference/api": "API 權杖與 OpenAPI",
+      "reference/api-reference": "介面清單",
+      "reference/docker-api": "Docker API",
+      "reference/webterminal-api": "Web 終端機 API",
+      "reference/diagnostics": "診斷包",
+      "reference/monitoring": "監控指標",
+      "guide/contributing": "參與貢獻"
+    }
+  },
+  "ui": {
+    "searchButton": "搜尋文件",
+    "noResultsText": "找不到相關結果",
+    "resetButtonTitle": "清除查詢",
+    "selectText": "選取",
+    "navigateText": "切換",
+    "closeText": "關閉",
+    "editLink": "在 GitHub 上編輯此頁",
+    "lastUpdated": "最後更新",
+    "outlineLabel": "本頁目錄",
+    "docPrev": "上一頁",
+    "docNext": "下一頁",
+    "darkModeSwitchLabel": "外觀",
+    "sidebarMenuLabel": "選單",
+    "returnToTopLabel": "回到頂端",
+    "langMenuLabel": "語言",
+    "lightModeSwitchTitle": "切換至淺色模式",
+    "darkModeSwitchTitle": "切換至深色模式",
+    "footerMessage": "以 Apache-2.0 授權條款開源發布。",
+    "aiNotice": "此頁面由 AI 翻譯，內容可能有疏漏。歡迎到 GitHub 協助改進。"
+  },
+  "home": {
+    "pill": "開源免費 · Apache-2.0",
+    "announce": {
+      "text": "v0.7.5 發佈：apt 與 Homebrew 安裝、託管程式附加設定、Compose 專案目錄、管理介面 PWA →",
+      "link": "/zh-TW/news/v0.7.5"
+    },
+    "titleLine1": "自架服務的統一入口",
+    "titleLine2": "反向代理、憑證、動態網域、穿透、WAF 與封鎖，一個程式",
+    "lead": "從公網到你家裡或伺服器上的服務，這一路要做的事 Gately 閘道都接手：網域跟著變動的 IP 走，憑證自動簽發與續期，所有服務共用一個 443 連接埠，每個站點前面可以加登入和 WAF，探測與暴力破解的位址自動封鎖。裝在 NAS、軟路由或雲端主機上，全部在瀏覽器裡設定。",
+    "ctaStart": "快速開始",
+    "ctaDownload": "下載",
+    "product": {
+      "overview": "概覽",
+      "tour": "看 2 分鐘導覽影片",
+      "close": "關閉"
+    },
+    "replaces": {
+      "title": "能取代哪些工具",
+      "desc": "你現在在用的工具，在 Gately 裡對應的模組。",
+      "note": "用不到的模組可以關閉，也可以在 <a href=\"https://build.gately.cn\" target=\"_blank\" rel=\"noreferrer\">build.gately.cn</a> 只選需要的模組產生更小的安裝包。",
+      "items": [
+        {
+          "from": "nginx、Nginx Proxy Manager",
+          "module": "Web 服務",
+          "text": "反向代理、靜態網站、重新導向、HTTP/3、按站點的存取控制；可匯入 nginx 與 Nginx Proxy Manager 設定"
+        },
+        {
+          "from": "acme.sh、certbot",
+          "module": "SSL 憑證",
+          "text": "DNS-01 / HTTP-01、萬用字元網域、自動續期與分發"
+        },
+        {
+          "from": "ddns-go、DDNS 指令碼",
+          "module": "動態網域",
+          "text": "30+ 服務商，IPv4 / IPv6"
+        },
+        {
+          "from": "haproxy 依 SNI 分流、sslh",
+          "module": "協定分流",
+          "text": "HTTPS、SSH、RDP 等共用一個連接埠"
+        },
+        {
+          "from": "fail2ban",
+          "module": "入侵防護",
+          "text": "日誌規則、誘餌連接埠、掃描偵測，封鎖寫入 nftables / iptables"
+        },
+        {
+          "from": "另外部署的 WAF",
+          "module": "WAF 防火牆",
+          "text": "Coraza + OWASP CRS v4，按站點開關"
+        },
+        {
+          "from": "應用前面另加的登入閘道",
+          "module": "網頁認證",
+          "text": "內建登入、兩步驟驗證、Passkey 與 OIDC 身分提供者"
+        },
+        {
+          "from": "手動維護的 frpc、cloudflared、tailscaled",
+          "module": "組網與穿透",
+          "text": "託管 frp、Cloudflare Tunnel、Tailscale、NetBird、EasyTier，含安裝、更新、回滾"
+        },
+        {
+          "from": "沒有公網 IPv4 時的各種打洞方案",
+          "module": "STUN 穿透",
+          "text": "TCP / UDP 打洞，位址變化自動同步到網域與通知"
+        }
+      ]
+    },
+    "featuresTitle": "常用的網路功能，都已備好",
+    "featuresDesc": "從幫家裡設定一個網域，到守好一整排網站，都在同一個介面裡完成。",
+    "features": [
+      {
+        "title": "動態網域",
+        "text": "阿里雲、Cloudflare、騰訊雲、DNSPod、華為雲、Route 53、OVH、Gandi、Namecheap 等主流服務商；透過 URL / 網卡 / 命令取得 IP，支援 IPv4 與 IPv6，並有 Webhook 通知。"
+      },
+      {
+        "title": "STUN 穿透",
+        "text": "TCP / UDP 打洞與保活，UPnP / NAT-PMP，自動在本機防火牆放行連接埠，內建轉發；公網位址變更時觸發 Webhook 與指令碼。"
+      },
+      {
+        "title": "連接埠轉發",
+        "text": "TCP / UDP、IPv4 / IPv6、連接埠範圍、多目標容錯移轉、連線數限制與流量統計；可向下游傳送 PROXY 協定，保留真實用戶端位址。"
+      },
+      {
+        "title": "SSL 憑證",
+        "text": "ACME 自動簽發與續期，支援 DNS-01（含萬用字元）與 HTTP-01、EAB，以及短期憑證與 IP 位址憑證，可對應到目錄並在變更後執行指令碼。"
+      },
+      {
+        "title": "Web 服務",
+        "text": "依網域反向代理、重新導向、靜態檔案；HTTPS、HTTP/3、WebSocket、PROXY 協定；多後端權重與策略、健康檢查、壓縮、限流與回應快取；可取代 nginx：分路徑後端、轉發認證、支援 TOTP 與單一登入的共用使用者，以及內建 OIDC 身分提供者。"
+      },
+      {
+        "title": "WAF 防火牆",
+        "text": "內建 Coraza 與 OWASP CRS v4，依檔案啟用規則，支援自訂 SecLang，可攔截或僅偵測；可接入自建的雷池（SafeLine）語意偵測引擎。"
+      },
+      {
+        "title": "組網與穿透",
+        "text": "以行程託管方式整合 Tailscale、NetBird、EasyTier、frp（frpc / frps）與 cloudflared 通道，支援線上安裝、更新、回滾與解除安裝。"
+      },
+      {
+        "title": "Docker 管理",
+        "text": "容器建立與編輯、日誌與終端機、Compose、映像檔更新與一鍵升級（失敗自動回復）、網路與磁碟區管理。"
+      },
+      {
+        "title": "Web 終端機",
+        "text": "SSH、Telnet 與本機 Shell（預設關閉），支援代理、持久工作階段、SFTP 檔案管理與分割畫面。"
+      },
+      {
+        "title": "檔案服務",
+        "text": "WebDAV、FTP、SMB 服務與 File Browser，儲存掛載支援本機目錄、遠端 WebDAV 與 SMB 共用，並提供線上檔案管理。"
+      },
+      {
+        "title": "排程工作與喚醒",
+        "text": "cron 定時執行命令或 HTTP 請求並保留記錄；網路喚醒魔術封包廣播與上線偵測；透過用戶端、SSH 或 HTTP 方式遠端關機、重新啟動與睡眠。"
+      },
+      {
+        "title": "安全強化",
+        "text": "Passkey 與兩步驟驗證、唯讀帳號、操作稽核、設定歷史與一鍵還原、登入失敗限流、安全入口、僅限內網存取、隱藏管理連接埠。"
+      },
+      {
+        "title": "存取控制",
+        "text": "站點路徑規則、臨時分享連結、驗證失敗自動封鎖、GeoIP 國家過濾與 IP 黑白名單；相容 fwknop 的連接埠敲門（SPA），敲門成功才放行 SSH 等連接埠。"
+      },
+      {
+        "title": "存取統計與監控",
+        "text": "效能面板顯示主機、程序與站點趨勢（含首位元組延遲），閾值加持續時間告警；全域 Prometheus 指標與 Grafana 儀表板，涵蓋憑證、DDNS、連接埠轉發與站點；一鍵網路自檢排查 NAT、連接埠、時間與解析。"
+      },
+      {
+        "title": "通知中心",
+        "text": "Webhook、Telegram、Bark、ntfy、Gotify、Pushover、Discord、Slack、Server酱、PushPlus、企業微信、釘釘、飛書與電子郵件；內建規則範本，支援靜默去重。"
+      },
+      {
+        "title": "設定備份",
+        "text": "加密備份（scrypt + AES-GCM）、保留策略與排程備份，可寫入本機目錄或儲存掛載點。"
+      },
+      {
+        "title": "網路診斷",
+        "text": "Ping、路由追蹤、連接埠探測、DNS 查詢、測速與區域網路掃描，以背景工作方式執行。"
+      },
+      {
+        "title": "API、命令列與 MCP",
+        "text": "多權杖依模組授權，自動產生 OpenAPI 文件；gately ctl 呼叫實例，gately mcp 接入 AI 助理。"
+      },
+      {
+        "title": "入侵防護",
+        "text": "類 fail2ban 的日誌規則、誘餌連接埠與掃描偵測、Web 路徑探測封鎖；封鎖同步到 nftables，在核心層直接丟棄封包。"
+      },
+      {
+        "title": "協定分流",
+        "text": "依連線的第一個資料封包識別協定，讓 HTTPS、SSH、RDP、OpenVPN 等 20 種協定共用一個連接埠；TLS 依 SNI 與 ALPN、HTTP 依 Host 分流，不解密流量；可向後端傳送 PROXY 協定。"
+      },
+      {
+        "title": "網路拓撲",
+        "text": "從訪客經監聽、站點到後端的即時流量地圖，七種版面，依 IP 篩選，截圖前一鍵遮蔽。"
+      }
+    ],
+    "moreModules": "查看全部模組 →",
+    "fnos": {
+      "tag": "飛牛 fnOS 原生應用",
+      "title": "飛牛使用者，裝上就能用",
+      "desc": "提供 x86 與 ARM 兩種離線安裝包，在應用中心手動安裝。裝好後從飛牛桌面點開，走飛牛統一閘道，已登入飛牛的管理員可以直接進入。",
+      "cta": "飛牛安裝說明",
+      "points": [
+        {
+          "title": "走飛牛統一閘道",
+          "text": "點擊飛牛桌面圖示，管理介面在 /app/gately/ 下開啟。區域網路位址與遠端存取飛牛的網域都能直接使用，無需額外開放或對應連接埠，存取控制由飛牛負責。"
+        },
+        {
+          "title": "飛牛管理員免登入",
+          "text": "開啟「飛牛登入狀態自動登入」後，已登入飛牛的管理員直接進入 Gately，無需再輸入密碼與兩步驟驗證碼；一般飛牛使用者仍需登入。預設關閉。"
+        },
+        {
+          "title": "功能完整，原生執行",
+          "text": "以 root 執行，可監聽 80/443、管理 Docker、使用 Web 終端機；設定在解除安裝時預設保留，升級時安裝新版 .fpk 即可。"
+        }
+      ]
+    },
+    "installTitle": "一分鐘裝好",
+    "installDesc": "映像支援 amd64、arm64、arm/v7。啟動後造訪 <code>http://裝置IP:16680</code>，以預設帳號 <code>admin</code> 與預設密碼 <code>gately.cn</code> 登入，登入後請立即修改密碼。",
+    "installTabBinary": "執行檔",
+    "installDocker": "docker run -d --name gately --network host --cap-add NET_ADMIN \\\n  -v ./gately-data:/etc/gately \\\n  ghcr.io/wangwanjie/gately:latest\n\n# 需要 Docker 管理時再加上：\n#   -v /var/run/docker.sock:/var/run/docker.sock",
+    "composeDockerHint": "需要 Docker 管理時取消下一行的註解",
+    "installBinary": "# 從 Releases 下載對應平台的壓縮檔並解壓縮\n./gately -c /etc/gately\n\n# 管理介面預設監聽 :16680\n# 預設帳號 admin，預設密碼 gately.cn",
+    "installTabFnos": "飛牛 fnOS",
+    "installFnos": "# 1. 從 Releases 下載 gately_<版本>_fnos_x86.fpk（ARM 裝置選 _arm.fpk）\n# 2. 飛牛「應用中心 → 手動安裝」，選擇檔案並完成精靈\n# 3. 點擊飛牛桌面上的 Gately 圖示，經統一閘道開啟管理介面\n\n# 預設帳號 admin，預設密碼 gately.cn",
+    "installOpenwrt": "# 1. 查看裝置架構，再從 Releases 下載對應的 OpenWrt 安裝包\ngrep DISTRIB_ARCH /etc/openwrt_release\n\n# 2. 安裝（以 x86_64 為例）\ncd /tmp\n# OpenWrt 24.10 / iStoreOS\nopkg install ./gately_<版本>_openwrt_amd64.ipk\n# OpenWrt 25.12\napk add --allow-untrusted ./gately_<版本>_openwrt_amd64.apk\n\n# 安裝後自動啟動，管理介面在 http://路由器位址:16680\n# 選用：再裝 luci-app-gately，在 LuCI「服務 → Gately」中管理\n# 預設帳號 admin，預設密碼 gately.cn",
+    "copy": "複製",
+    "copied": "已複製",
+    "fullInstall": "完整安裝文件 →",
+    "faqTitle": "常見問題",
+    "faqs": [
+      {
+        "q": "需要連線到你們的伺服器嗎？",
+        "a": "不需要。Gately 不連線任何專案方伺服器，也不會回報資訊；預設會匿名向 GitHub 查詢新版本與安全公告，可以關閉。"
+      },
+      {
+        "q": "適合在哪些裝置上執行？",
+        "a": "家用 NAS、軟路由、雲端主機與各類伺服器都可以，提供 Linux（amd64 / arm64 / arm / mips / mipsle / riscv64）、macOS、Windows、FreeBSD 執行檔，amd64 / arm64 / arm/v7 的 Docker 映像檔、飛牛 fnOS 原生應用安裝包，以及 OpenWrt 安裝包（.ipk / .apk）。"
+      },
+      {
+        "q": "支援飛牛 fnOS 嗎？",
+        "a": "支援。每個版本附帶飛牛離線安裝包（.fpk），在應用中心手動安裝。它接入飛牛統一閘道，點擊桌面圖示即可開啟，遠端存取飛牛的網域同樣可用；在「設定 → 管理入口」開啟「飛牛登入狀態自動登入」後，已登入的飛牛管理員可直接進入，無需再輸入密碼與兩步驟驗證碼。"
+      },
+      {
+        "q": "連接埠轉發、STUN 為什麼建議使用 host 網路？",
+        "a": "這些模組需要直接監聽主機的連接埠。--cap-add NET_ADMIN 讓入侵防護把封鎖寫入主機防火牆；需要 Docker 管理時再掛載 /var/run/docker.sock。"
+      }
+    ],
+    "moreFaq": "更多問題 →",
+    "finalTitle": "今天就裝起來試試",
+    "finalDesc": "免費開源，裝好就能用。遇到問題，請到 GitHub Discussions 的 Q&A 提問（回答可被搜尋），也可以到 Telegram 群組即時交流。",
+    "starOnGithub": "在 GitHub 點亮 Star",
+    "telegramScan": "用手機掃碼加入 Telegram 群組",
+    "worksWith": "執行平台與整合",
+    "flow": {
+      "in": "公網存取",
+      "out": "你的服務",
+      "blocked": "已攔截"
+    },
+    "why": {
+      "title": "選擇 Gately 的理由",
+      "desc": "每一條都對應著已經可以用的功能。",
+      "items": [
+        {
+          "title": "開源透明",
+          "text": "以 Apache-2.0 開源，預設不連線專案方伺服器，不蒐集、不回報任何資料。"
+        },
+        {
+          "title": "一站整合",
+          "text": "DDNS、穿透、反向代理、憑證、WAF、組網、Docker、檔案服務，在同一個後台管理。"
+        },
+        {
+          "title": "層層防護",
+          "text": "WAF、入侵封鎖、IP 與地區規則、單一登入和兩步驟驗證，依站點分別設定。"
+        },
+        {
+          "title": "操作稽核",
+          "text": "登入、設定修改與敏感內容檢視都有紀錄，誰在什麼時候做了什麼，一查便知。"
+        },
+        {
+          "title": "設定回復",
+          "text": "每次修改都保留歷史版本，可以比對差異，改錯了一鍵還原。"
+        },
+        {
+          "title": "完整 API",
+          "text": "管理介面建立在同一套 REST 介面上，權杖依模組授權，附帶 OpenAPI 文件、命令列與 MCP。"
+        },
+        {
+          "title": "行動裝置友善",
+          "text": "管理介面為手機螢幕另外調整版面，出門在外也能看狀態、改設定。"
+        },
+        {
+          "title": "開箱即用",
+          "text": "一行命令或一個安裝套件就能跑起來，所有設定都在瀏覽器裡完成。"
+        }
+      ]
+    },
+    "showcase": [
+      {
+        "tag": "一站整合",
+        "title": "一個後台，看清整個網路入口",
+        "text": "總覽頁集中顯示主機資源、網卡與公網位址，以及每個模組的執行狀態。哪裡需要處理，打開就知道。",
+        "points": [
+          "連接埠轉發、DDNS、憑證、Web 服務等狀態一頁彙整",
+          "一鍵網路自檢：公網 IP、CGNAT、連接埠、解析與憑證",
+          "Prometheus 指標與現成的 Grafana 儀表板"
+        ]
+      },
+      {
+        "tag": "網路拓撲",
+        "title": "看得見流量怎麼走",
+        "text": "即時呈現請求從公網經監聽、站點到後端的路徑，每個節點都帶有 QPS、錯誤數與活躍訪客。",
+        "points": [
+          "七種版面：樹狀、縱向、徑向、桑基、旭日、矩形樹圖與氣泡圖",
+          "依訪客 IP 篩選，繁忙監聽可摺疊，電腦與手機都能平移縮放",
+          "分享截圖前，一鍵遮蔽訪客 IP、後端位址與網域"
+        ]
+      },
+      {
+        "tag": "層層防護",
+        "title": "從站點到核心，一層層把關",
+        "text": "每個站點可以個別啟用 WAF、IP 規則和登入驗證；入侵防護依日誌規則自動封鎖，並同步到系統防火牆。",
+        "points": [
+          "Coraza + OWASP CRS v4，攔截或僅偵測",
+          "類 fail2ban 封鎖，透過 nftables 在核心丟棄封包",
+          "共用使用者、兩步驟驗證與 OIDC 單一登入"
+        ]
+      },
+      {
+        "tag": "操作稽核 · 設定回復",
+        "title": "每一次變更，都有據可查",
+        "text": "登入、設定修改和敏感內容檢視都記入稽核日誌；被覆寫的設定檔保留歷史版本，可以比對差異、一鍵回復。",
+        "points": [
+          "稽核日誌不記錄請求內文和金鑰",
+          "設定是純文字 JSON，可以納入 git 管理",
+          "支援 -apply 宣告式設定目錄"
+        ]
+      },
+      {
+        "tag": "完整 API",
+        "title": "介面能做的，API 也能做",
+        "text": "管理介面本身就建立在 REST API 上。權杖依模組授予唯讀或讀寫權限，內建 OpenAPI 文件，寫指令碼批次操作很方便。",
+        "points": [
+          "可建立多個權杖，分別設定權限與有效期限",
+          "gately ctl 在命令列操作執行中的實例",
+          "gately mcp 接入 AI 助理，預設唯讀"
+        ]
+      },
+      {
+        "tag": "行動裝置友善",
+        "title": "用手機也能順手管理",
+        "text": "導覽、清單和表單都針對手機螢幕重新排版。用手機瀏覽器開啟同一個位址，就能查看狀態、修改設定。",
+        "points": [
+          "手機瀏覽器直接開啟，不用裝 App",
+          "淺色、深色與多套主題配色",
+          "多語言介面，跟隨瀏覽器語言"
+        ]
+      }
+    ],
+    "featureGroups": [
+      "網路接入",
+      "網站與憑證",
+      "安全防護",
+      "維運工具",
+      "監控與自動化"
+    ]
+  },
+  "download": {
+    "other": "其他",
+    "loading": "正在取得最新版本…",
+    "failed": "暫時無法取得版本清單（GitHub 存取受限或介面限流）。請直接前往 {releases} 下載，或使用 Docker 映像檔 {image}。",
+    "publishedAt": "發布於 {date}",
+    "releaseNotes": "更新說明",
+    "checksums": "校驗碼"
+  },
+  "sponsor": {
+    "cnTitle": "愛發電 / 微信",
+    "cnDesc": "以人民幣付款，適合中國大陸使用者。愛發電支援一次性自選金額，也支援按月贊助；也可以直接掃碼。",
+    "afdianButton": "在愛發電贊助",
+    "afdianDesc": "手機瀏覽器可直接開啟付款",
+    "wechat": "微信掃碼",
+    "afdianQr": "愛發電掃碼",
+    "cryptoTitle": "USDT（加密貨幣）",
+    "cryptoDesc": "適合海外與港澳台使用者。三條網路任選其一，地址僅接收 USDT。",
+    "cryptoWarn": "轉帳前請確認網路與地址相符：ERC20 與 Arbitrum One 使用同一地址，TRC20 地址以 T 開頭。轉錯網路或幣種的資產無法找回。",
+    "copy": "複製",
+    "copied": "已複製",
+    "note": "Gately 的全部功能對每個人免費開放，贊助完全自願。贊助將用於測試設備、伺服器與網域開銷，也讓作者能投入更多時間維護與開發。感謝每一位支持者！",
+    "thanksTitle": "致謝",
+    "thanksDesc": "感謝每一位贊助者。贊助時在留言裡寫下希望公開顯示的暱稱（可附個人主頁連結），會列在這裡和 GitHub README 中；不留言則不公開。"
+  }
+}

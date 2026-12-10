@@ -1,0 +1,23 @@
+{
+  "title": "Servidor SMB",
+  "desc": "Compartilhe diretórios locais via SMB com Windows, macOS, Linux, celulares e TVs",
+  "service": "Serviço",
+  "listenIp": "Endereço de escuta",
+  "listenIpPlaceholder": "Deixe vazio para escutar em todos os endereços",
+  "port": "Porta",
+  "portHelp": "O Windows só se conecta à porta 445; se o Samba ou outro serviço já usa a 445 neste host, escolha outra porta, que macOS, Linux e a maioria dos players permitem informar",
+  "encryption": "Exigir criptografia",
+  "encryptionHelp": "Exige criptografia SMB 3 em todas as conexões; dispositivos antigos e algumas TVs que só suportam SMB 2 não conseguirão se conectar",
+  "mdnsHelp": "Mostra este serviço em Rede no Finder do macOS, em gerenciadores de arquivos do Linux e outros clientes Bonjour",
+  "usersDesc": "Cada diretório é um compartilhamento; um único usa o nome do usuário",
+  "mountSummary": "{count} compartilhamentos",
+  "shareName": "Nome do compartilhamento",
+  "connect": "Endereços de conexão",
+  "connectDesc": "Gerados a partir das configurações salvas, usando o host que você está acessando",
+  "user": "Usuário",
+  "windowsPortOnly": "Não é a porta 445, o Windows não consegue se conectar diretamente",
+  "statusOff": "Desativado",
+  "statusError": "Falha ao iniciar",
+  "statusNotRunning": "Parado",
+  "unsupported": "O serviço SMB não está disponível neste sistema; apenas Linux e macOS são suportados"
+}

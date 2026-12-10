@@ -1,0 +1,18 @@
+{
+  "open": "Suchen",
+  "ariaLabel": "Globale Suche",
+  "placeholder": "Seiten, Einstellungen, Sites, Regeln, Zertifikate suchen…",
+  "empty": "Keine Treffer",
+  "loading": "Konfigurationsdaten werden geladen…",
+  "hintSelect": "Auswählen",
+  "hintOpen": "Öffnen",
+  "hintClose": "Schließen",
+  "kinds": {
+    "page": "Seiten",
+    "feature": "Einstellungen",
+    "site": "Sites",
+    "forward": "Portweiterleitung",
+    "ddns": "Dynamisches DNS",
+    "cert": "SSL-Zertifikate"
+  }
+}

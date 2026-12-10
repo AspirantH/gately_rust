@@ -1,0 +1,293 @@
+{
+  "title": "入侵防护",
+  "desc": "类似 fail2ban：按日志规则、诱饵端口与端口扫描检测发现恶意 IP，自动封禁并同步到系统防火墙（nftables / iptables + ipset）",
+  "savedApplied": "已保存并生效",
+  "banTime": "封禁时长",
+  "banTimeDefaultValue": "默认（{d}）",
+  "tabs": {
+    "bans": "封禁列表（{count}）",
+    "jails": "日志规则",
+    "scan": "诱饵端口与扫描检测",
+    "settings": "设置"
+  },
+  "unit": {
+    "seconds": "{n} 秒",
+    "minutes": "{n} 分钟",
+    "hours": "{n} 小时",
+    "days": "{n} 天"
+  },
+  "fw": {
+    "title": "系统防火墙",
+    "viewRules": "查看规则",
+    "rulesTitle": "Gately 写入 nftables 的规则（表 inet gately）",
+    "rulesTitleIpt": "Gately 写入 iptables 的规则（mangle 表 GATELY_* 链与 ipset 集合）",
+    "active": "已生效",
+    "inactive": "未生效",
+    "unavailable": "不可用",
+    "disabled": "未开启",
+    "activeBans": "封禁中",
+    "dropped": "已丢弃数据包",
+    "trapHits": "诱饵端口触发",
+    "scanHits": "扫描检测触发",
+    "disabledTitle": "未开启防火墙同步",
+    "disabledHint": "封禁只对 Gately 自身的服务（端口转发、Web 服务、STUN、WebDAV、FTP、SMB、管理后台）生效，诱饵端口改由 Gately 监听，端口扫描检测不可用。可在“设置”中开启。",
+    "reasonOS": "当前系统没有 nftables",
+    "hintOS": "防火墙同步只支持 Linux。封禁仍对 Gately 自身的服务生效，诱饵端口改由 Gately 监听，端口扫描检测不可用。",
+    "reasonUnsupported": "当前系统内核不支持 nftables",
+    "hintUnsupported": "系统内核没有启用 nf_tables（例如群晖 DSM），也没有找到可用的 iptables（legacy）与 ipset，已停止重试。Docker 部署请更新到最新镜像（已内置 iptables-legacy 与 ipset）；直接安装请安装 ipset 与 iptables（legacy 版本），然后在“设置”中保存一次。在此之前封禁仍对 Gately 自身的服务（端口转发、Web 服务、STUN、WebDAV、FTP、SMB、管理后台）生效，诱饵端口改由 Gately 监听，端口扫描检测不可用。",
+    "reasonMissing": "找不到 nft 命令",
+    "hintMissing": "请安装 nftables（Debian / Ubuntu：apt install nftables；OpenWrt 22.03 及以上已自带）。安装后在“设置”中保存一次即可生效。",
+    "hintMissingDocker": "当前镜像不含 nft，请更新到最新版镜像。",
+    "reasonPermission": "没有修改防火墙的权限",
+    "hintPermission": "写入 nftables 需要 root 或 CAP_NET_ADMIN 权限。systemd 服务可在 [Service] 中加入 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE。",
+    "hintPermissionDocker": "请在 docker-compose.yml 中加入 cap_add: [NET_ADMIN] 并使用 network_mode: host，然后重建容器。",
+    "reasonError": "写入防火墙规则失败",
+    "hintError": "内核可能缺少 nftables 相关模块（nf_tables、nft_set_hash 等），或 nft 版本过旧（需要 0.9.0 以上）。详细错误如下。"
+  },
+  "ban": {
+    "add": "手动封禁",
+    "submit": "封禁",
+    "added": "已封禁",
+    "removed": "已解除 {key} 的封禁",
+    "search": "搜索地址、来源或原因",
+    "empty": "当前没有被封禁的 IP",
+    "address": "IP / 网段",
+    "source": "来源",
+    "reason": "原因",
+    "reasonPlaceholder": "可选，例如：异常访问",
+    "count": "次数",
+    "created": "封禁时间",
+    "until": "剩余",
+    "permanent": "永久",
+    "unban": "解封",
+    "remainDays": "{d} 天 {h} 小时",
+    "remainHours": "{h} 小时 {m} 分",
+    "remainMinutes": "{m} 分钟",
+    "sourceManual": "手动",
+    "sourceWeb": "Web 认证失败",
+    "sourceTrap": "诱饵端口",
+    "sourceScan": "端口扫描",
+    "sourceJailDeleted": "已删除的规则"
+  },
+  "source": {
+    "file": "日志文件",
+    "journal": "systemd 日志",
+    "command": "命令输出",
+    "docker": "Docker 容器",
+    "event": "Gately 事件",
+    "web": "Web 路径探测",
+    "tls": "TLS 握手失败"
+  },
+  "target": {
+    "file": "文件路径",
+    "journal": "服务单元",
+    "command": "命令",
+    "docker": "容器名",
+    "event": "事件",
+    "web": "监听",
+    "tls": "监听"
+  },
+  "event": {
+    "authFailed": "管理后台登录失败",
+    "wafBlocked": "WAF 拦截请求",
+    "knockFailed": "端口敲门被拒绝",
+    "fileAuthFailed": "文件服务登录失败"
+  },
+  "sourceHelp": {
+    "file": "持续读取文件新增的内容，轮转后自动切换到新文件。每行一个路径。",
+    "fileDocker": "Gately 运行在容器中，只能读取挂载进容器的文件。例如把宿主机的 /var/log 以只读方式挂载到容器内的 /var/log/host，再填写 /var/log/host/auth.log。",
+    "journal": "通过 journalctl 读取指定服务的日志，每行一个服务单元，例如 ssh.service。",
+    "journalMissing": "本机找不到 journalctl（容器中或未使用 systemd 的系统），该来源不可用。",
+    "command": "运行一条持续输出日志的命令并读取其输出，例如 OpenWrt 的 logread -f；命令退出后自动重启。",
+    "docker": "读取指定容器的日志，需要 Docker 管理模块能连接 Docker。",
+    "event": "统计 Gately 自身的事件，事件中带有来源 IP，不需要填写过滤规则。",
+    "web": "统计 Web 服务处理的请求，按监听、路径与状态码计数，不需要读取日志。无论哪个监听触发，封禁都对全部站点与系统防火墙生效。",
+    "tls": "统计 Web 服务 HTTPS 监听上的 TLS 握手失败，按失败类型、监听与次数封禁。握手阶段就断开的探测不会产生 HTTP 请求，路径探测统计不到。封禁对全部站点与系统防火墙生效。"
+  },
+  "jail": {
+    "intro": "从日志中识别失败记录，同一 IP 在统计窗口内达到次数即被封禁。",
+    "add": "添加规则",
+    "edit": "编辑规则",
+    "fromPreset": "从模板添加",
+    "empty": "还没有规则。可从模板添加 SSH、Nginx、Vaultwarden 等常见服务。",
+    "deleteConfirm": "删除这条规则？已产生的封禁保留到期满。",
+    "source": "日志来源",
+    "filter": "过滤规则",
+    "filterHelp": "Go 正则表达式，每行一条，用 <HOST> 表示来源 IP（支持 IPv4 与 IPv6），任意一条匹配即计一次失败。",
+    "filterEventPlaceholder": "可留空",
+    "ignore": "排除规则",
+    "ignoreHelp": "可选，每行一条正则；匹配的行不计数。",
+    "condition": "触发条件",
+    "conditionValue": "{window} 内 {count} 次",
+    "within": "内失败",
+    "timesThenBan": "次即封禁",
+    "banTime": "封禁时长",
+    "matches": "匹配次数",
+    "bans": "封禁",
+    "bansValue": "累计 {total}，当前 {active}",
+    "statusRunning": "运行中",
+    "statusOff": "已停用",
+    "statusError": "异常",
+    "testTitle": "测试",
+    "testLines": "日志样例",
+    "testPlaceholder": "粘贴几行日志，测试过滤规则能否取出 IP",
+    "testSummary": "{total} 行中匹配 {matched} 行",
+    "testNoMatch": "不匹配",
+    "testIgnored": "{host}（白名单）",
+    "allListeners": "全部监听",
+    "listenersHelp": "留空表示全部监听。无论哪个监听触发，封禁都对全部站点与系统防火墙生效。",
+    "webPreset": "模板",
+    "webPresetNone": "不使用模板",
+    "paths": "路径规则",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "每行一条，留空表示全部路径。* 匹配任意字符（含 /），整条路径匹配，不区分大小写，例如 */.env 匹配 /.env 与 /api/.env；以 ~ 开头为 Go 正则。",
+    "ignorePaths": "排除路径",
+    "ignorePathsHelp": "可选，写法同路径规则；命中的请求不计数。",
+    "anyStatus": "任意状态码",
+    "anyStatusHelp": "关闭时只统计 404 与 444（访问了不存在的内容或被断开连接），正常访问的用户和共用出口 IP 的用户不会被误封。诱饵路径正常用户不会访问，可以开启：单页应用对任意路径都返回 200。",
+    "unknownHost": "只统计未知域名",
+    "unknownHostHelp": "只统计域名没有匹配任何站点的请求，即由默认站点处理或直接返回 404 的请求。",
+    "withinWeb": "内命中",
+    "webCount": "统计",
+    "scopeNotFound": "404 与 444",
+    "scopeAnyStatus": "任意状态码",
+    "scopeUnknownHost": "仅未知域名",
+    "allPaths": "全部路径",
+    "morePaths": "另外 {n} 条",
+    "testPaths": "请求路径",
+    "testPathsPlaceholder": "每行一个路径，例如 /.env；只测试路径规则",
+    "testHit": "命中",
+    "tlsKinds": "握手失败类型",
+    "tlsKindsHelp": "勾选要统计的失败类型，至少选一种。浏览器预连接、手机网络切换也会产生「握手中途断开」，这类规则的次数宜设得宽松。",
+    "withinTls": "内握手失败",
+    "testReasons": "失败原因",
+    "testReasonsPlaceholder": "每行一条握手失败原因，例如 EOF、tls: first record does not look like a TLS handshake；只测试类型"
+  },
+  "trap": {
+    "title": "诱饵端口",
+    "help": "在本机没有使用的端口上设下诱饵，任何来源连接这些端口即被封禁。正常用户不会访问这些端口，适合拦截批量扫描。正在监听的端口会自动排除。",
+    "ports": "端口",
+    "portsHelp": "逗号分隔，支持范围，例如 23,3389,5900-5910。内网与白名单地址不会触发。",
+    "effective": "生效端口：{ports}",
+    "userspace": "防火墙未生效，由 Gately 监听：{ports}（只能发现完成握手的扫描）",
+    "skipped": "以下端口正在被监听，已排除：{ports}"
+  },
+  "scan": {
+    "title": "端口扫描检测",
+    "help": "统计每个来源连接本机未开放端口的次数，每分钟超过阈值即封禁。只统计发往本机的新连接，转发给容器或内网设备的流量不计入。",
+    "needFirewall": "诱饵端口由内核处理、端口扫描检测都需要防火墙同步生效，详见上方状态。",
+    "needRedirect": "当前内核不支持把连接重定向给 Gately 确认握手（nftables 需要 Linux 5.2 及以上，iptables 需要 nat 表的 REDIRECT 目标）：诱饵端口改由 Gately 直接监听，端口扫描检测不可用。",
+    "handshakeHelp": "连接要完成 TCP 握手才计入，伪造源地址的 SYN 无法借此封禁他人；只发 SYN 不完成握手的扫描（如 masscan）会看到端口开放，但不会被封禁。",
+    "threshold": "阈值",
+    "perMinute": "次 / 分钟",
+    "thresholdHelp": "同一来源每分钟连接未开放端口超过该次数即封禁。正常客户端重试一个关闭的端口每分钟约 5 次，建议不低于 10。",
+    "exclude": "额外开放端口",
+    "excludeHelp": "当前有 {count} 个端口在监听，会自动视为开放；由其他程序通过防火墙规则使用的端口可在此补充。",
+    "ipv6Strict": "IPv6 严格模式",
+    "ipv6StrictHelp": "开启后，IPv6 来源只能连接开放端口（正在监听的端口加上面的额外开放端口），第一次连接其他端口即被封禁，不再按阈值计数；IPv4 仍按阈值检测。封禁按 /64 网段生效，同一网段的其他设备一并被封，白名单地址不受影响。新开始监听的端口最长约 10 秒后才会被视为开放，开启或重启后约 15 秒才生效；由其他程序通过防火墙规则使用的端口务必先加到额外开放端口，否则访客访问时会被封禁。只统计 TCP。使用 FTP 服务时请设置被动端口范围，整个范围会自动计入开放端口。"
+  },
+  "settings": {
+    "firewall": "同步到系统防火墙",
+    "firewallHelp": "开启后在 nftables 中创建 inet gately 表，在内核层丢弃被封禁地址发来的全部流量（包括发往 Docker 容器与内网设备的转发流量）；本机主动访问这些地址（如 DNS、软件源）的回包不受影响。关闭或停止 Gately 时规则会被移除。内核没有 nf_tables（如群晖 DSM）时改用 iptables（legacy）的 mangle 表与 ipset 集合，效果相同。",
+    "firewallUnsupported": "当前系统内核不支持 nftables，开启也不会生效，可以关闭。",
+    "banSeconds": "默认封禁时长",
+    "increment": "递增封禁",
+    "incrementHelp": "同一地址 30 天内再次被封禁时，时长按次数翻倍。",
+    "maxBanSeconds": "最长封禁时长",
+    "whitelist": "白名单",
+    "ignorePrivate": "忽略内网地址",
+    "ignorePrivateHelp": "回环、私有地址、100.64.0.0/10（运营商 NAT 与 Tailscale）、链路本地地址，以及本机网卡所在的 IPv6 /64 网段不会被自动封禁，诱饵端口与扫描检测也不统计它们。",
+    "ignoreList": "白名单地址",
+    "ignoreListHelp": "每行一个 IP 或 CIDR 网段，不会被自动封禁。手动封禁不受白名单限制。"
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH（日志文件）",
+      "desc": "读取 /var/log/auth.log，RHEL 系为 /var/log/secure"
+    },
+    "sshd-journal": {
+      "name": "SSH（systemd 日志）",
+      "desc": "读取 ssh.service / sshd.service 的日志"
+    },
+    "dropbear": {
+      "name": "Dropbear（OpenWrt）",
+      "desc": "通过 logread -f 读取 OpenWrt 的 SSH 登录失败"
+    },
+    "nginx-http-auth": {
+      "name": "Nginx 基本认证",
+      "desc": "error.log 中的用户名或密码错误"
+    },
+    "nginx-botsearch": {
+      "name": "Nginx 恶意扫描",
+      "desc": "access.log 中探测 wp-login、.env、phpMyAdmin 等路径的请求"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "读取容器 vaultwarden 的登录失败与两步验证失败"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "读取容器 homeassistant 的登录失败（需开启 http 日志）"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "读取 pvedaemon 的网页登录失败"
+    },
+    "gately-admin": {
+      "name": "Gately 管理后台登录",
+      "desc": "管理后台登录失败（密码、两步验证、通行密钥）"
+    },
+    "gately-waf": {
+      "name": "WAF 拦截",
+      "desc": "被 WAF 多次拦截的来源。站点经 CDN 回源（按请求头传递真实 IP）时不要使用，否则封禁的会是 CDN 节点"
+    },
+    "gately-knock": {
+      "name": "端口敲门失败",
+      "desc": "多次发送认证失败、重放或请求未授权端口的敲门报文的来源（同一来源每 5 秒最多计一次）"
+    },
+    "gately-files": {
+      "name": "文件服务登录失败",
+      "desc": "WebDAV、FTP、SMB 登录失败或因失败过多被拒绝的来源（同一来源每 5 秒最多计一次）"
+    },
+    "web-decoy": {
+      "name": "Web 诱饵路径",
+      "desc": "访问 /.env、/.git、wp-login.php 等扫描器常探测的路径一次即封禁，任何状态码都计数。站点本身是 WordPress、phpMyAdmin 等程序时先删掉对应的行"
+    },
+    "web-unknown-host": {
+      "name": "未知域名扫描",
+      "desc": "按 IP 或未配置的域名访问（由默认站点处理或直接返回 404），1 分钟内 5 次即封禁"
+    },
+    "web-404": {
+      "name": "Web 404 探测",
+      "desc": "1 分钟内 10 次访问不存在的路径（404 或 444）即封禁，已排除 favicon、robots.txt 等常见路径"
+    },
+    "tls-probe": {
+      "name": "TLS 异常握手",
+      "desc": "发送明文 HTTP、过低协议版本或无法协商参数的来源，1 分钟内 5 次即封禁，正常浏览器不会产生这类失败"
+    },
+    "tls-abort": {
+      "name": "TLS 握手中断",
+      "desc": "握手中途断开、被重置或超时，1 分钟内 20 次即封禁；浏览器预连接与不稳定的网络也会产生这类失败，次数不宜调低"
+    }
+  },
+  "tlsKind": {
+    "eof": "握手中途断开（EOF）",
+    "reset": "连接被重置",
+    "timeout": "握手超时",
+    "protocol": "非 TLS 或协议错误",
+    "negotiation": "无法协商参数",
+    "nocert": "未知域名（无证书）",
+    "alert": "客户端中止（TLS 警报）",
+    "other": "其他"
+  },
+  "tlsKindHelp": {
+    "eof": "对端连上后直接关闭或握手中途断开，端口探测常见；浏览器预连接也会出现。",
+    "reset": "对端重置了连接（connection reset、broken pipe）。",
+    "timeout": "对端连上后迟迟不完成握手。",
+    "protocol": "对端发来明文 HTTP、SSLv2、乱码或过低的协议版本，正常浏览器不会出现。",
+    "negotiation": "双方没有共同的加密套件、密钥交换、曲线或应用层协议。",
+    "nocert": "请求的域名不属于任何站点（没有证书）。站点里明确填写了域名却缺证书属于配置问题，不会计入。",
+    "alert": "对端发来 TLS 警报后中止，例如不信任本机证书；多半是客户端自身设置，不建议用来封禁。",
+    "other": "不属于以上任何类别的失败。"
+  }
+}

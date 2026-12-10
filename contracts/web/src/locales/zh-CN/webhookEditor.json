@@ -1,0 +1,16 @@
+{
+  "enable": "启用 Webhook",
+  "url": "请求地址",
+  "method": "请求方法",
+  "headers": "请求头",
+  "headersPlaceholder": "每行一个，格式 Key: Value",
+  "body": "请求体",
+  "successMark": "成功标识",
+  "successPlaceholder": "每行一个，响应包含任意一项即成功；留空只检查 2xx 状态码",
+  "timeout": "超时(秒)",
+  "ignoreCertError": "忽略证书错误",
+  "variables": "可用变量",
+  "varsTip": "{plain} 或 {hash}",
+  "proxy": "代理",
+  "proxyHelp": "回调地址直连不通时可经代理访问，支持 http://、https:// 与 socks5://。不使用代理时遵循 HTTPS_PROXY 等环境变量。"
+}

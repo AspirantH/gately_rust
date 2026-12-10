@@ -1,0 +1,23 @@
+{
+  "title": "SMB 服務",
+  "desc": "把本機目錄以 SMB 協定分享給 Windows、macOS、Linux、手機與電視",
+  "service": "服務",
+  "listenIp": "監聽位址",
+  "listenIpPlaceholder": "留空表示所有位址",
+  "port": "連接埠",
+  "portHelp": "Windows 只能連線 445 連接埠；本機已有 Samba 等服務佔用 445 時請改用其他連接埠，macOS、Linux 與多數播放器可以指定連接埠",
+  "encryption": "強制加密",
+  "encryptionHelp": "要求所有連線使用 SMB 3 加密，只支援 SMB 2 的舊裝置與部分電視將無法連線",
+  "mdnsHelp": "在 macOS Finder 的「網路」、Linux 檔案管理員等支援 Bonjour 的用戶端中顯示本服務",
+  "usersDesc": "每個目錄是一個共享，單一目錄時共享名稱為使用者名稱",
+  "mountSummary": "{count} 個共享",
+  "shareName": "共享名稱",
+  "connect": "連線位址",
+  "connectDesc": "依已儲存的設定產生，主機取目前存取位址",
+  "user": "使用者",
+  "windowsPortOnly": "非 445 連接埠，Windows 無法直接連線",
+  "statusOff": "已停用",
+  "statusError": "啟動失敗",
+  "statusNotRunning": "未執行",
+  "unsupported": "目前系統不支援 SMB 服務，僅支援 Linux 與 macOS"
+}

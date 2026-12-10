@@ -1,0 +1,78 @@
+#!/bin/sh /etc/rc.common
+# Gately 的 OpenWrt procd 启动脚本。发布页的 .ipk / .apk 安装包已包含本脚本（见同目录 build.sh）；手动部署时：
+#   cp gately /usr/bin/gately && chmod +x /usr/bin/gately
+#   cp gately.init /etc/init.d/gately && chmod +x /etc/init.d/gately
+#   /etc/init.d/gately enable && /etc/init.d/gately start
+#   默认账号 admin / gately.cn；忘记密码：gately reset-password
+#
+# 可选的 UCI 配置 /etc/config/gately（LuCI 插件 luci-app-gately 读写，没有该文件时按默认值运行）：
+#   config gately 'main'
+#     option port '16680'    # 管理界面端口，填写后替换 Gately 全局设置中监听地址的端口（主机部分不变），留空则以全局设置为准
+#     option safe_path '/entry' # 安全入口，填写后覆盖 Gately 全局设置中的 safePath；在 Gately 中修改后会自动同步到此项，留空则以全局设置为准
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/gately
+CONF_DIR=/etc/gately
+
+# listen_host 输出 gately.json 中监听地址的主机部分（IPv6 带方括号），未设置或只有端口时为空
+listen_host() {
+	local listen
+
+	listen=$(jsonfilter -i "$CONF_DIR/gately.json" -e '@.listen' 2>/dev/null)
+	case "$listen" in
+	*:*)
+		echo "${listen%:*}"
+		;;
+	esac
+}
+
+start_service() {
+	local port safe_path
+
+	config_load gately
+	config_get port main port ""
+	config_get safe_path main safe_path ""
+	# 兼容不带前导 / 的手工配置，去掉末尾 /；根目录视为未设置
+	case "$safe_path" in
+	/*) ;;
+	"") ;;
+	*) safe_path="/$safe_path" ;;
+	esac
+	safe_path="${safe_path%/}"
+	[ "$safe_path" = "/" ] && safe_path=""
+
+	mkdir -p "$CONF_DIR"
+	chmod 700 "$CONF_DIR"
+	procd_open_instance
+	procd_set_param command "$PROG" -c "$CONF_DIR"
+	# 端口必须是 1-65535 的整数，无效值忽略，避免因配置写错导致服务起不来
+	case "$port" in
+	"" | *[!0-9]*)
+		;;
+	*)
+		if [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+			# 只换端口，保留全局设置中只监听本机或内网地址的选择，避免改端口后变成在所有地址（含 WAN）上监听
+			procd_append_param command -listen "$(listen_host):$port"
+		fi
+		;;
+	esac
+	# 安全入口通过命令行覆盖，LuCI 保存并应用后由 procd 重启生效
+	# 无效的安全入口由 Gately 忽略并记入日志，服务照常以全局设置启动
+	if [ -n "$safe_path" ]; then
+		procd_append_param command -safe-path "$safe_path"
+	fi
+	# 进程异常退出后自动拉起：阈值 3600 秒内最多 5 次，间隔 5 秒
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits nofile="65535 65535"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# 修改 /etc/config/gately 并提交（如在 LuCI 中保存并应用）后重新加载，启动参数变化时 procd 会重启进程
+service_triggers() {
+	procd_add_reload_trigger gately
+}

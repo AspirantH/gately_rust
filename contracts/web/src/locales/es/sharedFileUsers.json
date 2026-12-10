@@ -1,0 +1,34 @@
+{
+  "title": "Usuarios compartidos",
+  "cardDesc": "Compartidos por WebDAV, FTP y SMB y gestionados en la pestaña Usuarios compartidos de la página Compartir archivos",
+  "usersDesc": "Al guardar se aplica a WebDAV, FTP y SMB a la vez",
+  "enable": "Permitir usuarios compartidos",
+  "count": "{count} usuarios compartidos",
+  "none": "Aún no hay usuarios compartidos",
+  "off": "Los usuarios compartidos no pueden iniciar sesión en este servicio",
+  "manage": "Gestionar usuarios compartidos",
+  "help": "Los usuarios compartidos tienen contraseña y directorios igual que los usuarios locales de cada servicio y se mantienen en un solo lugar. Si un servicio tiene un usuario local con el mismo nombre, en ese servicio solo se comprueba el usuario local (sin distinguir mayúsculas en SMB). SMB necesita contraseñas en texto plano, los nombres de usuario y de directorio no pueden contener caracteres como \" / \\ [ ] : ; {'|'} = , + * ? < >, y con varios directorios cada nombre de directorio es el nombre del recurso SMB.",
+  "loadError": "La configuración de usuarios compartidos no es válida y no pueden iniciar sesión; corríjala y guarde para restaurarlos: {error}",
+  "shadowed": "Mismo nombre que un usuario local, se comprueba el usuario local: {names}",
+  "issue": {
+    "name": "{name}: el nombre de usuario no se puede usar en SMB",
+    "bcrypt": "{name}: la contraseña es un hash bcrypt; SMB necesita la contraseña en claro, vuelve a establecerla",
+    "share": "{name}: un nombre de directorio no se puede usar como recurso SMB o está duplicado"
+  },
+  "page": {
+    "title": "Usuarios compartidos de archivos",
+    "desc": "Usuarios compartidos por WebDAV, FTP y SMB, gestionados en un solo lugar"
+  },
+  "services": {
+    "title": "Servicios",
+    "desc": "Si los usuarios compartidos pueden iniciar sesión se configura en la página de cada servicio",
+    "on": "Usuarios compartidos permitidos",
+    "off": "Usuarios compartidos no permitidos",
+    "disabled": "Servicio desactivado",
+    "none": "Los módulos WebDAV, FTP y SMB están desactivados"
+  },
+  "selfService": {
+    "title": "Cambio de contraseña por el usuario",
+    "help": "Si se activa, los usuarios de archivos compartidos pueden cambiar su contraseña en {path} de cualquier sitio del servicio web con autenticación web, indicando la contraseña actual; WebDAV, FTP y SMB usan la nueva contraseña de inmediato. Las contraseñas en texto plano siguen en texto plano y los hashes bcrypt siguen como hash"
+  }
+}

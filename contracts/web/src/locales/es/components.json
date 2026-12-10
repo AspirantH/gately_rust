@@ -1,0 +1,229 @@
+{
+  "clipboard": {
+    "copyFailed": "No se puede copiar automáticamente. El texto está seleccionado; pulsa Ctrl/Cmd+C para copiarlo.",
+    "copyUnavailable": "No se pudo copiar automáticamente. Selecciona el texto y cópialo manualmente."
+  },
+  "themePicker": {
+    "switchTheme": "Cambiar tema",
+    "title": "Colores del tema",
+    "mode": "Apariencia",
+    "modeLight": "Claro",
+    "modeDark": "Oscuro",
+    "modeAuto": "Sistema",
+    "groupOriginal": "Originales de Gately",
+    "groupClassic": "Paletas clásicas",
+    "darkOnly": "Solo oscuro",
+    "lightOnly": "Solo claro",
+    "custom": "Personalizar",
+    "accent": "Acento",
+    "accentCustom": "Elegir un color",
+    "accentReset": "Usar el acento de la paleta",
+    "radius": "Esquinas",
+    "radiusSharp": "Rectas",
+    "radiusDefault": "Paleta",
+    "radiusRound": "Redondeadas"
+  },
+  "moduleBanner": {
+    "defaultDesc": "Mientras el módulo esté desactivado, ninguno de los elementos siguientes se ejecutará. Al activarlo, cada elemento sigue su propio interruptor.",
+    "enable": "Activar módulo"
+  },
+  "saveBar": {
+    "dirty": "Tienes cambios sin guardar",
+    "saved": "Todos los cambios guardados",
+    "undo": "Deshacer",
+    "save": "Guardar ajustes"
+  },
+  "logCard": {
+    "title": "Registros de ejecución"
+  },
+  "logViewer": {
+    "levelAll": "Todos los niveles",
+    "levelInfo": "Info y superiores",
+    "levelWarn": "Advertencia y superiores",
+    "levelError": "Solo errores",
+    "autoScroll": "Desplazamiento automático",
+    "empty": "Aún no hay registros",
+    "loadEarlier": "Cargar registros anteriores",
+    "source": "Origen",
+    "keyword": "Palabras clave",
+    "keywordTip": "Los términos separados por espacios deben coincidir todos, las comillas dobles agrupan una frase y un - inicial excluye, p. ej. GET \"timeout\" -debug",
+    "exclude": "Excluir",
+    "excludeTip": "Oculta los registros que contienen cualquiera de estos términos, junto con las palabras clave; separados por espacios, las comillas dobles agrupan una frase, p. ej. debug \"health check\"",
+    "moreFilters": "Más filtros",
+    "reset": "Restablecer",
+    "ip": "IP o rango, p. ej. 1.2.3.4, 10.0.0.0/8; prefijo ! para excluir",
+    "host": "Nombre del sitio o dominio",
+    "status": "Estado, p. ej. 404, 5xx",
+    "to": "Fin",
+    "fieldTip": "Haga clic en un origen o una etiqueta de campo del registro para filtrar por él; si la memoria no tiene suficientes, también se busca en el historial guardado en los archivos de registro",
+    "filterBy": "Filtrar por esto",
+    "noMatch": "No hay registros que coincidan",
+    "range": {
+      "all": "Cualquier momento",
+      "15m": "Últimos 15 minutos",
+      "1h": "Última hora",
+      "6h": "Últimas 6 horas",
+      "24h": "Últimas 24 horas",
+      "7d": "Últimos 7 días",
+      "custom": "Personalizado"
+    },
+    "field": {
+      "ip": "IP",
+      "host": "Dominio",
+      "site": "Sitio",
+      "status": "Estado",
+      "method": "Método",
+      "path": "Ruta",
+      "rule": "Regla",
+      "user": "Usuario",
+      "deny": "Bloqueado por",
+      "admin": "Usuario de la consola"
+    },
+    "from": "Inicio",
+    "hideBanned": "Ocultar orígenes bloqueados",
+    "hideBannedTip": "Oculta las solicitudes de orígenes bloqueados: las rechazadas por el bloqueo y todas las de orígenes que siguen bloqueados, incluidas las que provocaron el bloqueo. Solo afecta a la vista: los registros se conservan; desmarque para verlos",
+    "hideAdmin": "Ocultar solicitudes de la consola",
+    "hideAdminTip": "Oculta las solicitudes con una sesión de la consola de administración, como el sondeo de la página de registros al abrir la consola a través de este sitio. Solo afecta a la vista: los registros se conservan",
+    "deny": {
+      "ban": "Bloqueado",
+      "ip": "Control de acceso por IP",
+      "country": "Filtro por país",
+      "rateLimit": "Límite de tasa",
+      "waf": "WAF"
+    },
+    "siteChip": "Sitio: {site}",
+    "listenerChip": "Listener: {listener}",
+    "export": "Exportar",
+    "exportTip": "Exporta todos los registros que cumplen los filtros actuales, incluido el historial guardado en archivos de registro y archivos comprimidos",
+    "exportCsv": "CSV (hoja de cálculo)",
+    "exportJsonl": "JSON Lines",
+    "fullscreen": "Pantalla completa",
+    "exitFullscreen": "Salir de pantalla completa (Esc)",
+    "resizeTip": "Arrastra para cambiar la altura del área de registros; doble clic para restaurar la altura predeterminada; con el foco también funcionan las flechas",
+    "jumpLatest": "Ir a lo más reciente",
+    "newLogs": "{n} registros nuevos"
+  },
+  "scopeTags": {
+    "allWrite": "Acceso total",
+    "allRead": "Solo lectura (todo)",
+    "write": "lectura y escritura",
+    "read": "solo lectura",
+    "none": "Sin permisos"
+  },
+  "restartOverlay": {
+    "resumeHint": "La página se actualizará automáticamente cuando el servicio vuelva. Mantén esta página abierta.",
+    "waited": "Esperando {seconds} s",
+    "timeoutTitle": "Tiempo agotado",
+    "timeoutDesc": "El servicio lleva mucho tiempo sin responder. Si cambiaste el puerto de administración o la dirección de escucha, abre la nueva dirección manualmente. También puedes revisar los registros del programa para ver cómo va el arranque.",
+    "reload": "Recargar página"
+  },
+  "duration": {
+    "minutes": "minutos",
+    "hours": "horas",
+    "days": "días"
+  },
+  "banTime": {
+    "default": "Predeterminada",
+    "custom": "Personalizada",
+    "permanent": "Permanente"
+  },
+  "programInstall": {
+    "title": "Instalación en línea de {name}",
+    "install": "Descargar e instalar",
+    "update": "Actualizar a la última",
+    "installVersion": "Instalar una versión",
+    "installed": "Instalado",
+    "unknownVersion": "versión desconocida",
+    "missing": "Falta {files}, vuelva a instalar",
+    "notInstalled": "Aún no está instalado en {dir}; se usa el programa del PATH o de la ruta indicada",
+    "notUsed": "Se usa {path}; la versión instalada en línea solo se aplica si la ruta del ejecutable está vacía",
+    "proxy": "Proxy de descarga",
+    "proxyPlaceholder": "Vacío para usar el proxy global de actualización",
+    "proxyHelp": "Admite http, https y socks5, p. ej. http://127.0.0.1:7890. Solo se usa para descargar este programa y se guarda al iniciar la instalación",
+    "progress": "Progreso",
+    "upToDate": "Ya es la última versión {version}",
+    "backups": "Versiones anteriores",
+    "backupsHelp": "Las versiones sustituidas por una actualización o reversión se guardan aquí, hasta {count}, para volver a ellas si la nueva falla",
+    "version": "Versión",
+    "savedAt": "Guardada",
+    "rollback": "Revertir",
+    "confirmRollback": "¿Cambiar a {version}? La versión actual se guarda como anterior y los procesos relacionados se reinician",
+    "confirmDelete": "¿Eliminar esta versión anterior?",
+    "noBackups": "Aún no hay versiones anteriores",
+    "installDone": "{name} {version} instalado",
+    "rolledBack": "Cambiado a {version}",
+    "versionPrompt": "Indique la versión a instalar, p. ej. v0.65.0 o 2025.8.0. También sirve para volver a una versión anterior",
+    "versionRequired": "Indique una versión",
+    "stage": {
+      "checking": "Consultando versión",
+      "downloading": "Descargando",
+      "verifying": "Verificando",
+      "extracting": "Descomprimiendo",
+      "installing": "Instalando",
+      "done": "Hecho",
+      "failed": "Error",
+      "uptodate": "Al día"
+    },
+    "systemNotInstalled": "WinFsp no está instalado. Los montajes de unidades en Windows lo requieren; descárgalo e instálalo.",
+    "adminRequired": "No se ejecuta con privilegios de administrador. Ejecuta Gately como administrador o instálalo manualmente y vuelve a intentarlo.",
+    "uninstall": "Desinstalar",
+    "confirmUninstall": "¿Eliminar {files} y todas las versiones anteriores de {dir}? Los procesos que lo usan se reinician y no podrán ejecutarse si no hay un programa con el mismo nombre en el PATH. Los ajustes del módulo se conservan.",
+    "uninstalled": "{name} desinstalado",
+    "checkUpdate": "Buscar actualizaciones",
+    "newVersion": "Nueva versión {version}",
+    "latestVersion": "Última versión {version} (comprobada el {time})",
+    "assetUrl": "Official download for this platform:",
+    "checkFailed": "Error al buscar actualizaciones: {error}",
+    "latestOnly": "La última versión es {version}"
+  },
+  "resetConfig": {
+    "button": "Restaurar valores predeterminados",
+    "title": "Restaurar valores predeterminados",
+    "common": "Los programas instalados se conservan y los ajustes anteriores pueden recuperarse desde el historial de configuración.",
+    "done": "Valores predeterminados restaurados",
+    "frp": "Detiene todas las instancias de frpc y frps, borra las instancias, los proxies, las rutas de los programas y el proxy de descarga, y elimina los archivos de configuración generados.",
+    "cloudflared": "Se detienen y eliminan todos los túneles y se borran la ruta del programa y el proxy de descarga.",
+    "tailscale": "Detiene todas las instancias de Tailscale (un tailscaled gestionado por Gately con el directorio de estado predeterminado cierra sesión primero), elimina todas las instancias y la configuración de programas, y borra el estado de inicio de sesión de los directorios de estado predeterminados; los directorios de estado personalizados se conservan.",
+    "netbird": "Se detienen todas las instancias de NetBird (un demonio gestionado por Gately que usa el directorio de estado predeterminado cierra sesión antes y esta máquina se elimina de la red), se eliminan todas las instancias y los ajustes del programa, y se eliminan el estado de sesión y las claves de los directorios de estado predeterminados; los directorios de estado personalizados se conservan.",
+    "easytier": "Esto detiene todas las instancias de EasyTier y elimina todas las instancias y los ajustes del programa (incluidos los secretos de red). EasyTier no guarda otro estado en el directorio de configuración.",
+    "filebrowser": "Se detienen y eliminan todas las instancias junto con sus usuarios, enlaces compartidos y cachés (los archivos de los directorios compartidos no se tocan), y se borran la ruta del programa y el proxy de descarga.",
+    "ntfy": "Se detendrá ntfy y se borrarán sus datos (base de usuarios, caché de mensajes y adjuntos), y se vaciarán la contraseña de administrador, el token de acceso, la ruta del programa y el proxy de descarga."
+  },
+  "secretInput": {
+    "show": "Mostrar",
+    "hide": "Ocultar"
+  },
+  "urlLink": {
+    "copy": "Copiar URL",
+    "copied": "URL copiada"
+  },
+  "proxyInput": {
+    "inherit": "Según los ajustes de notificación",
+    "direct": "Directo (sin proxy)",
+    "none": "Sin proxy",
+    "update": "Usar el proxy global de actualizaciones",
+    "custom": "Proxy personalizado"
+  },
+  "targetHint": {
+    "split": "\"{addr}\" incluye el puerto {port}. La dirección de destino solo lleva un host o IP; al guardar, el puerto se moverá al puerto de destino.",
+    "splitNow": "Separar ahora",
+    "conflict": "\"{addr}\" incluye el puerto {port}, distinto del puerto de destino {ports}, así que no se podrá guardar. Indica el puerto en un solo lugar.",
+    "mixed": "Varias direcciones de destino incluyen puertos distintos, así que no se podrá guardar. Quita los puertos de las direcciones e indícalo en el puerto de destino.",
+    "invalid": "\"{addr}\" no es una dirección de destino válida: introduce solo un nombre de host o IP (IPv6 con puerto como [dirección]:puerto), sin http:// ni ruta."
+  },
+  "extraConfig": {
+    "toggleConfig": "Configuración adicional ({program})",
+    "toggleArgs": "Argumentos adicionales ({program})",
+    "labelArgs": "Argumentos",
+    "helpToml": "Opciones que el formulario no incluye, en el formato TOML de la configuración de {program}: transport.poolCount = 5 o una sección [transport]. Al guardar se combinan con la configuración que genera Gately y se comprueban; los valores de aquí tienen prioridad. Las opciones que ya están en el formulario se ajustan en el formulario.",
+    "helpYaml": "Opciones que el formulario no incluye, en el formato YAML de la configuración de {program}. Al guardar se combinan nivel a nivel con la configuración que genera Gately; los valores de aquí tienen prioridad. Las opciones que ya están en el formulario se ajustan en el formulario.",
+    "helpArgs": "Argumentos que se añaden a la línea de comandos de {program}; admite comillas. El token, el protocolo y demás opciones del formulario se ajustan en el formulario.",
+    "docs": "Referencia de opciones"
+  },
+  "discovery": {
+    "label": "Descubrimiento LAN",
+    "name": "Nombre mostrado",
+    "namePlaceholder": "Vacío para «nombre de host (Gately)»",
+    "nameHelp": "Nombre del servicio que se muestra en la red local"
+  }
+}

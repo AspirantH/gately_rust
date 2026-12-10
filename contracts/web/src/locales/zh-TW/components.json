@@ -1,0 +1,229 @@
+{
+  "clipboard": {
+    "copyFailed": "無法自動複製，已選取文字，請按 Ctrl/Cmd+C 複製",
+    "copyUnavailable": "無法自動複製，請手動選取文字後複製"
+  },
+  "themePicker": {
+    "switchTheme": "切換主題",
+    "title": "主題配色",
+    "mode": "亮暗模式",
+    "modeLight": "亮色",
+    "modeDark": "暗色",
+    "modeAuto": "跟隨系統",
+    "groupOriginal": "Gately 原創",
+    "groupClassic": "經典配色",
+    "darkOnly": "僅暗色",
+    "lightOnly": "僅亮色",
+    "custom": "自訂",
+    "accent": "主色",
+    "accentCustom": "自選顏色",
+    "accentReset": "恢復色系內建主色",
+    "radius": "圓角",
+    "radiusSharp": "直角",
+    "radiusDefault": "跟隨色系",
+    "radiusRound": "圓潤"
+  },
+  "moduleBanner": {
+    "defaultDesc": "模組停用期間，下列項目全部不會執行；啟用模組後，各項目依自身開關生效。",
+    "enable": "啟用模組"
+  },
+  "saveBar": {
+    "dirty": "有未儲存的修改",
+    "saved": "所有修改已儲存",
+    "undo": "復原",
+    "save": "儲存設定"
+  },
+  "logCard": {
+    "title": "執行日誌"
+  },
+  "logViewer": {
+    "levelAll": "全部層級",
+    "levelInfo": "資訊及以上",
+    "levelWarn": "警告及以上",
+    "levelError": "僅錯誤",
+    "autoScroll": "自動捲動",
+    "empty": "暫無日誌",
+    "loadEarlier": "載入更早的日誌",
+    "source": "來源",
+    "keyword": "關鍵字",
+    "keywordTip": "空格分隔表示同時包含，雙引號包住短語，詞前加 - 表示排除，例如：GET \"timeout\" -debug",
+    "exclude": "不包含",
+    "excludeTip": "包含其中任意一個詞的日誌不顯示，與關鍵字同時生效；空格分隔，雙引號包住短語，例如：debug \"health check\"",
+    "moreFilters": "更多篩選",
+    "reset": "重設",
+    "ip": "IP 或網段，如 1.2.3.4、10.0.0.0/8；前加 ! 表示排除",
+    "host": "站點名稱或網域",
+    "status": "狀態碼，如 404、5xx",
+    "to": "結束時間",
+    "fieldTip": "點擊日誌中的來源或欄位標籤可快速依其篩選；記憶體中不夠時會繼續查找日誌檔案裡保留的歷史",
+    "filterBy": "依此篩選",
+    "noMatch": "沒有符合條件的日誌",
+    "range": {
+      "all": "不限時間",
+      "15m": "最近 15 分鐘",
+      "1h": "最近 1 小時",
+      "6h": "最近 6 小時",
+      "24h": "最近 24 小時",
+      "7d": "最近 7 天",
+      "custom": "自訂"
+    },
+    "field": {
+      "ip": "IP",
+      "host": "網域",
+      "site": "站點",
+      "status": "狀態碼",
+      "method": "方法",
+      "path": "路徑",
+      "rule": "規則",
+      "user": "使用者",
+      "deny": "攔截原因",
+      "admin": "後台使用者"
+    },
+    "from": "開始時間",
+    "hideBanned": "隱藏被封鎖來源",
+    "hideBannedTip": "不顯示被封鎖來源的請求：封鎖後被拒絕的請求，以及目前仍在封鎖中的來源的全部請求（包括觸發封鎖的請求）。只影響顯示，日誌照常保存，取消勾選即可查看",
+    "hideAdmin": "隱藏後台自身請求",
+    "hideAdminTip": "不顯示帶管理後台登入狀態的請求，例如經本站點存取後台時日誌頁的輪詢；只影響顯示，日誌照常保存",
+    "deny": {
+      "ban": "已封鎖",
+      "ip": "IP 存取控制",
+      "country": "國家過濾",
+      "rateLimit": "限流",
+      "waf": "WAF"
+    },
+    "siteChip": "站點：{site}",
+    "listenerChip": "監聽：{listener}",
+    "export": "匯出",
+    "exportTip": "匯出目前篩選條件下的全部日誌，包括日誌檔與壓縮歸檔中保留的歷史",
+    "exportCsv": "CSV（試算表軟體）",
+    "exportJsonl": "JSON Lines",
+    "fullscreen": "全螢幕",
+    "exitFullscreen": "退出全螢幕（Esc）",
+    "resizeTip": "拖曳調整日誌區高度；按兩下恢復預設高度；取得焦點後可用方向鍵調整",
+    "jumpLatest": "回到最新",
+    "newLogs": "{n} 則新日誌"
+  },
+  "scopeTags": {
+    "allWrite": "全部讀寫",
+    "allRead": "全部唯讀",
+    "write": "讀寫",
+    "read": "唯讀",
+    "none": "無權限"
+  },
+  "restartOverlay": {
+    "resumeHint": "服務恢復後頁面會自動重新整理，請勿關閉此頁面。",
+    "waited": "已等待 {seconds} 秒",
+    "timeoutTitle": "等待逾時",
+    "timeoutDesc": "服務長時間未回應。如修改了管理連接埠或監聽位址，請手動存取新位址；也可以查看程式日誌確認啟動情況。",
+    "reload": "重新整理頁面"
+  },
+  "duration": {
+    "minutes": "分鐘",
+    "hours": "小時",
+    "days": "天"
+  },
+  "banTime": {
+    "default": "預設",
+    "custom": "自訂",
+    "permanent": "永久"
+  },
+  "programInstall": {
+    "title": "{name} 線上安裝",
+    "install": "下載安裝",
+    "update": "更新到最新版",
+    "installVersion": "安裝指定版本",
+    "installed": "已安裝",
+    "unknownVersion": "未知版本",
+    "missing": "缺少 {files}，請重新安裝",
+    "notInstalled": "尚未安裝到 {dir}，目前使用 PATH 或填寫的路徑中的程式",
+    "notUsed": "目前使用的是 {path}，線上安裝的版本只在可執行檔路徑留空時生效",
+    "proxy": "下載代理",
+    "proxyPlaceholder": "留空使用全域更新代理",
+    "proxyHelp": "支援 http、https 與 socks5，例如 http://127.0.0.1:7890，只用於下載該程式，開始安裝時儲存",
+    "progress": "安裝進度",
+    "upToDate": "已是最新版本 {version}",
+    "backups": "舊版本",
+    "backupsHelp": "更新或回滾前的版本保留在這裡，最多 {count} 個，新版本有問題時可以切回",
+    "version": "版本",
+    "savedAt": "儲存時間",
+    "rollback": "回滾",
+    "confirmRollback": "切換到 {version}？目前版本會保留為舊版本，相關程序會重新啟動",
+    "confirmDelete": "刪除這個舊版本？",
+    "noBackups": "尚無舊版本",
+    "installDone": "已安裝 {name} {version}",
+    "rolledBack": "已切換到 {version}",
+    "versionPrompt": "輸入要安裝的版本號，例如 v0.65.0 或 2025.8.0，也可用於降級",
+    "versionRequired": "請輸入版本號",
+    "stage": {
+      "checking": "查詢版本",
+      "downloading": "下載中",
+      "verifying": "校驗中",
+      "extracting": "解壓縮中",
+      "installing": "安裝中",
+      "done": "完成",
+      "failed": "失敗",
+      "uptodate": "已是最新"
+    },
+    "systemNotInstalled": "尚未安裝 WinFsp。Windows 磁碟機掛載依賴它，請點擊下載安裝。",
+    "adminRequired": "目前不是管理員權限，無法靜默安裝系統元件。請以管理員身分執行 Gately，或手動安裝後重試。",
+    "uninstall": "解除安裝",
+    "confirmUninstall": "刪除 {dir} 下的 {files} 與全部舊版本？使用它的程序會重新啟動，PATH 中沒有同名程式時將無法執行。模組設定保留。",
+    "uninstalled": "已解除安裝 {name}",
+    "checkUpdate": "檢查更新",
+    "newVersion": "新版本 {version}",
+    "latestVersion": "最新版本 {version}（檢查於 {time}）",
+    "assetUrl": "適用目前架構的官方下載直鏈：",
+    "checkFailed": "檢查更新失敗：{error}",
+    "latestOnly": "最新版本為 {version}"
+  },
+  "resetConfig": {
+    "button": "恢復預設設定",
+    "title": "恢復預設設定",
+    "common": "安裝的程式保留，舊設定可以在設定歷史中恢復。",
+    "done": "已恢復預設設定",
+    "frp": "將停止全部 frpc 與 frps 實例，清空實例、代理、程式路徑與下載代理設定，並刪除產生的設定檔。",
+    "cloudflared": "將停止並刪除全部通道，清空程式路徑與下載代理設定。",
+    "tailscale": "將停止全部 Tailscale 實例（使用預設狀態目錄且由 Gately 託管的 tailscaled 會先登出），刪除全部實例與程式設定，並刪除預設狀態目錄中的登入狀態；自訂狀態目錄保留。",
+    "netbird": "將停止全部 NetBird 實例（使用預設狀態目錄且由 Gately 託管的常駐程式會先登出，本機從組網中刪除），刪除全部實例與程式設定，並刪除預設狀態目錄中的登入狀態與金鑰；自訂狀態目錄保留。",
+    "easytier": "將停止全部 EasyTier 實例，並刪除全部實例與程式設定（含網路密鑰）。EasyTier 不在設定目錄中保存其他狀態。",
+    "filebrowser": "將停止並刪除全部執行個體，連同各執行個體的使用者、分享連結與快取（共享目錄中的檔案不受影響），並清空程式路徑與下載代理設定。",
+    "ntfy": "將停止 ntfy 並刪除其資料（使用者庫、訊息快取與附件），清空管理員密碼、存取權杖、程式路徑與下載代理設定。"
+  },
+  "secretInput": {
+    "show": "顯示",
+    "hide": "隱藏"
+  },
+  "urlLink": {
+    "copy": "複製位址",
+    "copied": "已複製位址"
+  },
+  "proxyInput": {
+    "inherit": "跟隨通知設定",
+    "direct": "直連（不使用代理）",
+    "none": "不使用代理",
+    "update": "使用全域更新代理",
+    "custom": "自訂代理"
+  },
+  "targetHint": {
+    "split": "「{addr}」帶有連接埠 {port}：目標位址只填主機或 IP，儲存時連接埠會自動移到目標連接埠。",
+    "splitNow": "現在拆分",
+    "conflict": "「{addr}」帶有連接埠 {port}，與目標連接埠 {ports} 不一致，儲存會失敗。請只在一處填寫連接埠。",
+    "mixed": "多個目標位址寫了不同的連接埠，儲存會失敗。請去掉位址裡的連接埠，把連接埠填在目標連接埠裡。",
+    "invalid": "「{addr}」不是有效的目標位址：只填主機名稱或 IP（IPv6 帶連接埠寫成 [位址]:連接埠），不帶 http:// 或路徑。"
+  },
+  "extraConfig": {
+    "toggleConfig": "附加設定（{program}）",
+    "toggleArgs": "附加參數（{program}）",
+    "labelArgs": "命令列參數",
+    "helpToml": "依 {program} 設定檔的 TOML 格式填寫表單沒有提供的參數，可以寫成 transport.poolCount = 5，也可以用 [transport] 小節。儲存時合併進 Gately 產生的設定並檢查，同名參數以這裡為準；表單中已有的參數請在表單中填寫。",
+    "helpYaml": "依 {program} 設定檔的 YAML 格式填寫表單沒有提供的參數，儲存時逐層合併進 Gately 產生的設定，同名參數以這裡為準；表單中已有的參數請在表單中填寫。",
+    "helpArgs": "附加到 {program} 命令列的參數，支援引號；權杖、協定等表單中已有的參數請在表單中填寫。",
+    "docs": "參數說明"
+  },
+  "discovery": {
+    "label": "區域網路廣播",
+    "name": "廣播名稱",
+    "namePlaceholder": "留空為「主機名 (Gately)」",
+    "nameHelp": "區域網路中顯示的服務名稱"
+  }
+}

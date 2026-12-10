@@ -1,0 +1,190 @@
+{
+  "login": "Sign in",
+  "groups": {
+    "network": "Network",
+    "security": "Security",
+    "tunnel": "Networking & Tunnels",
+    "web": "Web",
+    "storage": "File Services",
+    "host": "Hosts",
+    "automation": "Automation",
+    "monitor": "Monitoring & Diagnostics",
+    "system": "System"
+  },
+  "items": {
+    "overview": {
+      "title": "Overview"
+    },
+    "portforward": {
+      "title": "Port Forwarding",
+      "desc": "TCP / UDP port forwarding and load balancing"
+    },
+    "protoroute": {
+      "title": "Protocol Routing",
+      "desc": "Share ports by protocol, SNI and Host, replacing sslh and haproxy SNI routing"
+    },
+    "ddns": {
+      "title": "Dynamic DNS",
+      "desc": "Update DNS records automatically when your public IP changes"
+    },
+    "guard": {
+      "title": "Intrusion Prevention",
+      "desc": "Ban malicious IPs at the system firewall"
+    },
+    "knock": {
+      "title": "Port Knocking",
+      "desc": "Open SSH and other ports only after a successful knock"
+    },
+    "stun": {
+      "title": "STUN Traversal",
+      "desc": "Reach services behind NAT1 without a public IP"
+    },
+    "mesh": {
+      "title": "Mesh VPN"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "Join a Tailscale / Headscale network"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "Join a NetBird network (cloud or self-hosted)"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "Join an EasyTier network (P2P first, self-hosted relays)"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "frpc / frps NAT traversal"
+    },
+    "cloudflared": {
+      "title": "Cloudflare Tunnel",
+      "desc": "Publish internal services without a public IP"
+    },
+    "web": {
+      "title": "Web Services",
+      "desc": "Reverse proxy, redirects and static sites"
+    },
+    "webtopology": {
+      "title": "Topology"
+    },
+    "webvisitors": {
+      "title": "Visitor audit"
+    },
+    "webpanels": {
+      "title": "Navigation panels"
+    },
+    "waf": {
+      "title": "WAF Firewall",
+      "desc": "Web application firewall based on OWASP CRS"
+    },
+    "ssl": {
+      "title": "SSL Certificates",
+      "desc": "Automatic ACME issuance and renewal"
+    },
+    "webusers": {
+      "title": "Auth users",
+      "desc": "Shared users and the OIDC identity provider of the Web service"
+    },
+    "storage": {
+      "title": "Storage Mounts",
+      "desc": "Mount local directories, remote WebDAV or SMB shares and manage files online"
+    },
+    "files": {
+      "title": "File Sharing"
+    },
+    "webdav": {
+      "title": "WebDAV Service",
+      "desc": "WebDAV file sharing service"
+    },
+    "ftp": {
+      "title": "FTP Service",
+      "desc": "FTP / FTPS file sharing service"
+    },
+    "smb": {
+      "title": "SMB Service",
+      "desc": "SMB file sharing service"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "Web file manager with previews and sharing"
+    },
+    "fileusers": {
+      "title": "File shared users",
+      "desc": "Users shared by WebDAV, FTP and SMB"
+    },
+    "wol": {
+      "title": "Wake-on-LAN",
+      "desc": "Wake up devices on your LAN remotely"
+    },
+    "terminal": {
+      "title": "Web Terminal",
+      "desc": "SSH and local shell in your browser"
+    },
+    "nettools": {
+      "title": "Network Diagnostics",
+      "desc": "Ping, traceroute, port probe, DNS and LAN scan"
+    },
+    "diagnostics": {
+      "title": "Diagnostics"
+    },
+    "selfcheck": {
+      "title": "Self-check"
+    },
+    "diagBundle": {
+      "title": "Diagnostics bundle"
+    },
+    "docker": {
+      "title": "Docker Management",
+      "desc": "Container management and image updates"
+    },
+    "cron": {
+      "title": "Scheduled Tasks",
+      "desc": "Run commands or HTTP requests on a schedule"
+    },
+    "notify": {
+      "title": "Notifications",
+      "desc": "Push events to Telegram, email, WeCom and more"
+    },
+    "ntfy": {
+      "title": "ntfy push server",
+      "desc": "Self-hosted ntfy, one-click install"
+    },
+    "perf": {
+      "title": "Performance",
+      "desc": "Performance trends and threshold alerts"
+    },
+    "logsHub": {
+      "title": "Logs"
+    },
+    "logs": {
+      "title": "System Logs"
+    },
+    "audit": {
+      "title": "Audit Log"
+    },
+    "history": {
+      "title": "Config History"
+    },
+    "apiTokens": {
+      "title": "API Tokens"
+    },
+    "apiDocs": {
+      "title": "API Docs"
+    },
+    "settings": {
+      "title": "Settings"
+    },
+    "about": {
+      "title": "About"
+    }
+  },
+  "tabs": {
+    "webSites": "Sites",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "Shared users"
+  }
+}

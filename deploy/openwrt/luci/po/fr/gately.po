@@ -1,0 +1,99 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: fr\n"
+
+msgid "Admin interface"
+msgstr "Interface d'administration"
+
+msgid "Admin port"
+msgstr "Port de l'interface d'administration"
+
+msgid "Configuration directory"
+msgstr "Répertoire de configuration"
+
+msgid "Default account admin / gately.cn. If you forget the password, run gately reset-password on the router."
+msgstr "Compte par défaut admin / gately.cn. En cas d'oubli du mot de passe, exécutez gately reset-password sur le routeur."
+
+msgid "Disable start on boot"
+msgstr "Désactiver le démarrage automatique"
+
+msgid "Disabled"
+msgstr "Désactivé"
+
+msgid "Enable start on boot"
+msgstr "Activer le démarrage automatique"
+
+msgid "Enabled"
+msgstr "Activé"
+
+msgid "Failed to run the action: %s"
+msgstr "Échec de l'action : %s"
+
+msgid "Gately is an open-source network gateway: port forwarding, reverse proxy, DDNS, ACME certificates, WAF and more. Manage the service here and open the Gately admin interface for everything else."
+msgstr "Gately est une passerelle réseau open source : redirection de ports, proxy inverse, DDNS, certificats ACME, WAF et plus encore. Gérez le service ici et ouvrez l'interface d'administration de Gately pour tout le reste."
+
+msgid "Gately is not installed. Install the gately package first."
+msgstr "Gately n'est pas installé. Installez d'abord le paquet gately."
+
+msgid "LAN only is on in the Gately global settings, so only LAN addresses can open it"
+msgstr "L'option Réseau local uniquement est activée dans les paramètres globaux de Gately : seules les adresses du réseau local peuvent l'ouvrir"
+
+msgid "Leave empty to use the listen address in the Gately global settings (currently %s). When set, Gately listens on this port and keeps the host part of that address; listen address changes made in Gately are saved and take effect after this field is cleared."
+msgstr "Laissez vide pour utiliser l'adresse d'écoute des paramètres globaux de Gately (actuellement %s). Si renseigné, Gately écoute sur ce port en gardant la partie hôte de cette adresse ; les changements d'adresse d'écoute faits dans Gately sont enregistrés et s'appliquent une fois ce champ vidé."
+
+msgid "Memory"
+msgstr "Mémoire"
+
+msgid "Not running"
+msgstr "Arrêté"
+
+msgid "Only reachable from the router itself (listening on %s)"
+msgstr "Accessible uniquement depuis le routeur (écoute sur %s)"
+
+msgid "Open admin interface"
+msgstr "Ouvrir l'interface d'administration"
+
+msgid "Restart"
+msgstr "Redémarrer"
+
+msgid "Running (PID %d)"
+msgstr "En cours d'exécution (PID %d)"
+
+msgid "Running state"
+msgstr "État du service"
+
+msgid "Settings"
+msgstr "Paramètres"
+
+msgid "Start"
+msgstr "Démarrer"
+
+msgid "Start on boot"
+msgstr "Démarrage automatique"
+
+msgid "Status"
+msgstr "État"
+
+msgid "Stop"
+msgstr "Arrêter"
+
+msgid "This port is already used by the HTTPS listen address in the Gately global settings"
+msgstr "Ce port est déjà utilisé par l'adresse d'écoute HTTPS des paramètres globaux de Gately"
+
+msgid "Version"
+msgstr "Version"
+msgid "Security entrance"
+msgstr "Entrée de sécurité"
+
+msgid "Not set"
+msgstr "Non défini"
+
+msgid "Leave empty to use the safe path in the Gately global settings (currently %s). When set, Gately uses this entrance and the value is synced back to Gately."
+msgstr "Laissez vide pour utiliser l’entrée de sécurité des paramètres globaux de Gately (actuellement %s). Si vous la définissez, Gately utilise cette entrée et synchronise la valeur avec Gately."
+
+msgid "The security entry cannot start with /api or /assets and cannot contain spaces, ? or #"
+msgstr "L'entrée de sécurité ne peut pas commencer par /api ou /assets ni contenir d'espaces, de ? ou de #"
+
+msgid "The security entry needs at least 3 characters"
+msgstr "L'entrée de sécurité doit comporter au moins 3 caractères"

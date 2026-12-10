@@ -1,0 +1,29 @@
+{
+  "expandSidebar": "Expandir barra lateral",
+  "collapseSidebar": "Recolher barra lateral",
+  "openMenu": "Abrir menu",
+  "skipToContent": "Pular para o conteúdo",
+  "changePassword": "Alterar senha",
+  "systemSettings": "Configurações do sistema",
+  "logout": "Sair",
+  "logoutTitle": "Sair",
+  "logoutConfirm": "Tem certeza de que deseja sair?",
+  "logoutOk": "Sair",
+  "readonlyBadge": "Somente leitura",
+  "update": {
+    "available": "Gately {latest} disponível (atual {current})",
+    "securityAdvisories": "A versão atual {current} é afetada por problemas de segurança publicados ({count}). Atualize para {latest} o quanto antes",
+    "securityNoFix": "A versão atual {current} é afetada por problemas de segurança publicados ({count}). Ainda não há versão corrigida; veja as mitigações no aviso",
+    "securityReleases": "{versions} contêm correções de segurança que faltam na versão atual {current}. Atualize para {latest} o quanto antes",
+    "view": "Ver",
+    "snooze": "Lembrar amanhã",
+    "skip": "Ignorar esta versão"
+  },
+  "sponsor": {
+    "text": "O Gately é gratuito e de código aberto, desenvolvido por uma pessoa no tempo livre, e cada versão exige muitas horas. Se ele é útil para você, seu apoio ajuda o projeto a continuar.",
+    "go": "Apoiar",
+    "done": "Já apoiei",
+    "later": "Mais tarde",
+    "release": "Apoiar o desenvolvimento"
+  }
+}

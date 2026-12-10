@@ -1,0 +1,29 @@
+{
+  "expandSidebar": "展開側邊欄",
+  "collapseSidebar": "收合側邊欄",
+  "openMenu": "開啟選單",
+  "skipToContent": "跳到主要內容",
+  "changePassword": "變更密碼",
+  "systemSettings": "系統設定",
+  "logout": "登出",
+  "logoutTitle": "登出",
+  "logoutConfirm": "確定要登出目前帳號嗎？",
+  "logoutOk": "登出",
+  "readonlyBadge": "唯讀",
+  "update": {
+    "available": "發現新版本 {latest}（目前 {current}）",
+    "securityAdvisories": "目前版本 {current} 受已公開的安全問題影響（{count} 個），請盡快升級到 {latest}",
+    "securityNoFix": "目前版本 {current} 受已公開的安全問題影響（{count} 個），修正版本尚未發布，請查看公告中的緩解措施",
+    "securityReleases": "{versions} 包含安全修正，目前版本 {current} 尚未包含，請盡快升級到 {latest}",
+    "view": "查看",
+    "snooze": "明天再提醒",
+    "skip": "忽略此版本"
+  },
+  "sponsor": {
+    "text": "Gately 免費開源，由作者一人業餘開發維護，每個版本都要投入大量時間。如果它幫到了你，歡迎贊助支持它持續更新。",
+    "go": "去贊助",
+    "done": "我已贊助",
+    "later": "以後再說",
+    "release": "贊助開發"
+  }
+}

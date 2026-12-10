@@ -1,0 +1,34 @@
+{
+  "title": "Utilisateurs partagés",
+  "cardDesc": "Communs à WebDAV, FTP et SMB et gérés dans l’onglet Utilisateurs partagés de la page Partage de fichiers",
+  "usersDesc": "L’enregistrement s’applique à WebDAV, FTP et SMB en même temps",
+  "enable": "Autoriser les utilisateurs partagés",
+  "count": "{count} utilisateurs partagés",
+  "none": "Aucun utilisateur partagé pour l’instant",
+  "off": "Les utilisateurs partagés ne peuvent pas se connecter à ce service",
+  "manage": "Gérer les utilisateurs partagés",
+  "help": "Les utilisateurs partagés ont un mot de passe et des répertoires comme les utilisateurs locaux de chaque service et sont gérés en un seul endroit. Si un service a un utilisateur local du même nom, seul l’utilisateur local est vérifié dans ce service (sans tenir compte de la casse pour SMB). SMB exige des mots de passe en clair, les noms d’utilisateur et de répertoire ne peuvent pas contenir de caractères comme \" / \\ [ ] : ; {'|'} = , + * ? < >, et avec plusieurs répertoires chaque nom de répertoire est le nom de partage SMB.",
+  "loadError": "La configuration des utilisateurs partagés n'est pas valide et ils ne peuvent pas se connecter ; corrigez-la et enregistrez pour les rétablir : {error}",
+  "shadowed": "Même nom qu'un utilisateur local, l'utilisateur local est vérifié : {names}",
+  "issue": {
+    "name": "{name} : ce nom d'utilisateur ne peut pas être utilisé pour SMB",
+    "bcrypt": "{name} : le mot de passe est un hachage bcrypt ; SMB a besoin du mot de passe en clair, redéfinissez-le",
+    "share": "{name} : un nom de répertoire ne peut pas servir de nom de partage SMB ou est en double"
+  },
+  "page": {
+    "title": "Utilisateurs partagés de fichiers",
+    "desc": "Utilisateurs communs à WebDAV, FTP et SMB, gérés en un seul endroit"
+  },
+  "services": {
+    "title": "Services",
+    "desc": "L’autorisation des utilisateurs partagés se règle sur la page de chaque service",
+    "on": "Utilisateurs partagés autorisés",
+    "off": "Utilisateurs partagés non autorisés",
+    "disabled": "Service désactivé",
+    "none": "Les modules WebDAV, FTP et SMB sont tous désactivés"
+  },
+  "selfService": {
+    "title": "Changement de mot de passe en libre-service",
+    "help": "Une fois activé, les utilisateurs de fichiers partagés peuvent changer leur mot de passe sur {path} de n'importe quel site du service web avec authentification web, après avoir saisi le mot de passe actuel ; WebDAV, FTP et SMB utilisent aussitôt le nouveau mot de passe. Les mots de passe en clair restent en clair et les hachages bcrypt restent hachés"
+  }
+}

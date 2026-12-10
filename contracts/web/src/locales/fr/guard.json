@@ -1,0 +1,293 @@
+{
+  "title": "Prévention d'intrusion",
+  "desc": "Protection à la fail2ban : repère les IP malveillantes grâce aux règles de journaux, aux ports pièges et à la détection de scan, les bannit et synchronise les bannissements avec le pare-feu du système (nftables / iptables + ipset)",
+  "savedApplied": "Enregistré et appliqué",
+  "banTime": "Durée du bannissement",
+  "banTimeDefaultValue": "Par défaut ({d})",
+  "tabs": {
+    "bans": "Bannissements ({count})",
+    "jails": "Règles de journaux",
+    "scan": "Ports pièges et scans",
+    "settings": "Paramètres"
+  },
+  "unit": {
+    "seconds": "{n} s",
+    "minutes": "{n} min",
+    "hours": "{n} h",
+    "days": "{n} j"
+  },
+  "fw": {
+    "title": "Pare-feu du système",
+    "viewRules": "Voir les règles",
+    "rulesTitle": "Règles écrites par Gately dans nftables (table inet gately)",
+    "rulesTitleIpt": "Règles écrites par Gately dans iptables (chaînes GATELY_* de la table mangle et ensembles ipset)",
+    "active": "Actif",
+    "inactive": "Inactif",
+    "unavailable": "Indisponible",
+    "disabled": "Désactivé",
+    "activeBans": "Bannies",
+    "dropped": "Paquets rejetés",
+    "trapHits": "Déclenchements de ports pièges",
+    "scanHits": "Scans détectés",
+    "disabledTitle": "La synchronisation du pare-feu est désactivée",
+    "disabledHint": "Les bannissements ne s'appliquent qu'aux services de Gately (redirection de ports, service web, STUN, WebDAV, FTP, SMB et console d'administration). Gately écoute lui-même sur les ports pièges et la détection de scan est indisponible. Activez-la dans Paramètres.",
+    "reasonOS": "Ce système n'a pas nftables",
+    "hintOS": "La synchronisation du pare-feu ne fonctionne que sous Linux. Les bannissements s'appliquent toujours aux services de Gately, Gately écoute lui-même sur les ports pièges et la détection de scan est indisponible.",
+    "reasonUnsupported": "Le noyau du système ne prend pas en charge nftables",
+    "hintUnsupported": "Le noyau n'a pas nf_tables activé (Synology DSM, par exemple) et aucun iptables (legacy) ni ipset utilisable n'a été trouvé : les nouvelles tentatives sont arrêtées. Avec Docker, passez à la dernière image (elle inclut iptables-legacy et ipset) ; pour une installation directe, installez ipset et iptables (variante legacy), puis enregistrez une fois dans Réglages. En attendant, les blocages s'appliquent aux services de Gately (redirection de ports, service web, STUN, WebDAV, FTP, SMB et console d'administration), les ports pièges sont servis par Gately et la détection de scan de ports est indisponible.",
+    "reasonMissing": "Commande nft introuvable",
+    "hintMissing": "Installez nftables (Debian / Ubuntu : apt install nftables ; OpenWrt 22.03 et versions ultérieures l'incluent). Enregistrez ensuite les paramètres une fois.",
+    "hintMissingDocker": "Cette image ne contient pas nft. Passez à la dernière image.",
+    "reasonPermission": "Pas l'autorisation de modifier le pare-feu",
+    "hintPermission": "Écrire dans nftables nécessite root ou CAP_NET_ADMIN. Pour un service systemd, ajoutez AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE dans [Service].",
+    "hintPermissionDocker": "Ajoutez cap_add: [NET_ADMIN] dans docker-compose.yml, utilisez network_mode: host puis recréez le conteneur.",
+    "reasonError": "Échec de l'écriture des règles du pare-feu",
+    "hintError": "Il manque peut-être des modules nftables au noyau (nf_tables, nft_set_hash, etc.) ou nft est trop ancien (0.9.0 ou plus récent requis). Détails ci-dessous."
+  },
+  "ban": {
+    "add": "Bannir manuellement",
+    "submit": "Bannir",
+    "added": "Banni",
+    "removed": "{key} a été débanni",
+    "search": "Rechercher une adresse, une source ou un motif",
+    "empty": "Aucune IP n'est bannie",
+    "address": "IP / réseau",
+    "source": "Source",
+    "reason": "Motif",
+    "reasonPlaceholder": "Facultatif, par ex. trafic suspect",
+    "count": "Fois",
+    "created": "Banni le",
+    "until": "Restant",
+    "permanent": "Permanent",
+    "unban": "Débannir",
+    "remainDays": "{d} j {h} h",
+    "remainHours": "{h} h {m} min",
+    "remainMinutes": "{m} min",
+    "sourceManual": "Manuel",
+    "sourceWeb": "Échecs d'authentification web",
+    "sourceTrap": "Port piège",
+    "sourceScan": "Scan de ports",
+    "sourceJailDeleted": "Règle supprimée"
+  },
+  "source": {
+    "file": "Fichier journal",
+    "journal": "Journal systemd",
+    "command": "Sortie de commande",
+    "docker": "Conteneur Docker",
+    "event": "Événement Gately",
+    "web": "Sondage de chemins web",
+    "tls": "Échecs de handshake TLS"
+  },
+  "target": {
+    "file": "Chemin du fichier",
+    "journal": "Unité de service",
+    "command": "Commande",
+    "docker": "Conteneur",
+    "event": "Événement",
+    "web": "Écouteurs",
+    "tls": "Écouteurs"
+  },
+  "event": {
+    "authFailed": "Échec de connexion à la console",
+    "wafBlocked": "Requête bloquée par le WAF",
+    "knockFailed": "Frappe de port knocking rejetée",
+    "fileAuthFailed": "Échec de connexion au service de fichiers"
+  },
+  "sourceHelp": {
+    "file": "Lit les nouvelles lignes du fichier et passe au nouveau fichier après une rotation. Un chemin par ligne.",
+    "fileDocker": "Gately tourne dans un conteneur et ne peut lire que les fichiers montés dedans. Par exemple, montez /var/log de l'hôte en lecture seule sur /var/log/host dans le conteneur et indiquez /var/log/host/auth.log.",
+    "journal": "Lit le journal du service avec journalctl. Une unité par ligne, par ex. ssh.service.",
+    "journalMissing": "journalctl est introuvable (dans un conteneur ou sur un système sans systemd), cette source est donc indisponible.",
+    "command": "Exécute une commande qui affiche des journaux en continu et lit sa sortie, par ex. logread -f sur OpenWrt. La commande est relancée si elle s'arrête.",
+    "docker": "Lit le journal du conteneur. Le module Docker doit pouvoir joindre Docker.",
+    "event": "Compte les événements de Gately qui contiennent l'IP source. Aucun filtre n'est nécessaire.",
+    "web": "Compte les requêtes traitées par le service web par écouteur, chemin et code d’état, sans lire de journal. Quel que soit l’écouteur déclencheur, le bannissement s’applique à tous les sites et au pare-feu du système.",
+    "tls": "Compte les échecs de handshake TLS sur les écouteurs HTTPS du service Web par type d'échec, écouteur et nombre de fois. Les sondes qui coupent pendant le handshake n'envoient jamais de requête HTTP : la détection par chemin ne les voit pas. Le bannissement s'applique à tous les sites et au pare-feu du système."
+  },
+  "jail": {
+    "intro": "Repère les échecs dans les journaux. Une IP qui atteint le nombre d'échecs dans la fenêtre de temps est bannie.",
+    "add": "Ajouter une règle",
+    "edit": "Modifier la règle",
+    "fromPreset": "Depuis un modèle",
+    "empty": "Aucune règle pour l'instant. Ajoutez des services courants comme SSH, Nginx ou Vaultwarden depuis un modèle.",
+    "deleteConfirm": "Supprimer cette règle ? Les bannissements existants restent jusqu'à leur expiration.",
+    "source": "Source de journaux",
+    "filter": "Filtres",
+    "filterHelp": "Expressions régulières Go, une par ligne. <HOST> représente l'IP source (IPv4 et IPv6). Chaque ligne correspondant à un filtre compte pour un échec.",
+    "filterEventPlaceholder": "Facultatif",
+    "ignore": "Exclusions",
+    "ignoreHelp": "Expressions régulières facultatives, une par ligne. Les lignes correspondantes ne sont pas comptées.",
+    "condition": "Déclencheur",
+    "conditionValue": "{count} fois en {window}",
+    "within": "de fenêtre,",
+    "timesThenBan": "échecs puis bannissement",
+    "banTime": "Durée du bannissement",
+    "matches": "Correspondances",
+    "bans": "Bannissements",
+    "bansValue": "{total} au total, {active} actifs",
+    "statusRunning": "En cours",
+    "statusOff": "Désactivée",
+    "statusError": "Erreur",
+    "testTitle": "Test",
+    "testLines": "Lignes d'exemple",
+    "testPlaceholder": "Collez quelques lignes de journal pour vérifier que les filtres extraient l'IP",
+    "testSummary": "{matched} lignes sur {total} correspondent",
+    "testNoMatch": "Aucune correspondance",
+    "testIgnored": "{host} (liste blanche)",
+    "allListeners": "Tous les écouteurs",
+    "listenersHelp": "Laissez vide pour tous les écouteurs. Quel que soit l’écouteur déclencheur, le bannissement s’applique à tous les sites et au pare-feu du système.",
+    "webPreset": "Modèle",
+    "webPresetNone": "Aucun modèle",
+    "paths": "Chemins",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "Un par ligne ; vide pour tous les chemins. * correspond à n’importe quels caractères (y compris /), le chemin entier doit correspondre, sans tenir compte de la casse. Par exemple */.env correspond à /.env et /api/.env. Les lignes commençant par ~ sont des expressions régulières Go.",
+    "ignorePaths": "Chemins exclus",
+    "ignorePathsHelp": "Facultatif, même syntaxe que Chemins. Les requêtes correspondantes ne sont pas comptées.",
+    "anyStatus": "Tout code d’état",
+    "anyStatusHelp": "Désactivé, seuls 404 et 444 (contenu inexistant ou connexion fermée) sont comptés, pour ne pas bannir par erreur les visiteurs normaux ni les utilisateurs partageant une IP de sortie. Les utilisateurs normaux ne visitent jamais les chemins leurres, on peut donc l’activer pour eux : les applications monopage renvoient 200 pour n’importe quel chemin.",
+    "unknownHost": "Domaines inconnus uniquement",
+    "unknownHostHelp": "Ne compte que les requêtes dont le domaine ne correspond à aucun site, c’est-à-dire traitées par le site par défaut ou répondues par 404.",
+    "withinWeb": "de fenêtre,",
+    "webCount": "Comptage",
+    "scopeNotFound": "404 et 444",
+    "scopeAnyStatus": "Tout code d’état",
+    "scopeUnknownHost": "domaines inconnus uniquement",
+    "allPaths": "Tous les chemins",
+    "morePaths": "{n} de plus",
+    "testPaths": "Chemins de requête",
+    "testPathsPlaceholder": "Un chemin par ligne, comme /.env. Seules les règles de chemin sont testées",
+    "testHit": "Correspond",
+    "tlsKinds": "Types d'échec",
+    "tlsKindsHelp": "Cochez les types d'échec à compter, au moins un. Les préconnexions du navigateur et les changements de réseau mobile provoquent aussi des « coupures en plein handshake » : prévoyez un nombre généreux.",
+    "withinTls": "échecs de handshake en",
+    "testReasons": "Motifs d'échec",
+    "testReasonsPlaceholder": "Un motif d'échec de handshake par ligne, par ex. EOF ou tls: first record does not look like a TLS handshake ; seul le type est testé"
+  },
+  "trap": {
+    "title": "Ports pièges",
+    "help": "Place des pièges sur les ports que cet hôte n'utilise pas. Toute source qui s'y connecte est bannie. Les utilisateurs normaux n'y accèdent jamais, ce qui arrête bien les scans de masse. Les ports en écoute sont exclus automatiquement.",
+    "ports": "Ports",
+    "portsHelp": "Séparés par des virgules, plages acceptées, par ex. 23,3389,5900-5910. Les adresses du LAN et de la liste blanche ne les déclenchent pas.",
+    "effective": "Ports actifs : {ports}",
+    "userspace": "Pare-feu inactif, Gately écoute sur : {ports} (ne détecte que les scans qui terminent la connexion)",
+    "skipped": "Ces ports sont utilisés et ont été exclus : {ports}"
+  },
+  "scan": {
+    "title": "Détection de scan de ports",
+    "help": "Compte combien de fois chaque source se connecte à des ports fermés de cet hôte et la bannit au-delà du seuil par minute. Seules les nouvelles connexions vers cet hôte comptent ; le trafic redirigé vers des conteneurs ou des appareils du LAN n'est pas compté.",
+    "needFirewall": "Les ports pièges côté noyau et la détection de scan nécessitent une synchronisation du pare-feu active. Voir l'état ci-dessus.",
+    "needRedirect": "Le noyau ne peut pas rediriger les connexions vers Gately pour confirmer la poignée de main (nftables exige Linux 5.2 ou plus, iptables la cible REDIRECT de la table nat) : Gately écoute lui-même sur les ports leurres et la détection de scans est indisponible.",
+    "handshakeHelp": "Une connexion ne compte qu'une fois la poignée de main TCP terminée : des SYN à adresse source usurpée ne peuvent faire bannir personne. Les scans qui n'envoient que des SYN sans terminer la poignée de main (comme masscan) voient les ports ouverts, mais ne sont pas bannis.",
+    "threshold": "Seuil",
+    "perMinute": "par minute",
+    "thresholdHelp": "Une source est bannie si elle se connecte à des ports fermés plus souvent que ce nombre par minute. Un client normal réessaie un port fermé environ 5 fois par minute ; gardez 10 ou plus.",
+    "exclude": "Ports ouverts supplémentaires",
+    "excludeHelp": "{count} ports sont en écoute et comptent automatiquement comme ouverts. Ajoutez ici les ports utilisés par d'autres programmes via des règles de pare-feu.",
+    "ipv6Strict": "Mode strict IPv6",
+    "ipv6StrictHelp": "Une fois activé, les sources IPv6 ne peuvent se connecter qu'aux ports ouverts (ports en écoute plus les ports ouverts supplémentaires ci-dessus) ; la première connexion à un autre port entraîne un bannissement, sans seuil. IPv4 utilise toujours le seuil. Le bannissement s'applique à tout le /64 : les autres appareils du même /64 sont bannis aussi ; les adresses de la liste blanche sont épargnées. Un port qui commence à écouter est considéré ouvert après environ 10 secondes, et le mode prend effet environ 15 secondes après l'activation ou un redémarrage. Les ports utilisés par d'autres programmes via des règles de pare-feu doivent d'abord être ajoutés aux ports ouverts supplémentaires, sinon les visiteurs seront bannis. TCP uniquement. Avec le service FTP, définissez une plage de ports passifs ; toute la plage compte automatiquement comme ouverte."
+  },
+  "settings": {
+    "firewall": "Synchroniser avec le pare-feu",
+    "firewallHelp": "Crée la table inet gately dans nftables et rejette dans le noyau tout le trafic venant des adresses bannies, y compris celui redirigé vers des conteneurs Docker et des appareils du LAN. Les réponses aux connexions que cet hôte ouvre vers ces adresses (DNS, miroirs de paquets, etc.) passent toujours. Les règles sont supprimées quand l'option est désactivée ou que Gately s'arrête. Si le noyau n'a pas nf_tables (Synology DSM, par exemple), la table mangle d'iptables (legacy) et des ensembles ipset sont utilisés à la place, avec le même effet.",
+    "firewallUnsupported": "Le noyau du système ne prend pas en charge nftables : l'activer n'a aucun effet, vous pouvez le désactiver.",
+    "banSeconds": "Durée par défaut",
+    "increment": "Bannissements progressifs",
+    "incrementHelp": "Si une adresse est de nouveau bannie dans les 30 jours, la durée double à chaque fois.",
+    "maxBanSeconds": "Durée maximale",
+    "whitelist": "Liste blanche",
+    "ignorePrivate": "Ignorer les adresses du LAN",
+    "ignorePrivateHelp": "Les adresses de bouclage, privées, 100.64.0.0/10 (NAT d'opérateur et Tailscale), lien-local et les réseaux IPv6 /64 des interfaces de cet hôte ne sont jamais bannies automatiquement, et les ports pièges et la détection de scan les ignorent.",
+    "ignoreList": "Adresses autorisées",
+    "ignoreListHelp": "Une IP ou un réseau CIDR par ligne. Jamais bannies automatiquement ; les bannissements manuels ignorent la liste blanche."
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH (fichier journal)",
+      "desc": "Lit /var/log/auth.log (/var/log/secure sur les systèmes type RHEL)"
+    },
+    "sshd-journal": {
+      "name": "SSH (journal systemd)",
+      "desc": "Lit le journal de ssh.service / sshd.service"
+    },
+    "dropbear": {
+      "name": "Dropbear (OpenWrt)",
+      "desc": "Lit les échecs de connexion SSH d'OpenWrt via logread -f"
+    },
+    "nginx-http-auth": {
+      "name": "Authentification basique Nginx",
+      "desc": "Identifiants ou mots de passe erronés dans error.log"
+    },
+    "nginx-botsearch": {
+      "name": "Scans de robots sur Nginx",
+      "desc": "Requêtes dans access.log qui sondent wp-login, .env, phpMyAdmin et chemins similaires"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "Échecs de connexion et de double authentification du conteneur vaultwarden"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "Échecs de connexion du conteneur homeassistant (journalisation http requise)"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "Échecs de connexion web de pvedaemon"
+    },
+    "gately-admin": {
+      "name": "Connexion à Gately",
+      "desc": "Échecs de connexion à la console (mot de passe, code de double authentification, clé d'accès)"
+    },
+    "gately-waf": {
+      "name": "Blocages du WAF",
+      "desc": "Sources bloquées à plusieurs reprises par le WAF. Ne l'utilisez pas pour des sites derrière un CDN qui transmet l'IP réelle dans un en-tête, sinon ce sont les nœuds du CDN qui seront bannis"
+    },
+    "gately-knock": {
+      "name": "Échecs de port knocking",
+      "desc": "Sources qui envoient à répétition des paquets de frappe dont l'authentification échoue, rejoués ou demandant des ports non autorisés (une même source compte au plus une fois toutes les 5 secondes)"
+    },
+    "gately-files": {
+      "name": "Échecs de connexion aux services de fichiers",
+      "desc": "Sources dont les connexions WebDAV, FTP ou SMB échouent ou sont refusées après trop d'échecs (une même source compte au plus une fois toutes les 5 secondes)"
+    },
+    "web-decoy": {
+      "name": "Chemins leurres web",
+      "desc": "Bannit dès la première requête vers des chemins prisés des scanners, comme /.env, /.git ou wp-login.php, quel que soit le code d’état. Si un site exécute réellement WordPress, phpMyAdmin ou autre, supprimez d’abord les lignes correspondantes"
+    },
+    "web-unknown-host": {
+      "name": "Scans de domaines inconnus",
+      "desc": "Bannit après 5 requêtes en 1 minute par IP ou par un domaine sans site (traitées par le site par défaut ou répondues par 404)"
+    },
+    "web-404": {
+      "name": "Sondage web 404",
+      "desc": "Bannit après 10 requêtes vers des chemins inexistants (404 ou 444) en 1 minute ; les chemins courants comme favicon et robots.txt sont exclus"
+    },
+    "tls-probe": {
+      "name": "Handshake TLS anormal",
+      "desc": "Les sources qui envoient du HTTP en clair, une version de protocole trop ancienne ou des paramètres non négociables sont bannies après 5 fois en 1 minute. Un navigateur normal n'en provoque jamais"
+    },
+    "tls-abort": {
+      "name": "Handshake TLS interrompu",
+      "desc": "Les handshakes coupés, réinitialisés ou expirés sont bannis après 20 fois en 1 minute. Les préconnexions du navigateur et les réseaux instables en provoquent aussi : ne baissez pas le nombre"
+    }
+  },
+  "tlsKind": {
+    "eof": "Coupure en plein handshake (EOF)",
+    "reset": "Connexion réinitialisée",
+    "timeout": "Délai de handshake dépassé",
+    "protocol": "Pas du TLS / erreur de protocole",
+    "negotiation": "Paramètres non négociables",
+    "nocert": "Domaine inconnu (sans certificat)",
+    "alert": "Client interrompu (alerte TLS)",
+    "other": "Autre"
+  },
+  "tlsKindHelp": {
+    "eof": "Le pair se connecte puis ferme, ou coupe en plein handshake. Fréquent dans les scans de ports ; les préconnexions du navigateur aussi.",
+    "reset": "Le pair a réinitialisé la connexion (connection reset, broken pipe).",
+    "timeout": "Le pair se connecte mais ne termine jamais le handshake.",
+    "protocol": "Le pair envoie du HTTP en clair, du SSLv2, du charabia ou une version de protocole trop ancienne. Un navigateur normal ne le fait jamais.",
+    "negotiation": "Aucune suite de chiffrement, échange de clés, courbe ou protocole d'application en commun.",
+    "nocert": "Le domaine demandé n'appartient à aucun site (pas de certificat). Un site dont le domaine est renseigné mais sans certificat est un problème de configuration et n'est pas compté.",
+    "alert": "Le pair interrompt avec une alerte TLS, par ex. il ne fait pas confiance au certificat. Souvent sa propre configuration ; déconseillé pour bannir.",
+    "other": "Échecs qui ne correspondent à aucun type ci-dessus."
+  }
+}

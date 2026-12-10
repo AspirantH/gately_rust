@@ -1,0 +1,13 @@
+{
+  "title": "Nur-Lese-Konten",
+  "desc": "Legen Sie Konten an, die Status, Protokolle und Konfiguration einsehen, aber nichts ändern, keine Backups herunterladen und keine Geheimnisse lesen können. Praktisch für Familie oder Kollegen. Nur-Lese-Konten haben keine Zwei-Faktor-Authentifizierung, vergeben Sie daher eigene Passwörter.",
+  "count": "{count} Konten",
+  "username": "Benutzername",
+  "role": "Rolle",
+  "readonly": "Nur lesen",
+  "password": "Passwort",
+  "add": "Nur-Lese-Konto hinzufügen",
+  "resetPassword": "Passwort zurücksetzen",
+  "resetPrompt": "Neues Passwort für {name} (mindestens 8 Zeichen). Bestehende Sitzungen dieses Kontos werden abgemeldet.",
+  "deleteConfirm": "Konto „{name}“ löschen? Seine Sitzungen werden sofort abgemeldet."
+}

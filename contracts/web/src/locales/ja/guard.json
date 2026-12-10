@@ -1,0 +1,293 @@
+{
+  "title": "侵入防御",
+  "desc": "fail2ban のような保護機能：ログルール、おとりポート、ポートスキャン検出で悪意のある IP を見つけて自動でブロックし、システムファイアウォール（nftables / iptables + ipset）に同期します",
+  "savedApplied": "保存して適用しました",
+  "banTime": "ブロック期間",
+  "banTimeDefaultValue": "既定（{d}）",
+  "tabs": {
+    "bans": "ブロック一覧（{count}）",
+    "jails": "ログルール",
+    "scan": "おとりポートとスキャン検出",
+    "settings": "設定"
+  },
+  "unit": {
+    "seconds": "{n} 秒",
+    "minutes": "{n} 分",
+    "hours": "{n} 時間",
+    "days": "{n} 日"
+  },
+  "fw": {
+    "title": "システムファイアウォール",
+    "viewRules": "ルールを表示",
+    "rulesTitle": "Gately が nftables に書き込んだルール（テーブル inet gately）",
+    "rulesTitleIpt": "Gately が iptables に書き込んだルール（mangle テーブルの GATELY_* チェーンと ipset セット）",
+    "active": "有効",
+    "inactive": "無効",
+    "unavailable": "利用不可",
+    "disabled": "オフ",
+    "activeBans": "ブロック中",
+    "dropped": "破棄したパケット",
+    "trapHits": "おとりポートの検出",
+    "scanHits": "スキャンの検出",
+    "disabledTitle": "ファイアウォール同期がオフです",
+    "disabledHint": "ブロックは Gately 自身のサービス（ポート転送、Web サービス、STUN、WebDAV、FTP、SMB、管理画面）にだけ適用され、おとりポートは Gately が待ち受け、ポートスキャン検出は利用できません。「設定」でオンにできます。",
+    "reasonOS": "このシステムには nftables がありません",
+    "hintOS": "ファイアウォール同期は Linux のみ対応です。ブロックは Gately 自身のサービスには適用され、おとりポートは Gately が待ち受け、ポートスキャン検出は利用できません。",
+    "reasonUnsupported": "システムのカーネルが nftables に対応していません",
+    "hintUnsupported": "カーネルで nf_tables が有効になっておらず（Synology DSM など）、使える iptables（legacy）と ipset も見つからないため、再試行を停止しました。Docker の場合は最新のイメージに更新してください（iptables-legacy と ipset を同梱）。直接インストールの場合は ipset と iptables（legacy 版）を入れてから「設定」で一度保存してください。それまでブロックは Gately 自身のサービス（ポート転送、Web サービス、STUN、WebDAV、FTP、SMB、管理画面）に適用され、おとりポートは Gately が待ち受け、ポートスキャン検出は利用できません。",
+    "reasonMissing": "nft コマンドが見つかりません",
+    "hintMissing": "nftables をインストールしてください（Debian / Ubuntu：apt install nftables、OpenWrt 22.03 以降は標準搭載）。インストール後に「設定」で一度保存すると有効になります。",
+    "hintMissingDocker": "このイメージには nft が含まれていません。最新のイメージに更新してください。",
+    "reasonPermission": "ファイアウォールを変更する権限がありません",
+    "hintPermission": "nftables への書き込みには root または CAP_NET_ADMIN が必要です。systemd サービスでは [Service] に AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE を追加してください。",
+    "hintPermissionDocker": "docker-compose.yml に cap_add: [NET_ADMIN] を追加し、network_mode: host を使ってコンテナを再作成してください。",
+    "reasonError": "ファイアウォールルールの書き込みに失敗しました",
+    "hintError": "カーネルに nftables 関連モジュール（nf_tables、nft_set_hash など）がないか、nft が古すぎる可能性があります（0.9.0 以上が必要）。詳細は以下のとおりです。"
+  },
+  "ban": {
+    "add": "手動でブロック",
+    "submit": "ブロック",
+    "added": "ブロックしました",
+    "removed": "{key} のブロックを解除しました",
+    "search": "アドレス、ソース、理由で検索",
+    "empty": "ブロック中の IP はありません",
+    "address": "IP / ネットワーク",
+    "source": "ソース",
+    "reason": "理由",
+    "reasonPlaceholder": "任意。例：不審なアクセス",
+    "count": "回数",
+    "created": "ブロック日時",
+    "until": "残り",
+    "permanent": "永久",
+    "unban": "解除",
+    "remainDays": "{d} 日 {h} 時間",
+    "remainHours": "{h} 時間 {m} 分",
+    "remainMinutes": "{m} 分",
+    "sourceManual": "手動",
+    "sourceWeb": "Web 認証失敗",
+    "sourceTrap": "おとりポート",
+    "sourceScan": "ポートスキャン",
+    "sourceJailDeleted": "削除済みのルール"
+  },
+  "source": {
+    "file": "ログファイル",
+    "journal": "systemd ジャーナル",
+    "command": "コマンド出力",
+    "docker": "Docker コンテナ",
+    "event": "Gately イベント",
+    "web": "Web パス探索",
+    "tls": "TLS ハンドシェイク失敗"
+  },
+  "target": {
+    "file": "ファイルパス",
+    "journal": "サービスユニット",
+    "command": "コマンド",
+    "docker": "コンテナ名",
+    "event": "イベント",
+    "web": "リスナー",
+    "tls": "リスナー"
+  },
+  "event": {
+    "authFailed": "管理画面のログイン失敗",
+    "wafBlocked": "WAF によるリクエストのブロック",
+    "knockFailed": "ポートノックの拒否",
+    "fileAuthFailed": "ファイルサービスのサインイン失敗"
+  },
+  "sourceHelp": {
+    "file": "ファイルに追加された内容を読み続け、ローテーション後は新しいファイルに自動で切り替えます。1 行に 1 パス。",
+    "fileDocker": "Gately はコンテナ内で動作しているため、コンテナにマウントされたファイルしか読めません。例えばホストの /var/log をコンテナ内の /var/log/host に読み取り専用でマウントし、/var/log/host/auth.log と入力します。",
+    "journal": "journalctl で指定したサービスのログを読み取ります。1 行に 1 ユニット（例：ssh.service）。",
+    "journalMissing": "journalctl が見つかりません（コンテナ内または systemd を使わないシステム）。このソースは利用できません。",
+    "command": "ログを出力し続けるコマンドを実行してその出力を読み取ります（例：OpenWrt の logread -f）。コマンドが終了すると自動で再起動します。",
+    "docker": "指定したコンテナのログを読み取ります。Docker 管理モジュールが Docker に接続できる必要があります。",
+    "event": "送信元 IP を含む Gately 自身のイベントを集計します。フィルターは不要です。",
+    "web": "Web サービスが処理したリクエストをリスナー、パス、ステータスコードで数えます。ログの読み取りは不要です。どのリスナーで発動しても、ブロックはすべてのサイトとシステムファイアウォールに適用されます。",
+    "tls": "Web サービスの HTTPS リスナーでの TLS ハンドシェイク失敗を、失敗の種類・リスナー・回数でカウントして遮断します。ハンドシェイク中に切断するプローブは HTTP リクエストを送らないため、パスの探査では検出できません。遮断は全サイトとシステムファイアウォールに適用されます。"
+  },
+  "jail": {
+    "intro": "ログから失敗記録を見つけ、集計期間内に回数に達した IP をブロックします。",
+    "add": "ルールを追加",
+    "edit": "ルールを編集",
+    "fromPreset": "テンプレートから追加",
+    "empty": "ルールはまだありません。SSH、Nginx、Vaultwarden などのよく使われるサービスをテンプレートから追加できます。",
+    "deleteConfirm": "このルールを削除しますか？既存のブロックは期限まで残ります。",
+    "source": "ログソース",
+    "filter": "フィルター",
+    "filterHelp": "Go の正規表現を 1 行に 1 つ。<HOST> は送信元 IP（IPv4 と IPv6）を表します。いずれかに一致すると失敗 1 回として数えます。",
+    "filterEventPlaceholder": "空欄でも可",
+    "ignore": "除外",
+    "ignoreHelp": "任意。正規表現を 1 行に 1 つ。一致した行は数えません。",
+    "condition": "発動条件",
+    "conditionValue": "{window} 以内に {count} 回",
+    "within": "以内に",
+    "timesThenBan": "回失敗でブロック",
+    "banTime": "ブロック期間",
+    "matches": "一致回数",
+    "bans": "ブロック",
+    "bansValue": "累計 {total}、現在 {active}",
+    "statusRunning": "実行中",
+    "statusOff": "無効",
+    "statusError": "異常",
+    "testTitle": "テスト",
+    "testLines": "ログのサンプル",
+    "testPlaceholder": "ログを数行貼り付けて、フィルターで IP を取り出せるか確認します",
+    "testSummary": "{total} 行中 {matched} 行が一致",
+    "testNoMatch": "一致なし",
+    "testIgnored": "{host}（ホワイトリスト）",
+    "allListeners": "すべてのリスナー",
+    "listenersHelp": "空欄ですべてのリスナー。どのリスナーで発動しても、ブロックはすべてのサイトとシステムファイアウォールに適用されます。",
+    "webPreset": "テンプレート",
+    "webPresetNone": "テンプレートを使わない",
+    "paths": "パスルール",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "1 行に 1 つ。空欄ですべてのパス。* は / を含む任意の文字に一致し、パス全体で照合、大文字小文字は区別しません。例えば */.env は /.env と /api/.env に一致します。~ で始まる行は Go の正規表現です。",
+    "ignorePaths": "除外パス",
+    "ignorePathsHelp": "任意。書き方はパスルールと同じで、一致したリクエストは数えません。",
+    "anyStatus": "任意のステータスコード",
+    "anyStatusHelp": "オフのときは 404 と 444（存在しない内容へのアクセスまたは切断）だけを数えるため、通常の利用者や出口 IP を共有する利用者を誤ってブロックしません。おとりパスは通常の利用者がアクセスしないのでオンにできます。シングルページアプリはどのパスにも 200 を返すためです。",
+    "unknownHost": "未知ドメインのみ",
+    "unknownHostHelp": "ドメインがどのサイトにも一致しないリクエスト、つまり既定サイトが処理するか 404 を返すリクエストだけを数えます。",
+    "withinWeb": "以内に",
+    "webCount": "集計対象",
+    "scopeNotFound": "404 と 444",
+    "scopeAnyStatus": "任意のステータスコード",
+    "scopeUnknownHost": "未知ドメインのみ",
+    "allPaths": "すべてのパス",
+    "morePaths": "ほか {n} 件",
+    "testPaths": "リクエストパス",
+    "testPathsPlaceholder": "1 行に 1 つのパス（例: /.env）。パスルールだけをテストします",
+    "testHit": "一致",
+    "tlsKinds": "失敗の種類",
+    "tlsKindsHelp": "カウントする失敗の種類を 1 つ以上選びます。ブラウザの先行接続やモバイル回線の切り替えでも「ハンドシェイク途中の切断」が発生するため、回数は余裕を持たせてください。",
+    "withinTls": "以内にハンドシェイク失敗",
+    "testReasons": "失敗の理由",
+    "testReasonsPlaceholder": "1 行に 1 つのハンドシェイク失敗理由（例: EOF、tls: first record does not look like a TLS handshake）。種類のみテストします"
+  },
+  "trap": {
+    "title": "おとりポート",
+    "help": "このホストで使っていないポートにおとりを置き、接続してきた送信元をブロックします。通常のユーザーはこれらのポートにアクセスしないため、大量スキャンの遮断に向いています。待ち受け中のポートは自動で除外されます。",
+    "ports": "ポート",
+    "portsHelp": "カンマ区切り、範囲指定可（例：23,3389,5900-5910）。LAN とホワイトリストのアドレスでは発動しません。",
+    "effective": "有効なポート：{ports}",
+    "userspace": "ファイアウォールが無効のため Gately が待ち受け：{ports}（ハンドシェイクを完了するスキャンのみ検出）",
+    "skipped": "次のポートは使用中のため除外しました：{ports}"
+  },
+  "scan": {
+    "title": "ポートスキャン検出",
+    "help": "各送信元がこのホストの開いていないポートに接続した回数を数え、毎分のしきい値を超えるとブロックします。このホスト宛ての新しい接続だけを数え、コンテナや LAN 機器へ転送される通信は含みません。",
+    "needFirewall": "カーネル側のおとりポートとポートスキャン検出には、ファイアウォール同期が有効である必要があります。上の状態を確認してください。",
+    "needRedirect": "カーネルが接続を Gately へリダイレクトしてハンドシェイクを確認できません（nftables は Linux 5.2 以降、iptables は nat テーブルの REDIRECT ターゲットが必要）。おとりポートは Gately が直接待ち受け、ポートスキャン検出は使えません。",
+    "handshakeHelp": "TCP ハンドシェイクが完了した接続だけを数えるため、送信元を偽造した SYN で他人をブロックさせることはできません。SYN だけ送ってハンドシェイクを完了しないスキャン（masscan など）にはポートが開いて見えますが、ブロックはされません。",
+    "threshold": "しきい値",
+    "perMinute": "回 / 分",
+    "thresholdHelp": "同じ送信元が 1 分間に開いていないポートへこの回数を超えて接続するとブロックします。通常のクライアントが閉じたポートを再試行するのは毎分約 5 回なので、10 以上をおすすめします。",
+    "exclude": "追加の開放ポート",
+    "excludeHelp": "現在 {count} 個のポートが待ち受け中で、自動的に開放扱いになります。他のプログラムがファイアウォールルール経由で使うポートはここに追加してください。",
+    "ipv6Strict": "IPv6 厳格モード",
+    "ipv6StrictHelp": "有効にすると、IPv6 の送信元は開放ポート（待ち受け中のポートと上記の追加開放ポート）にしか接続できず、それ以外のポートへの最初の接続で遮断されます（しきい値のカウントは行いません）。IPv4 は引き続きしきい値で判定します。遮断は /64 単位で、同じ /64 内の他の端末も遮断されます。ホワイトリストのアドレスは対象外です。新たに待ち受けを始めたポートは約 10 秒後に開放扱いになり、有効化または再起動から約 15 秒後に動作を開始します。他のプログラムがファイアウォールルール経由で使うポートは、先に追加開放ポートへ登録してください。登録しないと、そのポートを使う訪問者が遮断されます。TCP のみ対象です。FTP サービスを使う場合はパッシブポート範囲を設定してください。範囲全体が自動的に開放ポートに含まれます。"
+  },
+  "settings": {
+    "firewall": "システムファイアウォールに同期",
+    "firewallHelp": "nftables に inet gately テーブルを作成し、ブロックしたアドレスから届く通信（Docker コンテナや LAN 機器への転送を含む）をすべてカーネルで破棄します。このホストからそれらのアドレスへ接続した通信（DNS、パッケージミラーなど）の応答は影響を受けません。オフにするか Gately を停止するとルールは削除されます。カーネルに nf_tables がない場合（Synology DSM など）は、iptables（legacy）の mangle テーブルと ipset セットを使い、同じ効果が得られます。",
+    "firewallUnsupported": "システムのカーネルが nftables に対応していないため、オンにしても効果はありません。オフにできます。",
+    "banSeconds": "既定のブロック期間",
+    "increment": "段階的ブロック",
+    "incrementHelp": "30 日以内に同じアドレスが再びブロックされると、回数に応じて期間が倍になります。",
+    "maxBanSeconds": "最長ブロック期間",
+    "whitelist": "ホワイトリスト",
+    "ignorePrivate": "LAN アドレスを無視",
+    "ignorePrivateHelp": "ループバック、プライベートアドレス、100.64.0.0/10（キャリアグレード NAT と Tailscale）、リンクローカルアドレス、このホストのインターフェースがある IPv6 /64 は自動でブロックされず、おとりポートとスキャン検出の対象にもなりません。",
+    "ignoreList": "ホワイトリストのアドレス",
+    "ignoreListHelp": "1 行に 1 つの IP または CIDR ネットワーク。自動ではブロックされません。手動ブロックはホワイトリストの影響を受けません。"
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH（ログファイル）",
+      "desc": "/var/log/auth.log を読み取り（RHEL 系は /var/log/secure）"
+    },
+    "sshd-journal": {
+      "name": "SSH（systemd ジャーナル）",
+      "desc": "ssh.service / sshd.service のログを読み取り"
+    },
+    "dropbear": {
+      "name": "Dropbear（OpenWrt）",
+      "desc": "logread -f で OpenWrt の SSH ログイン失敗を読み取り"
+    },
+    "nginx-http-auth": {
+      "name": "Nginx Basic 認証",
+      "desc": "error.log のユーザー名またはパスワードの誤り"
+    },
+    "nginx-botsearch": {
+      "name": "Nginx 不正スキャン",
+      "desc": "access.log 内の wp-login、.env、phpMyAdmin などを探るリクエスト"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "vaultwarden コンテナのログイン失敗と 2 段階認証の失敗"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "homeassistant コンテナのログイン失敗（http のログ出力が必要）"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "pvedaemon の Web ログイン失敗"
+    },
+    "gately-admin": {
+      "name": "Gately 管理画面のログイン",
+      "desc": "管理画面のログイン失敗（パスワード、2 段階認証、パスキー）"
+    },
+    "gately-waf": {
+      "name": "WAF ブロック",
+      "desc": "WAF に繰り返しブロックされた送信元。CDN 経由（実 IP をヘッダーで渡す方式）のサイトでは使わないでください。CDN のノードがブロックされます"
+    },
+    "gately-knock": {
+      "name": "ポートノックの失敗",
+      "desc": "認証に失敗した、リプレイされた、または許可されていないポートを要求するノックパケットを繰り返し送った送信元（同じ送信元は 5 秒ごとに最大 1 回カウント）"
+    },
+    "gately-files": {
+      "name": "ファイルサービスのサインイン失敗",
+      "desc": "WebDAV、FTP、SMB のサインインに失敗した、または失敗が多すぎて拒否された送信元（同じ送信元は 5 秒ごとに最大 1 回カウント）"
+    },
+    "web-decoy": {
+      "name": "Web おとりパス",
+      "desc": "/.env、/.git、wp-login.php などスキャナーがよく探すパスに 1 回アクセスした時点でブロックします。ステータスコードは問いません。サイト自体が WordPress や phpMyAdmin などの場合は該当行を先に削除してください"
+    },
+    "web-unknown-host": {
+      "name": "未知ドメインのスキャン",
+      "desc": "IP や未設定のドメインでのアクセス（既定サイトが処理するか 404 を返す）が 1 分以内に 5 回でブロック"
+    },
+    "web-404": {
+      "name": "Web 404 探索",
+      "desc": "存在しないパスへのアクセス（404 または 444）が 1 分以内に 10 回でブロック。favicon、robots.txt などのよくあるパスは除外済み"
+    },
+    "tls-probe": {
+      "name": "TLS 異常ハンドシェイク",
+      "desc": "平文 HTTP、古すぎるプロトコルバージョン、ネゴシエート不能なパラメータを送る送信元を 1 分間に 5 回で遮断します。通常のブラウザでは発生しません"
+    },
+    "tls-abort": {
+      "name": "TLS ハンドシェイク中断",
+      "desc": "ハンドシェイクの切断・リセット・タイムアウトを 1 分間に 20 回で遮断します。ブラウザの先行接続や不安定な回線でも発生するため、回数を下げないでください"
+    }
+  },
+  "tlsKind": {
+    "eof": "ハンドシェイク途中で切断（EOF）",
+    "reset": "接続リセット",
+    "timeout": "ハンドシェイクタイムアウト",
+    "protocol": "TLS 以外またはプロトコルエラー",
+    "negotiation": "パラメータをネゴシエートできない",
+    "nocert": "未知のドメイン（証明書なし）",
+    "alert": "クライアントが中止（TLS アラート）",
+    "other": "その他"
+  },
+  "tlsKindHelp": {
+    "eof": "接続直後に閉じる、またはハンドシェイク途中で切断します。ポートスキャンで多く、ブラウザの先行接続でも発生します。",
+    "reset": "相手が接続をリセットしました（connection reset、broken pipe）。",
+    "timeout": "接続後、ハンドシェイクが完了しません。",
+    "protocol": "平文 HTTP、SSLv2、不正なデータ、古すぎるプロトコルバージョンを送ってきます。通常のブラウザでは発生しません。",
+    "negotiation": "共通の暗号スイート、鍵交換、曲線、アプリケーションプロトコルがありません。",
+    "nocert": "要求されたドメインがどのサイトにも属していません（証明書なし）。サイトにドメインを設定しているのに証明書がない場合は設定の問題であり、カウントされません。",
+    "alert": "証明書を信頼しないなど、TLS アラートで中止します。多くはクライアント側の設定によるもので、遮断には推奨しません。",
+    "other": "上記のどれにも当てはまらない失敗です。"
+  }
+}

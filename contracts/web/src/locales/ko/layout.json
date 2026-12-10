@@ -1,0 +1,29 @@
+{
+  "expandSidebar": "사이드바 펼치기",
+  "collapseSidebar": "사이드바 접기",
+  "openMenu": "메뉴 열기",
+  "skipToContent": "본문으로 건너뛰기",
+  "changePassword": "비밀번호 변경",
+  "systemSettings": "시스템 설정",
+  "logout": "로그아웃",
+  "logoutTitle": "로그아웃",
+  "logoutConfirm": "로그아웃하시겠습니까?",
+  "logoutOk": "로그아웃",
+  "readonlyBadge": "읽기 전용",
+  "update": {
+    "available": "새 버전 {latest} 이(가) 있습니다 (현재 {current})",
+    "securityAdvisories": "현재 버전 {current} 이(가) 공개된 보안 문제({count}건)의 영향을 받습니다. 가능한 한 빨리 {latest}(으)로 업그레이드하세요",
+    "securityNoFix": "현재 버전 {current} 이(가) 공개된 보안 문제({count}건)의 영향을 받습니다. 아직 수정 버전이 없으니 공지의 완화 조치를 확인하세요",
+    "securityReleases": "{versions} 에 현재 버전 {current} 에 없는 보안 수정이 포함되어 있습니다. 가능한 한 빨리 {latest}(으)로 업그레이드하세요",
+    "view": "보기",
+    "snooze": "내일 다시 알림",
+    "skip": "이 버전 건너뛰기"
+  },
+  "sponsor": {
+    "text": "Gately는 개발자 한 명이 여가 시간에 개발·유지하는 무료 오픈소스이며, 매 릴리스마다 많은 시간이 들어갑니다. 도움이 되었다면 후원으로 개발이 계속되도록 도와주세요.",
+    "go": "후원하기",
+    "done": "후원했어요",
+    "later": "나중에",
+    "release": "개발 후원"
+  }
+}

@@ -1,0 +1,190 @@
+{
+  "login": "Anmelden",
+  "groups": {
+    "network": "Netzwerk",
+    "security": "Sicherheit",
+    "tunnel": "Vernetzung & Tunnel",
+    "web": "Web",
+    "storage": "Dateidienste",
+    "host": "Hosts",
+    "automation": "Automatisierung",
+    "monitor": "Überwachung & Diagnose",
+    "system": "System"
+  },
+  "items": {
+    "overview": {
+      "title": "Übersicht"
+    },
+    "portforward": {
+      "title": "Portweiterleitung",
+      "desc": "TCP-/UDP-Portweiterleitung und Lastverteilung"
+    },
+    "protoroute": {
+      "title": "Protokoll-Routing",
+      "desc": "Ports nach Protokoll, SNI und Host teilen – Ersatz für sslh und SNI-Routing von haproxy"
+    },
+    "ddns": {
+      "title": "Dynamisches DNS",
+      "desc": "DNS-Einträge automatisch aktualisieren, wenn sich Ihre öffentliche IP ändert"
+    },
+    "guard": {
+      "title": "Einbruchschutz",
+      "desc": "Bösartige IPs in der System-Firewall sperren"
+    },
+    "knock": {
+      "title": "Port Knocking",
+      "desc": "SSH und andere Ports erst nach erfolgreichem Klopfen öffnen"
+    },
+    "stun": {
+      "title": "STUN-Traversal",
+      "desc": "Dienste hinter NAT1 ohne öffentliche IP erreichen"
+    },
+    "mesh": {
+      "title": "Mesh-VPN"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "Einem Tailscale- / Headscale-Netzwerk beitreten"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "Einem NetBird-Netzwerk beitreten (Cloud oder selbst gehostet)"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "Einem EasyTier-Netzwerk beitreten (P2P zuerst, eigene Relays)"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "frpc- / frps-NAT-Traversal"
+    },
+    "cloudflared": {
+      "title": "Cloudflare Tunnel",
+      "desc": "Interne Dienste ohne öffentliche IP veröffentlichen"
+    },
+    "web": {
+      "title": "Web-Dienste",
+      "desc": "Reverse-Proxy, Weiterleitungen und statische Websites"
+    },
+    "webtopology": {
+      "title": "Topologie"
+    },
+    "webvisitors": {
+      "title": "Besucherprüfung"
+    },
+    "webpanels": {
+      "title": "Navigationspanels"
+    },
+    "waf": {
+      "title": "WAF-Firewall",
+      "desc": "Web Application Firewall auf Basis von OWASP CRS"
+    },
+    "ssl": {
+      "title": "SSL-Zertifikate",
+      "desc": "Automatische ACME-Ausstellung und -Erneuerung"
+    },
+    "webusers": {
+      "title": "Auth-Benutzer",
+      "desc": "Gemeinsame Benutzer und OIDC-Identitätsanbieter des Webdienstes"
+    },
+    "storage": {
+      "title": "Speicher-Einbindungen",
+      "desc": "Lokale Verzeichnisse, entferntes WebDAV oder SMB-Freigaben einbinden und Dateien online verwalten"
+    },
+    "files": {
+      "title": "Dateifreigabe"
+    },
+    "webdav": {
+      "title": "WebDAV-Dienst",
+      "desc": "WebDAV-Dateifreigabedienst"
+    },
+    "ftp": {
+      "title": "FTP-Dienst",
+      "desc": "FTP- / FTPS-Dateifreigabedienst"
+    },
+    "smb": {
+      "title": "SMB-Dienst",
+      "desc": "SMB-Dateifreigabedienst"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "Web-Dateimanager mit Vorschau und Freigaben"
+    },
+    "fileusers": {
+      "title": "Gemeinsame Dateibenutzer",
+      "desc": "Benutzer, die WebDAV, FTP und SMB gemeinsam nutzen"
+    },
+    "wol": {
+      "title": "Wake-on-LAN",
+      "desc": "Geräte im LAN aus der Ferne aufwecken"
+    },
+    "terminal": {
+      "title": "Web-Terminal",
+      "desc": "SSH und lokale Shell im Browser"
+    },
+    "nettools": {
+      "title": "Netzwerkdiagnose",
+      "desc": "Ping, Traceroute, Portprüfung, DNS und LAN-Scan"
+    },
+    "diagnostics": {
+      "title": "Diagnose"
+    },
+    "selfcheck": {
+      "title": "Selbsttest"
+    },
+    "diagBundle": {
+      "title": "Diagnosepaket"
+    },
+    "docker": {
+      "title": "Docker-Verwaltung",
+      "desc": "Container-Verwaltung und Image-Updates"
+    },
+    "cron": {
+      "title": "Geplante Aufgaben",
+      "desc": "Befehle oder HTTP-Anfragen nach Zeitplan ausführen"
+    },
+    "notify": {
+      "title": "Benachrichtigungen",
+      "desc": "Ereignisse an Telegram, E-Mail, WeCom und mehr senden"
+    },
+    "ntfy": {
+      "title": "ntfy-Push-Server",
+      "desc": "Eigenes ntfy, Installation per Klick"
+    },
+    "perf": {
+      "title": "Leistung",
+      "desc": "Leistungsverläufe und Schwellwert-Warnungen"
+    },
+    "logsHub": {
+      "title": "Protokolle"
+    },
+    "logs": {
+      "title": "Systemprotokolle"
+    },
+    "audit": {
+      "title": "Audit-Protokoll"
+    },
+    "history": {
+      "title": "Konfigurationsverlauf"
+    },
+    "apiTokens": {
+      "title": "API-Tokens"
+    },
+    "apiDocs": {
+      "title": "API-Dokumentation"
+    },
+    "settings": {
+      "title": "Einstellungen"
+    },
+    "about": {
+      "title": "Über"
+    }
+  },
+  "tabs": {
+    "webSites": "Sites",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "Gemeinsame Benutzer"
+  }
+}

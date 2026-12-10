@@ -1,0 +1,229 @@
+{
+  "clipboard": {
+    "copyFailed": "Unable to copy automatically. The text is selected; press Ctrl/Cmd+C to copy.",
+    "copyUnavailable": "Unable to copy automatically. Select the text and copy it manually."
+  },
+  "themePicker": {
+    "switchTheme": "Switch theme",
+    "title": "Theme colors",
+    "mode": "Appearance",
+    "modeLight": "Light",
+    "modeDark": "Dark",
+    "modeAuto": "System",
+    "groupOriginal": "Gately originals",
+    "groupClassic": "Classic palettes",
+    "darkOnly": "Dark only",
+    "lightOnly": "Light only",
+    "custom": "Customize",
+    "accent": "Accent",
+    "accentCustom": "Pick a colour",
+    "accentReset": "Use the palette accent",
+    "radius": "Corners",
+    "radiusSharp": "Sharp",
+    "radiusDefault": "Palette",
+    "radiusRound": "Round"
+  },
+  "moduleBanner": {
+    "defaultDesc": "While the module is disabled, none of the items below will run. After enabling it, each item follows its own switch.",
+    "enable": "Enable module"
+  },
+  "saveBar": {
+    "dirty": "You have unsaved changes",
+    "saved": "All changes saved",
+    "undo": "Undo",
+    "save": "Save settings"
+  },
+  "logCard": {
+    "title": "Runtime logs"
+  },
+  "logViewer": {
+    "levelAll": "All levels",
+    "levelInfo": "Info and above",
+    "levelWarn": "Warning and above",
+    "levelError": "Errors only",
+    "autoScroll": "Auto scroll",
+    "empty": "No logs yet",
+    "loadEarlier": "Load earlier logs",
+    "source": "Source",
+    "keyword": "Keywords",
+    "keywordTip": "Space-separated terms must all match, double quotes group a phrase, a leading - excludes, e.g. GET \"timeout\" -debug",
+    "exclude": "Exclude",
+    "excludeTip": "Hides logs containing any of these terms, combined with the keywords; space-separated, double quotes group a phrase, e.g. debug \"health check\"",
+    "moreFilters": "More filters",
+    "reset": "Reset",
+    "ip": "IP or range, e.g. 1.2.3.4, 10.0.0.0/8; prefix ! to exclude",
+    "host": "Site name or domain",
+    "status": "Status, e.g. 404, 5xx",
+    "to": "End time",
+    "fieldTip": "Click a source or field tag in the log to filter by it; when memory does not hold enough, the history kept in the log files is searched too",
+    "filterBy": "Filter by this",
+    "noMatch": "No matching logs",
+    "range": {
+      "all": "Any time",
+      "15m": "Last 15 minutes",
+      "1h": "Last hour",
+      "6h": "Last 6 hours",
+      "24h": "Last 24 hours",
+      "7d": "Last 7 days",
+      "custom": "Custom"
+    },
+    "field": {
+      "ip": "IP",
+      "host": "Domain",
+      "site": "Site",
+      "status": "Status",
+      "method": "Method",
+      "path": "Path",
+      "rule": "Rule",
+      "user": "User",
+      "deny": "Blocked by",
+      "admin": "Console user"
+    },
+    "from": "Start time",
+    "hideBanned": "Hide banned sources",
+    "hideBannedTip": "Hide requests from banned sources: requests rejected because the source is banned, and every request from sources that are still banned, including the ones that triggered the ban. Display only: the logs are still kept, untick to see them",
+    "hideAdmin": "Hide console requests",
+    "hideAdminTip": "Hide requests that carry an admin console session, such as the log page polling when you open the console through this site. Display only: the logs are still kept",
+    "deny": {
+      "ban": "Banned",
+      "ip": "IP access control",
+      "country": "Country filter",
+      "rateLimit": "Rate limit",
+      "waf": "WAF"
+    },
+    "siteChip": "Site: {site}",
+    "listenerChip": "Listener: {listener}",
+    "export": "Export",
+    "exportTip": "Export all logs matching the current filters, including history kept in log files and compressed archives",
+    "exportCsv": "CSV (spreadsheet)",
+    "exportJsonl": "JSON Lines",
+    "fullscreen": "Full screen",
+    "exitFullscreen": "Exit full screen (Esc)",
+    "resizeTip": "Drag to resize the log area; double-click to restore the default height; arrow keys also work when focused",
+    "jumpLatest": "Jump to latest",
+    "newLogs": "{n} new logs"
+  },
+  "scopeTags": {
+    "allWrite": "Full access",
+    "allRead": "Read-only (all)",
+    "write": "read/write",
+    "read": "read-only",
+    "none": "No permissions"
+  },
+  "restartOverlay": {
+    "resumeHint": "The page will refresh automatically once the service is back. Keep this page open.",
+    "waited": "Waited {seconds} s",
+    "timeoutTitle": "Timed out",
+    "timeoutDesc": "The service has not responded for a long time. If you changed the admin port or listen address, open the new address manually. You can also check the program logs to see how startup is going.",
+    "reload": "Reload page"
+  },
+  "duration": {
+    "minutes": "minutes",
+    "hours": "hours",
+    "days": "days"
+  },
+  "banTime": {
+    "default": "Default",
+    "custom": "Custom",
+    "permanent": "Permanent"
+  },
+  "programInstall": {
+    "title": "{name} online install",
+    "install": "Download and install",
+    "update": "Update to latest",
+    "installVersion": "Install a version",
+    "installed": "Installed",
+    "unknownVersion": "unknown version",
+    "missing": "{files} missing, please reinstall",
+    "notInstalled": "Not installed in {dir} yet; the program from PATH or the set path is used",
+    "notUsed": "{path} is in use; the online-installed version only takes effect when the executable path is left empty",
+    "proxy": "Download proxy",
+    "proxyPlaceholder": "Leave empty to use the global update proxy",
+    "proxyHelp": "http, https and socks5 are supported, e.g. http://127.0.0.1:7890. Used only to download this program and saved when an install starts",
+    "progress": "Progress",
+    "upToDate": "Already the latest version {version}",
+    "backups": "Previous versions",
+    "backupsHelp": "Versions replaced by an update or rollback are kept here, at most {count}, so you can switch back if a new version has problems",
+    "version": "Version",
+    "savedAt": "Saved at",
+    "rollback": "Roll back",
+    "confirmRollback": "Switch to {version}? The current version is kept as a previous version and the related processes restart",
+    "confirmDelete": "Delete this previous version?",
+    "noBackups": "No previous versions yet",
+    "installDone": "Installed {name} {version}",
+    "rolledBack": "Switched to {version}",
+    "versionPrompt": "Enter the version to install, e.g. v0.65.0 or 2025.8.0. Also works for downgrading",
+    "versionRequired": "Enter a version",
+    "stage": {
+      "checking": "Checking version",
+      "downloading": "Downloading",
+      "verifying": "Verifying",
+      "extracting": "Extracting",
+      "installing": "Installing",
+      "done": "Done",
+      "failed": "Failed",
+      "uptodate": "Up to date"
+    },
+    "systemNotInstalled": "WinFsp is not installed. Windows drive mounts require it; click Download & Install.",
+    "adminRequired": "Not running with administrator privileges. Run Gately as administrator, or install manually and retry.",
+    "uninstall": "Uninstall",
+    "confirmUninstall": "Delete {files} and all previous versions from {dir}? Processes using it restart and cannot run unless a program of the same name is in PATH. The module settings are kept.",
+    "uninstalled": "{name} uninstalled",
+    "checkUpdate": "Check for updates",
+    "newVersion": "New version {version}",
+    "latestVersion": "Latest version {version} (checked {time})",
+    "assetUrl": "Official download for this platform:",
+    "checkFailed": "Update check failed: {error}",
+    "latestOnly": "The latest version is {version}"
+  },
+  "resetConfig": {
+    "button": "Restore defaults",
+    "title": "Restore default settings",
+    "common": "Installed programs are kept, and the old settings can be restored from the config history.",
+    "done": "Default settings restored",
+    "frp": "This stops all frpc and frps instances, clears the instances, proxies, program paths and the download proxy, and deletes the generated config files.",
+    "cloudflared": "This stops and deletes all tunnels and clears the program path and the download proxy.",
+    "tailscale": "This stops all Tailscale instances (a Gately-managed tailscaled using the default state directory logs out first), deletes all instances and program settings, and deletes the login state in the default state directories; custom state directories are kept.",
+    "netbird": "This stops all NetBird instances (a daemon managed by Gately that uses the default state directory logs out first, removing this machine from the network), deletes all instances and program settings, and deletes the login state and keys in the default state directories; custom state directories are kept.",
+    "easytier": "This stops all EasyTier instances, deletes all instances and program settings (network secrets included). EasyTier keeps no other state in the config directory.",
+    "filebrowser": "This stops and deletes all instances together with their users, share links and caches (files in the shared directories are not touched), and clears the program path and the download proxy.",
+    "ntfy": "This stops ntfy and deletes its data (user database, message cache and attachments), and clears the admin password, access token, program path and download proxy settings."
+  },
+  "secretInput": {
+    "show": "Show",
+    "hide": "Hide"
+  },
+  "urlLink": {
+    "copy": "Copy URL",
+    "copied": "URL copied"
+  },
+  "proxyInput": {
+    "inherit": "Follow notification settings",
+    "direct": "Direct (no proxy)",
+    "none": "No proxy",
+    "update": "Use the global update proxy",
+    "custom": "Custom proxy"
+  },
+  "targetHint": {
+    "split": "\"{addr}\" includes port {port}. Target addresses take only a host or IP; the port will be moved to the target port when you save.",
+    "splitNow": "Split now",
+    "conflict": "\"{addr}\" includes port {port}, which differs from target port {ports}, so saving will fail. Enter the port in one place only.",
+    "mixed": "Several target addresses include different ports, so saving will fail. Remove the ports from the addresses and enter the port in the target port field.",
+    "invalid": "\"{addr}\" is not a valid target address: enter only a hostname or IP (IPv6 with a port as [address]:port), without http:// or a path."
+  },
+  "extraConfig": {
+    "toggleConfig": "Extra config ({program})",
+    "toggleArgs": "Extra arguments ({program})",
+    "labelArgs": "Arguments",
+    "helpToml": "Options the form does not cover, in {program} TOML config format: write transport.poolCount = 5 or use a [transport] section. On save they are merged into the config Gately generates and checked; values here take precedence. Set options that the form already has in the form.",
+    "helpYaml": "Options the form does not cover, in {program} YAML config format. On save they are merged level by level into the config Gately generates; values here take precedence. Set options that the form already has in the form.",
+    "helpArgs": "Arguments appended to the {program} command line; quotes are supported. Set tokens, protocol and other options that the form already has in the form.",
+    "docs": "Option reference"
+  },
+  "discovery": {
+    "label": "LAN discovery",
+    "name": "Discovery name",
+    "namePlaceholder": "Empty for \"hostname (Gately)\"",
+    "nameHelp": "Service name shown on the local network"
+  }
+}

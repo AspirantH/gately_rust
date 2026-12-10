@@ -1,0 +1,449 @@
+{
+  "label": "日本語",
+  "lang": "ja",
+  "description": "オープンソースで監査可能なネットワークゲートウェイツールキット。DDNS、STUN 穿孔、ポート転送、リバースプロキシ、証明書、WAF、Tailscale、NetBird、frp を単一バイナリに統合した。",
+  "keywords": "Gately,DDNS,ダイナミック DNS,STUN,NAT 越え,ポート転送,リバースプロキシ,ACME,WAF,Tailscale,NetBird,frp,NAS,自宅サーバー,fnOS",
+  "ogTitle": "Gately - オープンソースで監査可能なネットワークゲートウェイツールキット",
+  "nav": {
+    "home": "ホーム",
+    "docs": "ドキュメント",
+    "tutorials": "チュートリアル",
+    "modules": "機能モジュール",
+    "download": "ダウンロード",
+    "changelog": "更新履歴",
+    "sponsor": "スポンサー"
+  },
+  "sidebar": {
+    "groups": {
+      "start": "はじめに",
+      "modules": "機能モジュール",
+      "security": "セキュリティ",
+      "reference": "リファレンス"
+    },
+    "tutorialsHome": "チュートリアル一覧",
+    "tutorialGroups": {
+      "basics": "入門",
+      "advanced": "応用",
+      "scenarios": "実践シナリオ"
+    },
+    "items": {
+      "guide/introduction": "プロジェクト概要",
+      "guide/quick-start": "クイックスタート",
+      "guide/install": "インストールとデプロイ",
+      "guide/configuration": "設定と起動オプション",
+      "guide/lists": "リストのグループ化・並べ替え・一括操作・複製",
+      "guide/cli-mcp": "コマンドラインと MCP",
+      "guide/migration": "移行ガイド",
+      "guide/benchmarks": "性能比較",
+      "guide/faq": "よくある質問",
+      "tutorials/remote-access-without-public-ip": "グローバル IPv4 なしで NAS に外部から接続",
+      "tutorials/one-port-443": "1 つの 443 ポートで全サービスを提供",
+      "tutorials/https-and-login-for-apps": "人気アプリに HTTPS とログインを追加",
+      "tutorials/wildcard-cert-ddns": "ワイルドカード証明書とダイナミック DNS",
+      "tutorials/migrate-from-nginx": "nginx / NPM からの移行",
+      "tutorials/replace-haproxy-nginx-fail2ban": "haproxy + nginx + fail2ban の置き換え",
+      "modules/index": "モジュール一覧",
+      "modules/ddns": "ダイナミック DNS（DDNS）",
+      "modules/stun": "STUN 穿孔",
+      "modules/portforward": "ポート転送",
+      "modules/protoroute": "プロトコル振り分け",
+      "modules/ssl": "SSL 証明書",
+      "modules/web": "Web サービス",
+      "modules/oidc": "OIDC シングルサインオン",
+      "modules/waf": "WAF ファイアウォール",
+      "modules/guard": "侵入防御",
+      "modules/knock": "ポートノッキング",
+      "modules/tunnels": "Tailscale / NetBird / EasyTier / frp / cloudflared",
+      "modules/docker": "Docker 管理",
+      "modules/terminal": "Web ターミナル",
+      "modules/nettools": "ネットワーク診断",
+      "modules/notify": "通知センター",
+      "modules/perf": "パフォーマンス監視",
+      "modules/backup": "設定バックアップ",
+      "modules/tools": "ファイルと運用ツール",
+      "guide/security": "セキュリティモデルとプライバシーの約束",
+      "guide/audit": "監査ログと設定履歴",
+      "guide/hardening": "ハードニングの推奨事項",
+      "guide/verify": "リリースの検証",
+      "reference/api": "API トークンと OpenAPI",
+      "reference/api-reference": "エンドポイント一覧",
+      "reference/docker-api": "Docker API",
+      "reference/webterminal-api": "Web ターミナル API",
+      "reference/diagnostics": "診断パッケージ",
+      "reference/monitoring": "監視メトリクス",
+      "guide/contributing": "コントリビュート"
+    }
+  },
+  "ui": {
+    "searchButton": "ドキュメントを検索",
+    "noResultsText": "該当する結果がありません",
+    "resetButtonTitle": "検索条件をクリア",
+    "selectText": "選択",
+    "navigateText": "移動",
+    "closeText": "閉じる",
+    "editLink": "GitHub でこのページを編集",
+    "lastUpdated": "最終更新",
+    "outlineLabel": "このページの目次",
+    "docPrev": "前のページ",
+    "docNext": "次のページ",
+    "darkModeSwitchLabel": "外観",
+    "sidebarMenuLabel": "メニュー",
+    "returnToTopLabel": "トップへ戻る",
+    "langMenuLabel": "言語",
+    "lightModeSwitchTitle": "ライトモードに切り替え",
+    "darkModeSwitchTitle": "ダークモードに切り替え",
+    "footerMessage": "Apache-2.0 ライセンスで公開されています。",
+    "aiNotice": "このページは AI で翻訳されており、不正確な表現が含まれる場合があります。GitHub で改善にご協力ください。"
+  },
+  "home": {
+    "pill": "無料・オープンソース · Apache-2.0",
+    "announce": {
+      "text": "v0.7.5 リリース：apt と Homebrew でのインストール、管理対象プログラムの追加設定、Compose のプロジェクトディレクトリ、管理画面の PWA 対応 →",
+      "link": "/ja/news/v0.7.5"
+    },
+    "titleLine1": "セルフホストサービスの統一された入口",
+    "titleLine2": "リバースプロキシ、HTTPS、DDNS、NAT 越え、WAF、BAN をひとつのバイナリで",
+    "lead": "Gately ゲートウェイは自宅ネットワークやサーバーの入口に置き、インターネットからサービスまでの経路を引き受けます。変わる IP にドメインを追従させ、証明書を自動で発行・更新し、すべてのサービスを 443 番ポートひとつで振り分け、各サイトの前にログインと WAF を置き、探索や総当たりを行うアドレスを自動で BAN します。NAS、ルーター、クラウドサーバーに入れて、設定はすべてブラウザーで行います。",
+    "ctaStart": "クイックスタート",
+    "ctaDownload": "ダウンロード",
+    "product": {
+      "overview": "概要",
+      "tour": "2 分間のツアー動画を見る",
+      "close": "閉じる"
+    },
+    "replaces": {
+      "title": "置き換えられるツール",
+      "desc": "いま使っているツールと、Gately で対応するモジュール。",
+      "note": "不要なモジュールは無効にできます。<a href=\"https://build.gately.cn\" target=\"_blank\" rel=\"noreferrer\">build.gately.cn</a> で必要なモジュールだけを選んだバイナリも作れます。",
+      "items": [
+        {
+          "from": "nginx、Nginx Proxy Manager",
+          "module": "Web サービス",
+          "text": "リバースプロキシ、静的サイト、リダイレクト、HTTP/3、サイトごとのアクセス制御。nginx と Nginx Proxy Manager の設定をインポート可能"
+        },
+        {
+          "from": "certbot、acme.sh",
+          "module": "SSL 証明書",
+          "text": "DNS-01 / HTTP-01、ワイルドカード、自動更新と配布"
+        },
+        {
+          "from": "ddns-go、DDNS スクリプト",
+          "module": "ダイナミック DNS",
+          "text": "30 以上のプロバイダー、IPv4 / IPv6"
+        },
+        {
+          "from": "haproxy の SNI 振り分け、sslh",
+          "module": "プロトコル振り分け",
+          "text": "HTTPS、SSH、RDP などがひとつのポートを共有"
+        },
+        {
+          "from": "fail2ban",
+          "module": "侵入防御",
+          "text": "ログルール、おとりポート、スキャン検知。BAN は nftables / iptables に反映"
+        },
+        {
+          "from": "別途導入した WAF",
+          "module": "WAF ファイアウォール",
+          "text": "Coraza + OWASP CRS v4、サイトごとに有効化"
+        },
+        {
+          "from": "アプリの前に置くログインゲートウェイ",
+          "module": "Web 認証",
+          "text": "組み込みのログイン、二要素認証、Passkey、OIDC プロバイダー。フォワード認証にも対応"
+        },
+        {
+          "from": "手動で動かす frpc、cloudflared、tailscaled",
+          "module": "ネットワーク接続と NAT 越え",
+          "text": "frp、Cloudflare Tunnel、Tailscale、NetBird、EasyTier を管理。インストール、更新、ロールバック付き"
+        },
+        {
+          "from": "グローバル IPv4 がないときのホールパンチング",
+          "module": "STUN 穿孔",
+          "text": "TCP / UDP ホールパンチング。アドレスの変化を DNS と通知に自動反映"
+        }
+      ]
+    },
+    "featuresTitle": "よく使うネットワーク機能は、ひと通りそろっています",
+    "featuresDesc": "自宅にドメインを向けるところから、ずらりと並んだサイトを守るところまで、ひとつの画面で完結します。",
+    "features": [
+      {
+        "title": "ダイナミック DNS",
+        "text": "Alibaba Cloud、Cloudflare、Tencent Cloud、DNSPod、Huawei Cloud、Route 53、OVH、Gandi、Namecheap など主要なプロバイダーに対応。URL / NIC / コマンドで IP を取得し、IPv4 と IPv6、Webhook 通知にも対応します。"
+      },
+      {
+        "title": "STUN 穿孔",
+        "text": "TCP / UDP のホールパンチングとキープアライブ、UPnP / NAT-PMP、ホストのファイアウォールでのポート自動開放、内蔵フォワーディング。公開アドレスが変わると Webhook とスクリプトを実行します。"
+      },
+      {
+        "title": "ポート転送",
+        "text": "TCP / UDP、IPv4 / IPv6、ポート範囲、複数ターゲットのフェイルオーバー、接続数制限とトラフィック統計。下流へ PROXY プロトコルを送信し、実際のクライアントアドレスを保持できます。"
+      },
+      {
+        "title": "SSL 証明書",
+        "text": "ACME による自動発行・更新。DNS-01（ワイルドカード対応）と HTTP-01、EAB、短期証明書と IP アドレス証明書に対応し、ディレクトリへのマッピングや変更後のスクリプト実行も可能です。"
+      },
+      {
+        "title": "Web サービス",
+        "text": "ドメイン別のリバースプロキシ、リダイレクト、静的ファイル配信。HTTPS、HTTP/3、WebSocket、PROXY プロトコル、重み付き・ポリシー付きの複数バックエンド、ヘルスチェック、圧縮、レート制限、レスポンスキャッシュ。 nginx の代わりに使えます：パス別バックエンド、フォワード認証、TOTP とシングルサインオンに対応した共有ユーザー、内蔵 OIDC プロバイダー。"
+      },
+      {
+        "title": "WAF ファイアウォール",
+        "text": "Coraza と OWASP CRS v4 を内蔵。ファイル単位でルールを有効化でき、カスタム SecLang にも対応。ブロックと検出のみを選べます。セルフホストの SafeLine（雷池）セマンティック検出エンジンとも連携できます。"
+      },
+      {
+        "title": "ネットワーク接続と NAT 越え",
+        "text": "Tailscale、NetBird、EasyTier、frp（frpc / frps）、cloudflared トンネルをプロセス管理方式で統合し、オンラインでのインストール、更新、ロールバック、アンインストールに対応します。"
+      },
+      {
+        "title": "Docker 管理",
+        "text": "コンテナの作成と編集、ログとターミナル、Compose、イメージ更新とワンクリックアップグレード（失敗時は自動ロールバック）、ネットワークとボリュームの管理。"
+      },
+      {
+        "title": "Web ターミナル",
+        "text": "SSH、Telnet、ローカルシェル（デフォルトは無効）。プロキシ、永続セッション、SFTP ファイル管理、分割表示に対応します。"
+      },
+      {
+        "title": "ファイルサービス",
+        "text": "WebDAV、FTP、SMB サービスと File Browser、ストレージマウント。ローカルディレクトリ、リモート WebDAV、SMB 共有のマウントとオンラインのファイル管理に対応します。"
+      },
+      {
+        "title": "スケジュールタスクと Wake-on-LAN",
+        "text": "cron でコマンドや HTTP リクエストを定期実行して履歴を保持。Wake-on-LAN のマジックパケット送信とオンライン検知。クライアント、SSH、HTTP によるリモートのシャットダウン・再起動・スリープ。"
+      },
+      {
+        "title": "セキュリティ強化",
+        "text": "Passkey と 2 段階認証、読み取り専用アカウント、監査ログ、設定履歴とワンクリックのロールバック、ログイン失敗のレート制限、セキュアエントリー、LAN 内からのみ許可、管理ポートの秘匿。"
+      },
+      {
+        "title": "アクセス制御",
+        "text": "サイトのパスルール、一時共有リンク、認証失敗時の自動ブロック、GeoIP による国フィルター、IP のブラックリスト・ホワイトリスト。fwknop 互換のポートノッキング（SPA）で、ノックに成功したときだけ SSH などのポートを開放。"
+      },
+      {
+        "title": "アクセス統計とモニタリング",
+        "text": "ホスト・プロセス・サイトの推移（初回バイトまでの時間を含む）を表示するパフォーマンスパネルと、しきい値と継続時間によるアラート。証明書、DDNS、ポート転送、サイトを網羅する Prometheus メトリクスと Grafana ダッシュボード。ワンクリックのネットワーク自己診断で NAT、ポート、時刻、名前解決を確認できます。"
+      },
+      {
+        "title": "通知センター",
+        "text": "Webhook、Telegram、Bark、ntfy、Gotify、Pushover、Discord、Slack、ServerChan、PushPlus、WeCom、DingTalk、Feishu、メール。ルールテンプレートを内蔵し、サイレントと重複排除に対応します。"
+      },
+      {
+        "title": "設定バックアップ",
+        "text": "暗号化バックアップ（scrypt + AES-GCM）、保持ポリシー、定期バックアップ。ローカルディレクトリやストレージのマウントポイントに保存できます。"
+      },
+      {
+        "title": "ネットワーク診断",
+        "text": "Ping、トレースルート、ポート検査、DNS 照会、速度測定、LAN スキャンをバックグラウンドタスクとして実行します。"
+      },
+      {
+        "title": "API、コマンドライン、MCP",
+        "text": "モジュール単位で権限を付与できる複数トークンと、自動生成される OpenAPI ドキュメント。gately ctl でインスタンスを操作し、gately mcp で AI アシスタントと連携します。"
+      },
+      {
+        "title": "侵入防御",
+        "text": "fail2ban 風のログルール、トラップポートとスキャン検知、Web パス探索のブロック。ブロックは nftables に同期され、カーネルで破棄されます。"
+      },
+      {
+        "title": "プロトコル振り分け",
+        "text": "接続の最初のデータからプロトコルを識別し、HTTPS、SSH、RDP、OpenVPN など 20 種類のプロトコルで 1 つのポートを共用できます。TLS は SNI と ALPN、HTTP は Host で振り分け、通信は復号しません。バックエンドへ PROXY プロトコルを送信できます。"
+      },
+      {
+        "title": "ネットワークトポロジー",
+        "text": "訪問者からリスナー、サイト、バックエンドまでのリアルタイムのトラフィックマップ。7 つのレイアウト、IP での絞り込み、スクリーンショット用のワンクリックマスクに対応。"
+      }
+    ],
+    "moreModules": "すべてのモジュールを見る →",
+    "fnos": {
+      "tag": "fnOS ネイティブアプリ",
+      "title": "fnOS なら、入れてすぐ使える",
+      "desc": "x86 と ARM のオフラインパッケージを用意しており、アプリセンターから手動でインストールします。fnOS のデスクトップから開くと fnOS 統一ゲートウェイ経由でつながり、fnOS にログイン済みの管理者はそのまま入れます。",
+      "cta": "fnOS インストールガイド",
+      "points": [
+        {
+          "title": "fnOS 統一ゲートウェイ経由",
+          "text": "fnOS デスクトップのアイコンをクリックすると、管理画面が /app/gately/ 配下に開きます。LAN のアドレスでも fnOS のリモートドメインでもそのまま使え、ポートを追加で開放・転送する必要はありません。アクセス制御は fnOS が担います。"
+        },
+        {
+          "title": "fnOS 管理者は再ログイン不要",
+          "text": "「fnOS のログイン状態で自動ログイン」を有効にすると、fnOS にログイン済みの管理者はパスワードや 2 段階認証コードなしで Gately に入れます。一般の fnOS ユーザーは引き続きログインが必要です。既定は無効です。"
+        },
+        {
+          "title": "全機能をネイティブで実行",
+          "text": "root で動作するため、80/443 の待ち受け、Docker の管理、Web ターミナルが利用できます。アンインストール時も設定は保持され、アップグレードは新しい .fpk をインストールするだけです。"
+        }
+      ]
+    },
+    "installTitle": "1 分でセットアップ",
+    "installDesc": "イメージは amd64、arm64、arm/v7 に対応しています。起動後に <code>http://デバイスのIP:16680</code> へアクセスし、デフォルトのアカウント <code>admin</code> とパスワード <code>gately.cn</code> でログインして、すぐにパスワードを変更してください。",
+    "installTabBinary": "バイナリ",
+    "installDocker": "docker run -d --name gately --network host --cap-add NET_ADMIN \\\n  -v ./gately-data:/etc/gately \\\n  ghcr.io/wangwanjie/gately:latest\n\n# Gately から Docker を管理する場合は次を追加：\n#   -v /var/run/docker.sock:/var/run/docker.sock",
+    "composeDockerHint": "Docker 管理を使う場合は次の行のコメントを外す",
+    "installBinary": "# Releases から使用するプラットフォーム向けのアーカイブをダウンロードして展開\n./gately -c /etc/gately\n\n# 管理画面はデフォルトで :16680 で待ち受け\n# デフォルトのアカウントは admin、パスワードは gately.cn",
+    "installTabFnos": "fnOS",
+    "installFnos": "# 1. Releases から gately_<version>_fnos_x86.fpk をダウンロード（ARM デバイスは _arm.fpk）\n# 2. fnOS でアプリセンター → 手動インストールを開き、ファイルを選んでウィザードを完了\n# 3. fnOS デスクトップの Gately アイコンをクリックすると、統一ゲートウェイ経由で開きます\n\n# デフォルトのアカウントは admin、パスワードは gately.cn",
+    "installOpenwrt": "# 1. デバイスのアーキテクチャを確認し、Releases から対応する OpenWrt パッケージをダウンロード\ngrep DISTRIB_ARCH /etc/openwrt_release\n\n# 2. インストール（x86_64 の例）\ncd /tmp\n# OpenWrt 24.10 / iStoreOS\nopkg install ./gately_<version>_openwrt_amd64.ipk\n# OpenWrt 25.12\napk add --allow-untrusted ./gately_<version>_openwrt_amd64.apk\n\n# インストール後すぐに起動します。管理画面は http://ルーターのIP:16680\n# 任意：luci-app-gately も入れると LuCI の「サービス → Gately」から管理できます\n# デフォルトのアカウントは admin、パスワードは gately.cn",
+    "copy": "コピー",
+    "copied": "コピーしました",
+    "fullInstall": "インストールガイド全文 →",
+    "faqTitle": "よくある質問",
+    "faqs": [
+      {
+        "q": "プロジェクト側のサーバーへの接続は必要ですか？",
+        "a": "不要です。Gately はプロジェクト側のサーバーに接続せず、情報も送信しません。デフォルトでは GitHub で新しいリリースとセキュリティアドバイザリーを匿名で確認しますが、無効にできます。"
+      },
+      {
+        "q": "どんなデバイスで動かせますか？",
+        "a": "自宅の NAS、ソフトルーター、クラウドホスト、各種サーバーで動作します。Linux（amd64 / arm64 / arm / mips / mipsle / riscv64）、macOS、Windows、FreeBSD のバイナリと、amd64 / arm64 / arm/v7 の Docker イメージ、fnOS 向けのネイティブアプリパッケージ、さらに OpenWrt 向けパッケージ（.ipk / .apk）を提供しています。"
+      },
+      {
+        "q": "fnOS に対応していますか？",
+        "a": "対応しています。各リリースに fnOS 向けのオフラインパッケージ（.fpk）が含まれており、アプリセンターから手動でインストールできます。Gately は fnOS 統一ゲートウェイに統合されるため、デスクトップのアイコンから開け、fnOS のリモートドメインでも利用できます。「設定 → 管理画面アクセス」で「fnOS のログイン状態で自動ログイン」を有効にすると、fnOS にログイン済みの管理者はパスワードや 2 段階認証コードなしでそのまま入れます。"
+      },
+      {
+        "q": "ポート転送と STUN で host ネットワークを推奨するのはなぜですか？",
+        "a": "これらのモジュールはホストのポートを直接待ち受けるためです。--cap-add NET_ADMIN は侵入防御が BAN をホストのファイアウォールに書き込むために使います。Docker 管理を使う場合だけ /var/run/docker.sock をマウントしてください。"
+      }
+    ],
+    "moreFaq": "その他の質問 →",
+    "finalTitle": "今日から試してみませんか",
+    "finalDesc": "無料でオープンソース、入れればすぐ使えます。困ったときは GitHub Discussions の Q&A へ（回答は検索できます）。すぐ話したいときは Telegram グループへどうぞ。",
+    "starOnGithub": "GitHub で Star を付ける",
+    "telegramScan": "スマートフォンでスキャンして Telegram グループに参加",
+    "worksWith": "対応プラットフォームと連携",
+    "flow": {
+      "in": "インターネット",
+      "out": "あなたのサービス",
+      "blocked": "ブロック済み"
+    },
+    "why": {
+      "title": "Gately を選ぶ理由",
+      "desc": "どれも、いま使える機能です。",
+      "items": [
+        {
+          "title": "オープンで透明",
+          "text": "Apache-2.0 のオープンソース。既定ではプロジェクト側のサーバーに接続せず、データの収集や送信も一切しません。"
+        },
+        {
+          "title": "ひとつに集約",
+          "text": "DDNS、NAT 越え、リバースプロキシ、証明書、WAF、ネットワーク接続、Docker、ファイルサービスをひとつの管理画面で扱えます。"
+        },
+        {
+          "title": "多層の防御",
+          "text": "WAF、侵入ブロック、IP と国・地域のルール、シングルサインオン、2 段階認証をサイトごとに設定できます。"
+        },
+        {
+          "title": "操作の監査",
+          "text": "ログイン、設定変更、機密情報の閲覧を記録します。誰がいつ何をしたか、すぐに確認できます。"
+        },
+        {
+          "title": "設定のロールバック",
+          "text": "変更のたびに以前のバージョンを残します。差分を確認し、間違えてもワンクリックで戻せます。"
+        },
+        {
+          "title": "充実した API",
+          "text": "管理画面と同じ REST API を使えます。トークンはモジュール単位で権限を付与でき、OpenAPI ドキュメント、CLI、MCP も用意しています。"
+        },
+        {
+          "title": "スマホでも快適",
+          "text": "管理画面はスマートフォン向けに専用のレイアウトを用意しています。外出先でも状態の確認や設定変更ができます。"
+        },
+        {
+          "title": "すぐに使える",
+          "text": "コマンドひとつ、またはパッケージひとつで起動し、設定はすべてブラウザーで完結します。"
+        }
+      ]
+    },
+    "showcase": [
+      {
+        "tag": "ひとつに集約",
+        "title": "ネットワークの入口を、ひとつの画面で",
+        "text": "概要ページにホストのリソース、NIC と公開アドレス、各モジュールの稼働状態をまとめて表示します。対応が必要な箇所は開けばすぐにわかります。",
+        "points": [
+          "ポート転送、DDNS、証明書、Web サービスなどの状態を 1 画面に集約",
+          "ワンクリックのネットワーク自己診断：公開 IP、CGNAT、ポート、名前解決、証明書",
+          "Prometheus メトリクスと既製の Grafana ダッシュボード"
+        ]
+      },
+      {
+        "tag": "ネットワークトポロジー",
+        "title": "トラフィックの流れを目で追える",
+        "text": "リクエストがインターネットからリスナー、サイトを経てバックエンドへ届くまでの経路をリアルタイムに表示し、各ノードに QPS、エラー、アクティブな訪問者を示します。",
+        "points": [
+          "ツリー、縦型、放射、サンキー、サンバースト、ツリーマップ、バブルの 7 つのレイアウト",
+          "訪問者 IP で絞り込み、混み合うリスナーは折りたたみ、PC でもスマホでも移動と拡大縮小",
+          "スクリーンショットを共有する前に、訪問者 IP・バックエンドのアドレス・ドメインをワンクリックでマスク"
+        ]
+      },
+      {
+        "tag": "多層の防御",
+        "title": "サイトからカーネルまで、層ごとに守る",
+        "text": "サイトごとに WAF、IP ルール、ログイン認証を個別に有効化できます。侵入防御はログのルールに基づいて自動でブロックし、システムのファイアウォールに反映します。",
+        "points": [
+          "Coraza + OWASP CRS v4、ブロックまたは検知のみ",
+          "fail2ban 風のブロックを nftables でカーネルレベルで破棄",
+          "共有ユーザー、2 段階認証、OIDC シングルサインオン"
+        ]
+      },
+      {
+        "tag": "操作の監査 · 設定のロールバック",
+        "title": "すべての変更に、記録が残る",
+        "text": "ログイン、設定変更、機密情報の閲覧は監査ログに記録されます。上書きされた設定ファイルは以前のバージョンが残り、差分の確認とワンクリックのロールバックができます。",
+        "points": [
+          "監査ログにはリクエスト本文や秘密鍵を記録しません",
+          "設定は平文の JSON で、git で管理できます",
+          "-apply による宣言的な設定ディレクトリに対応"
+        ]
+      },
+      {
+        "tag": "充実した API",
+        "title": "画面でできることは、API でもできる",
+        "text": "管理画面そのものが REST API の上に作られています。トークンにはモジュール単位で読み取り専用か読み書きの権限を与えられ、内蔵の OpenAPI ドキュメントでスクリプトによる一括操作も簡単です。",
+        "points": [
+          "複数のトークンを作成し、それぞれ権限と有効期限を設定",
+          "gately ctl で稼働中のインスタンスをコマンドラインから操作",
+          "gately mcp で AI アシスタントと連携、既定は読み取り専用"
+        ]
+      },
+      {
+        "tag": "スマホでも快適",
+        "title": "スマートフォンからも手軽に管理",
+        "text": "ナビゲーション、一覧、フォームをスマートフォンの画面に合わせて組み直しています。スマホのブラウザーで同じアドレスを開けば、状態の確認も設定変更もできます。",
+        "points": [
+          "スマホのブラウザーでそのまま開け、App のインストールは不要",
+          "ライト、ダーク、複数のテーマカラー",
+          "多言語 UI、ブラウザーの言語に自動で合わせます"
+        ]
+      }
+    ],
+    "featureGroups": [
+      "ネットワーク接続",
+      "サイトと証明書",
+      "セキュリティ",
+      "運用ツール",
+      "モニタリングと自動化"
+    ]
+  },
+  "download": {
+    "other": "その他",
+    "loading": "最新バージョンを取得しています…",
+    "failed": "バージョン一覧を取得できませんでした（GitHub にアクセスできないか、API のレート制限に達しています）。{releases} から直接ダウンロードするか、Docker イメージ {image} をご利用ください。",
+    "publishedAt": "公開日 {date}",
+    "releaseNotes": "リリースノート",
+    "checksums": "チェックサム"
+  },
+  "sponsor": {
+    "cnTitle": "愛発電 / WeChat Pay",
+    "cnDesc": "人民元での支払いに対応しており、中国本土のユーザー向けです。愛発電では任意金額の単発支援と月額支援を選べます。QR コードから直接支払うこともできます。",
+    "afdianButton": "愛発電で支援する",
+    "afdianDesc": "スマートフォンのブラウザでそのまま開けます",
+    "wechat": "WeChat でスキャン",
+    "afdianQr": "愛発電をスキャン",
+    "cryptoTitle": "USDT（暗号資産）",
+    "cryptoDesc": "世界中どこからでも送金できます。3 つのネットワークのいずれかを選んでください。これらのアドレスは USDT 専用です。",
+    "cryptoWarn": "送金前にネットワークとアドレスの組み合わせを確認してください。ERC20 と Arbitrum One は同じアドレスで、TRC20 のアドレスは T で始まります。誤ったネットワークや別のトークンで送った資産は取り戻せません。",
+    "copy": "コピー",
+    "copied": "コピーしました",
+    "note": "Gately のすべての機能は誰でも無料で使えます。支援は完全に任意です。いただいた支援はテスト機材、サーバー、ドメインの費用に充て、メンテナンスと新機能の開発により多くの時間を使えるようになります。ご支援くださるすべての方に感謝します！",
+    "thanksTitle": "謝辞",
+    "thanksDesc": "支援してくださったすべての方に感謝します。支援時のメッセージに公開してよい名前（任意でリンク）を書いていただければ、ここと GitHub の README に掲載します。メッセージがなければ匿名のままです。"
+  }
+}

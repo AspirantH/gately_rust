@@ -1,0 +1,293 @@
+{
+  "title": "入侵防護",
+  "desc": "類似 fail2ban：依日誌規則、誘餌連接埠與連接埠掃描偵測找出惡意 IP，自動封鎖並同步到系統防火牆（nftables / iptables + ipset）",
+  "savedApplied": "已儲存並生效",
+  "banTime": "封鎖時長",
+  "banTimeDefaultValue": "預設（{d}）",
+  "tabs": {
+    "bans": "封鎖清單（{count}）",
+    "jails": "日誌規則",
+    "scan": "誘餌連接埠與掃描偵測",
+    "settings": "設定"
+  },
+  "unit": {
+    "seconds": "{n} 秒",
+    "minutes": "{n} 分鐘",
+    "hours": "{n} 小時",
+    "days": "{n} 天"
+  },
+  "fw": {
+    "title": "系統防火牆",
+    "viewRules": "檢視規則",
+    "rulesTitle": "Gately 寫入 nftables 的規則（表 inet gately）",
+    "rulesTitleIpt": "Gately 寫入 iptables 的規則（mangle 表 GATELY_* 鏈與 ipset 集合）",
+    "active": "已生效",
+    "inactive": "未生效",
+    "unavailable": "無法使用",
+    "disabled": "未開啟",
+    "activeBans": "封鎖中",
+    "dropped": "已丟棄封包",
+    "trapHits": "誘餌連接埠觸發",
+    "scanHits": "掃描偵測觸發",
+    "disabledTitle": "未開啟防火牆同步",
+    "disabledHint": "封鎖只對 Gately 自身的服務（連接埠轉發、Web 服務、STUN、WebDAV、FTP、SMB、管理後台）生效，誘餌連接埠改由 Gately 監聽，連接埠掃描偵測無法使用。可在「設定」中開啟。",
+    "reasonOS": "目前系統沒有 nftables",
+    "hintOS": "防火牆同步只支援 Linux。封鎖仍對 Gately 自身的服務生效，誘餌連接埠改由 Gately 監聽，連接埠掃描偵測無法使用。",
+    "reasonUnsupported": "目前系統核心不支援 nftables",
+    "hintUnsupported": "系統核心沒有啟用 nf_tables（例如群暉 DSM），也沒有找到可用的 iptables（legacy）與 ipset，已停止重試。Docker 部署請更新到最新映像檔（已內建 iptables-legacy 與 ipset）；直接安裝請安裝 ipset 與 iptables（legacy 版本），然後在「設定」中儲存一次。在此之前封鎖仍對 Gately 自身的服務（連接埠轉發、Web 服務、STUN、WebDAV、FTP、SMB、管理後台）生效，誘餌連接埠改由 Gately 監聽，連接埠掃描偵測無法使用。",
+    "reasonMissing": "找不到 nft 命令",
+    "hintMissing": "請安裝 nftables（Debian / Ubuntu：apt install nftables；OpenWrt 22.03 以上已內建）。安裝後在「設定」中儲存一次即可生效。",
+    "hintMissingDocker": "目前映像檔不含 nft，請更新到最新版映像檔。",
+    "reasonPermission": "沒有修改防火牆的權限",
+    "hintPermission": "寫入 nftables 需要 root 或 CAP_NET_ADMIN 權限。systemd 服務可在 [Service] 中加入 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE。",
+    "hintPermissionDocker": "請在 docker-compose.yml 中加入 cap_add: [NET_ADMIN] 並使用 network_mode: host，然後重建容器。",
+    "reasonError": "寫入防火牆規則失敗",
+    "hintError": "核心可能缺少 nftables 相關模組（nf_tables、nft_set_hash 等），或 nft 版本過舊（需要 0.9.0 以上）。詳細錯誤如下。"
+  },
+  "ban": {
+    "add": "手動封鎖",
+    "submit": "封鎖",
+    "added": "已封鎖",
+    "removed": "已解除 {key} 的封鎖",
+    "search": "搜尋位址、來源或原因",
+    "empty": "目前沒有被封鎖的 IP",
+    "address": "IP / 網段",
+    "source": "來源",
+    "reason": "原因",
+    "reasonPlaceholder": "選填，例如：異常存取",
+    "count": "次數",
+    "created": "封鎖時間",
+    "until": "剩餘",
+    "permanent": "永久",
+    "unban": "解除",
+    "remainDays": "{d} 天 {h} 小時",
+    "remainHours": "{h} 小時 {m} 分",
+    "remainMinutes": "{m} 分鐘",
+    "sourceManual": "手動",
+    "sourceWeb": "Web 驗證失敗",
+    "sourceTrap": "誘餌連接埠",
+    "sourceScan": "連接埠掃描",
+    "sourceJailDeleted": "已刪除的規則"
+  },
+  "source": {
+    "file": "日誌檔案",
+    "journal": "systemd 日誌",
+    "command": "命令輸出",
+    "docker": "Docker 容器",
+    "event": "Gately 事件",
+    "web": "Web 路徑探測",
+    "tls": "TLS 握手失敗"
+  },
+  "target": {
+    "file": "檔案路徑",
+    "journal": "服務單元",
+    "command": "命令",
+    "docker": "容器名稱",
+    "event": "事件",
+    "web": "監聽",
+    "tls": "監聽"
+  },
+  "event": {
+    "authFailed": "管理後台登入失敗",
+    "wafBlocked": "WAF 攔截請求",
+    "knockFailed": "連接埠敲門被拒絕",
+    "fileAuthFailed": "檔案服務登入失敗"
+  },
+  "sourceHelp": {
+    "file": "持續讀取檔案新增的內容，輪替後自動切換到新檔案。每行一個路徑。",
+    "fileDocker": "Gately 執行在容器中，只能讀取掛載進容器的檔案。例如把主機的 /var/log 以唯讀方式掛載到容器內的 /var/log/host，再填寫 /var/log/host/auth.log。",
+    "journal": "透過 journalctl 讀取指定服務的日誌，每行一個服務單元，例如 ssh.service。",
+    "journalMissing": "本機找不到 journalctl（在容器中或未使用 systemd 的系統），此來源無法使用。",
+    "command": "執行一條持續輸出日誌的命令並讀取其輸出，例如 OpenWrt 的 logread -f；命令結束後自動重新啟動。",
+    "docker": "讀取指定容器的日誌，需要 Docker 管理模組能連線到 Docker。",
+    "event": "統計 Gately 自身的事件，事件中帶有來源 IP，不需要填寫過濾規則。",
+    "web": "統計 Web 服務處理的請求，依監聽、路徑與狀態碼計數，不需要讀取日誌。無論哪個監聽觸發，封鎖都對全部站點與系統防火牆生效。",
+    "tls": "統計 Web 服務 HTTPS 監聽上的 TLS 握手失敗，依失敗類型、監聽與次數封鎖。在握手階段就中斷的探測不會產生 HTTP 請求，路徑探測統計不到。封鎖對全部站點與系統防火牆生效。"
+  },
+  "jail": {
+    "intro": "從日誌中辨識失敗記錄，同一 IP 在統計視窗內達到次數即被封鎖。",
+    "add": "新增規則",
+    "edit": "編輯規則",
+    "fromPreset": "從範本新增",
+    "empty": "還沒有規則。可從範本新增 SSH、Nginx、Vaultwarden 等常見服務。",
+    "deleteConfirm": "刪除這條規則？已產生的封鎖保留到期滿。",
+    "source": "日誌來源",
+    "filter": "過濾規則",
+    "filterHelp": "Go 正規表示式，每行一條，用 <HOST> 表示來源 IP（支援 IPv4 與 IPv6），任一條相符即計一次失敗。",
+    "filterEventPlaceholder": "可留空",
+    "ignore": "排除規則",
+    "ignoreHelp": "選填，每行一條正規表示式；相符的行不計數。",
+    "condition": "觸發條件",
+    "conditionValue": "{window} 內 {count} 次",
+    "within": "內失敗",
+    "timesThenBan": "次即封鎖",
+    "banTime": "封鎖時長",
+    "matches": "相符次數",
+    "bans": "封鎖",
+    "bansValue": "累計 {total}，目前 {active}",
+    "statusRunning": "執行中",
+    "statusOff": "已停用",
+    "statusError": "異常",
+    "testTitle": "測試",
+    "testLines": "日誌樣例",
+    "testPlaceholder": "貼上幾行日誌，測試過濾規則能否取出 IP",
+    "testSummary": "{total} 行中相符 {matched} 行",
+    "testNoMatch": "不相符",
+    "testIgnored": "{host}（白名單）",
+    "allListeners": "全部監聽",
+    "listenersHelp": "留空表示全部監聽。無論哪個監聽觸發，封鎖都對全部站點與系統防火牆生效。",
+    "webPreset": "範本",
+    "webPresetNone": "不使用範本",
+    "paths": "路徑規則",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "每行一條，留空表示全部路徑。* 匹配任意字元（含 /），整條路徑匹配，不區分大小寫，例如 */.env 匹配 /.env 與 /api/.env；以 ~ 開頭為 Go 正規表示式。",
+    "ignorePaths": "排除路徑",
+    "ignorePathsHelp": "選填，寫法同路徑規則；命中的請求不計數。",
+    "anyStatus": "任意狀態碼",
+    "anyStatusHelp": "關閉時只統計 404 與 444（存取了不存在的內容或被中斷連線），正常存取的使用者和共用出口 IP 的使用者不會被誤封。誘餌路徑正常使用者不會存取，可以開啟：單頁應用對任意路徑都回傳 200。",
+    "unknownHost": "只統計未知網域",
+    "unknownHostHelp": "只統計網域沒有匹配任何站點的請求，即由預設站點處理或直接回傳 404 的請求。",
+    "withinWeb": "內命中",
+    "webCount": "統計",
+    "scopeNotFound": "404 與 444",
+    "scopeAnyStatus": "任意狀態碼",
+    "scopeUnknownHost": "僅未知網域",
+    "allPaths": "全部路徑",
+    "morePaths": "另外 {n} 條",
+    "testPaths": "請求路徑",
+    "testPathsPlaceholder": "每行一個路徑，例如 /.env；只測試路徑規則",
+    "testHit": "命中",
+    "tlsKinds": "握手失敗類型",
+    "tlsKindsHelp": "勾選要統計的失敗類型，至少選一種。瀏覽器預連線、手機網路切換也會產生「握手中途中斷」，此類規則的次數宜設得寬鬆。",
+    "withinTls": "內握手失敗",
+    "testReasons": "失敗原因",
+    "testReasonsPlaceholder": "每行一條握手失敗原因，例如 EOF、tls: first record does not look like a TLS handshake；只測試類型"
+  },
+  "trap": {
+    "title": "誘餌連接埠",
+    "help": "在本機沒有使用的連接埠上設下誘餌，任何來源連線這些連接埠即被封鎖。正常使用者不會存取這些連接埠，適合攔截批次掃描。正在監聽的連接埠會自動排除。",
+    "ports": "連接埠",
+    "portsHelp": "以逗號分隔，支援範圍，例如 23,3389,5900-5910。內網與白名單位址不會觸發。",
+    "effective": "生效連接埠：{ports}",
+    "userspace": "防火牆未生效，由 Gately 監聽：{ports}（只能發現完成交握的掃描）",
+    "skipped": "以下連接埠正在被監聽，已排除：{ports}"
+  },
+  "scan": {
+    "title": "連接埠掃描偵測",
+    "help": "統計每個來源連線本機未開放連接埠的次數，每分鐘超過閾值即封鎖。只統計發往本機的新連線，轉發給容器或內網裝置的流量不計入。",
+    "needFirewall": "由核心處理的誘餌連接埠與連接埠掃描偵測都需要防火牆同步生效，詳見上方狀態。",
+    "needRedirect": "目前核心不支援把連線重新導向給 Gately 確認交握（nftables 需要 Linux 5.2 以上，iptables 需要 nat 表的 REDIRECT 目標）：誘餌連接埠改由 Gately 直接監聽，連接埠掃描偵測無法使用。",
+    "handshakeHelp": "連線要完成 TCP 交握才計入，偽造來源位址的 SYN 無法藉此封鎖他人；只送 SYN 不完成交握的掃描（如 masscan）會看到連接埠開放，但不會被封鎖。",
+    "threshold": "閾值",
+    "perMinute": "次 / 分鐘",
+    "thresholdHelp": "同一來源每分鐘連線未開放連接埠超過此次數即封鎖。正常用戶端重試一個關閉的連接埠每分鐘約 5 次，建議不低於 10。",
+    "exclude": "額外開放連接埠",
+    "excludeHelp": "目前有 {count} 個連接埠在監聽，會自動視為開放；由其他程式透過防火牆規則使用的連接埠可在此補充。",
+    "ipv6Strict": "IPv6 嚴格模式",
+    "ipv6StrictHelp": "開啟後，IPv6 來源只能連接開放連接埠（正在監聽的連接埠加上額外開放連接埠），第一次連接其他連接埠即被封鎖，不再依閾值計數；IPv4 仍依閾值偵測。封鎖以 /64 網段為單位，同一網段的其他裝置一併被封，白名單位址不受影響。新開始監聽的連接埠最長約 10 秒後才會視為開放，開啟或重新啟動後約 15 秒才生效；由其他程式透過防火牆規則使用的連接埠務必先加入額外開放連接埠，否則訪客存取時會被封鎖。僅統計 TCP。使用 FTP 服務時請設定被動連接埠範圍，整個範圍會自動計入開放連接埠。"
+  },
+  "settings": {
+    "firewall": "同步到系統防火牆",
+    "firewallHelp": "開啟後在 nftables 中建立 inet gately 表，在核心層丟棄被封鎖位址發來的全部流量（包括發往 Docker 容器與內網裝置的轉發流量）；本機主動存取這些位址（如 DNS、軟體來源）的回應不受影響。關閉或停止 Gately 時規則會被移除。核心沒有 nf_tables（如群暉 DSM）時改用 iptables（legacy）的 mangle 表與 ipset 集合，效果相同。",
+    "firewallUnsupported": "目前系統核心不支援 nftables，開啟也不會生效，可以關閉。",
+    "banSeconds": "預設封鎖時長",
+    "increment": "遞增封鎖",
+    "incrementHelp": "同一位址 30 天內再次被封鎖時，時長依次數加倍。",
+    "maxBanSeconds": "最長封鎖時長",
+    "whitelist": "白名單",
+    "ignorePrivate": "忽略內網位址",
+    "ignorePrivateHelp": "迴環、私有位址、100.64.0.0/10（電信級 NAT 與 Tailscale）、鏈路本地位址，以及本機網卡所在的 IPv6 /64 網段不會被自動封鎖，誘餌連接埠與掃描偵測也不統計它們。",
+    "ignoreList": "白名單位址",
+    "ignoreListHelp": "每行一個 IP 或 CIDR 網段，不會被自動封鎖。手動封鎖不受白名單限制。"
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH（日誌檔案）",
+      "desc": "讀取 /var/log/auth.log，RHEL 系為 /var/log/secure"
+    },
+    "sshd-journal": {
+      "name": "SSH（systemd 日誌）",
+      "desc": "讀取 ssh.service / sshd.service 的日誌"
+    },
+    "dropbear": {
+      "name": "Dropbear（OpenWrt）",
+      "desc": "透過 logread -f 讀取 OpenWrt 的 SSH 登入失敗"
+    },
+    "nginx-http-auth": {
+      "name": "Nginx 基本驗證",
+      "desc": "error.log 中的使用者名稱或密碼錯誤"
+    },
+    "nginx-botsearch": {
+      "name": "Nginx 惡意掃描",
+      "desc": "access.log 中探測 wp-login、.env、phpMyAdmin 等路徑的請求"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "讀取容器 vaultwarden 的登入失敗與兩步驟驗證失敗"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "讀取容器 homeassistant 的登入失敗（需開啟 http 日誌）"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "讀取 pvedaemon 的網頁登入失敗"
+    },
+    "gately-admin": {
+      "name": "Gately 管理後台登入",
+      "desc": "管理後台登入失敗（密碼、兩步驟驗證、通行金鑰）"
+    },
+    "gately-waf": {
+      "name": "WAF 攔截",
+      "desc": "被 WAF 多次攔截的來源。站點經 CDN 回源（以請求標頭傳遞真實 IP）時不要使用，否則封鎖的會是 CDN 節點"
+    },
+    "gately-knock": {
+      "name": "連接埠敲門失敗",
+      "desc": "多次傳送認證失敗、重放或請求未授權連接埠的敲門封包的來源（同一來源每 5 秒最多計一次）"
+    },
+    "gately-files": {
+      "name": "檔案服務登入失敗",
+      "desc": "WebDAV、FTP、SMB 登入失敗或因失敗過多被拒絕的來源（同一來源每 5 秒最多計一次）"
+    },
+    "web-decoy": {
+      "name": "Web 誘餌路徑",
+      "desc": "存取 /.env、/.git、wp-login.php 等掃描器常探測的路徑一次即封鎖，任何狀態碼都計數。站點本身是 WordPress、phpMyAdmin 等程式時先刪掉對應的行"
+    },
+    "web-unknown-host": {
+      "name": "未知網域掃描",
+      "desc": "以 IP 或未設定的網域存取（由預設站點處理或直接回傳 404），1 分鐘內 5 次即封鎖"
+    },
+    "web-404": {
+      "name": "Web 404 探測",
+      "desc": "1 分鐘內 10 次存取不存在的路徑（404 或 444）即封鎖，已排除 favicon、robots.txt 等常見路徑"
+    },
+    "tls-probe": {
+      "name": "TLS 異常握手",
+      "desc": "傳送明文 HTTP、過低協定版本或無法協商參數的來源，1 分鐘內 5 次即封鎖，正常瀏覽器不會產生這類失敗"
+    },
+    "tls-abort": {
+      "name": "TLS 握手中斷",
+      "desc": "握手中途中斷、被重設或逾時，1 分鐘內 20 次即封鎖；瀏覽器預連線與不穩定的網路也會產生這類失敗，次數不宜調低"
+    }
+  },
+  "tlsKind": {
+    "eof": "握手中途中斷（EOF）",
+    "reset": "連線被重設",
+    "timeout": "握手逾時",
+    "protocol": "非 TLS 或協定錯誤",
+    "negotiation": "無法協商參數",
+    "nocert": "未知網域（無憑證）",
+    "alert": "客戶端中止（TLS 警示）",
+    "other": "其他"
+  },
+  "tlsKindHelp": {
+    "eof": "對端連上後直接關閉或握手中途中斷，連接埠探測常見；瀏覽器預連線也會出現。",
+    "reset": "對端重設了連線（connection reset、broken pipe）。",
+    "timeout": "對端連上後遲遲不完成握手。",
+    "protocol": "對端送來明文 HTTP、SSLv2、亂碼或過低的協定版本，正常瀏覽器不會出現。",
+    "negotiation": "雙方沒有共同的加密套件、金鑰交換、曲線或應用層協定。",
+    "nocert": "請求的網域不屬於任何站點（沒有憑證）。站點明確填寫了網域卻缺憑證屬於設定問題，不會計入。",
+    "alert": "對端送來 TLS 警示後中止，例如不信任本機憑證；多半是客戶端自身設定，不建議用來封鎖。",
+    "other": "不屬於以上任何類別的失敗。"
+  }
+}

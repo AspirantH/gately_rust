@@ -1,0 +1,23 @@
+{
+  "title": "Serveur SMB",
+  "desc": "Partagez des répertoires locaux en SMB avec Windows, macOS, Linux, téléphones et téléviseurs",
+  "service": "Service",
+  "listenIp": "Adresse d’écoute",
+  "listenIpPlaceholder": "Laisser vide pour écouter sur toutes les adresses",
+  "port": "Port",
+  "portHelp": "Windows se connecte uniquement au port 445 ; si Samba ou un autre service utilise déjà le 445 sur cet hôte, choisissez un autre port, que macOS, Linux et la plupart des lecteurs peuvent indiquer",
+  "encryption": "Chiffrement obligatoire",
+  "encryptionHelp": "Exige le chiffrement SMB 3 pour chaque connexion ; les anciens appareils et certains téléviseurs limités à SMB 2 ne pourront plus se connecter",
+  "mdnsHelp": "Affiche ce service dans Réseau du Finder de macOS, dans les gestionnaires de fichiers Linux et les autres clients Bonjour",
+  "usersDesc": "Chaque répertoire est un partage ; un répertoire unique porte le nom de l'utilisateur",
+  "mountSummary": "{count} partages",
+  "shareName": "Nom du partage",
+  "connect": "Adresses de connexion",
+  "connectDesc": "Générées à partir des paramètres enregistrés, avec l’hôte que vous consultez",
+  "user": "Utilisateur",
+  "windowsPortOnly": "Port différent de 445, Windows ne peut pas se connecter directement",
+  "statusOff": "Désactivé",
+  "statusError": "Échec du démarrage",
+  "statusNotRunning": "Arrêté",
+  "unsupported": "Le service SMB n’est pas disponible sur ce système ; seuls Linux et macOS sont pris en charge"
+}

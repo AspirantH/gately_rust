@@ -1,0 +1,34 @@
+{
+  "title": "Gemeinsame Benutzer",
+  "cardDesc": "Gemeinsam für WebDAV, FTP und SMB, verwaltet im Tab Gemeinsame Benutzer der Seite Dateifreigabe",
+  "usersDesc": "Speichern gilt sofort für WebDAV, FTP und SMB",
+  "enable": "Gemeinsame Benutzer erlauben",
+  "count": "{count} gemeinsame Benutzer",
+  "none": "Noch keine gemeinsamen Benutzer",
+  "off": "Gemeinsame Benutzer können sich bei diesem Dienst nicht anmelden",
+  "manage": "Gemeinsame Benutzer verwalten",
+  "help": "Gemeinsame Benutzer haben wie die lokalen Benutzer jedes Dienstes ein Passwort und Verzeichnisse und werden an einer Stelle gepflegt. Hat ein Dienst einen lokalen Benutzer mit demselben Namen, wird in diesem Dienst nur der lokale Benutzer geprüft (bei SMB ohne Beachtung der Groß-/Kleinschreibung). SMB braucht Klartext-Passwörter, Benutzer- und Verzeichnisnamen dürfen keine Zeichen wie \" / \\ [ ] : ; {'|'} = , + * ? < > enthalten, und bei mehreren Verzeichnissen ist jeder Verzeichnisname der SMB-Freigabename.",
+  "loadError": "Die Konfiguration der gemeinsamen Benutzer ist ungültig, sie können sich nicht anmelden; korrigieren und speichern, um sie wiederherzustellen: {error}",
+  "shadowed": "Gleicher Name wie ein lokaler Benutzer, der lokale Benutzer wird geprüft: {names}",
+  "issue": {
+    "name": "{name}: der Benutzername kann nicht für SMB verwendet werden",
+    "bcrypt": "{name}: das Passwort ist ein bcrypt-Hash; SMB braucht das Klartextpasswort, bitte neu setzen",
+    "share": "{name}: ein Verzeichnisname ist als SMB-Freigabename ungültig oder doppelt"
+  },
+  "page": {
+    "title": "Gemeinsame Dateibenutzer",
+    "desc": "Benutzer, die WebDAV, FTP und SMB gemeinsam nutzen, zentral verwaltet"
+  },
+  "services": {
+    "title": "Dienste",
+    "desc": "Ob gemeinsame Benutzer sich anmelden dürfen, wird auf der Seite des jeweiligen Dienstes eingestellt",
+    "on": "Gemeinsame Benutzer erlaubt",
+    "off": "Gemeinsame Benutzer nicht erlaubt",
+    "disabled": "Dienst deaktiviert",
+    "none": "Die Module WebDAV, FTP und SMB sind alle ausgeschaltet"
+  },
+  "selfService": {
+    "title": "Passwort selbst ändern",
+    "help": "Wenn aktiviert, können gemeinsame Dateibenutzer ihr Passwort unter {path} auf jeder Webdienst-Site mit Web-Authentifizierung selbst ändern, nach Eingabe des aktuellen Passworts; WebDAV, FTP und SMB verwenden sofort das neue Passwort. Klartext-Passwörter bleiben im Klartext, bcrypt-Hashes bleiben gehasht"
+  }
+}

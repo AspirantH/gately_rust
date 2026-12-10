@@ -1,0 +1,34 @@
+{
+  "title": "Shared users",
+  "cardDesc": "Shared by WebDAV, FTP and SMB and managed on the Shared users tab of the File Sharing page",
+  "usersDesc": "Saving applies to WebDAV, FTP and SMB at once",
+  "enable": "Allow shared users",
+  "count": "{count} shared users",
+  "none": "No shared users yet",
+  "off": "Shared users cannot sign in to this service",
+  "manage": "Manage shared users",
+  "help": "Shared users have a password and directories just like the local users of each service and are kept in one place. When a service has a local user with the same name, only the local user is checked in that service (case-insensitive for SMB). SMB needs plain passwords, user and directory names cannot contain characters such as \" / \\ [ ] : ; {'|'} = , + * ? < >, and with several directories each directory name is the SMB share name.",
+  "loadError": "The shared user configuration is invalid and shared users cannot sign in; fix it and save to restore them: {error}",
+  "shadowed": "Same name as a local user, the local user is checked: {names}",
+  "issue": {
+    "name": "{name}: the user name cannot be used for SMB",
+    "bcrypt": "{name}: the password is a bcrypt hash; SMB needs the plain password, please set it again",
+    "share": "{name}: a directory name cannot be used as an SMB share name or is duplicated"
+  },
+  "page": {
+    "title": "File shared users",
+    "desc": "Users shared by WebDAV, FTP and SMB, managed in one place"
+  },
+  "services": {
+    "title": "Services",
+    "desc": "Whether shared users may sign in is set on each service page",
+    "on": "Shared users allowed",
+    "off": "Shared users not allowed",
+    "disabled": "Service disabled",
+    "none": "The WebDAV, FTP and SMB modules are all turned off"
+  },
+  "selfService": {
+    "title": "Self-service password change",
+    "help": "When on, shared file users can change their own password at {path} on any web service site with web authentication, after entering the current password; WebDAV, FTP and SMB use the new password right away. Plaintext passwords stay plaintext and bcrypt hashes stay hashed"
+  }
+}

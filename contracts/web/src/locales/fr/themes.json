@@ -1,0 +1,54 @@
+{
+  "emerald": {
+    "name": "Émeraude",
+    "desc": "Par défaut · calme et net"
+  },
+  "ocean": {
+    "name": "Océan",
+    "desc": "Côte bleu profond · frais et net"
+  },
+  "fresh": {
+    "name": "Fraîcheur",
+    "desc": "Menthe et citron vert · lumineux et léger"
+  },
+  "sakura": {
+    "name": "Sakura",
+    "desc": "Rose tendre · chaleureux et doux"
+  },
+  "sunset": {
+    "name": "Coucher de soleil",
+    "desc": "Ambre et orange · chaud et riche"
+  },
+  "midnight": {
+    "name": "Minuit",
+    "desc": "Ciel nocturne indigo · concentration immersive"
+  },
+  "punk": {
+    "name": "Punk",
+    "desc": "Rose néon et cyan · cyberpunk tranchant"
+  },
+  "github": {
+    "desc": "Couleurs GitHub · familières et nettes"
+  },
+  "nord": {
+    "desc": "Bleu glacier arctique · doux et froid"
+  },
+  "dracula": {
+    "desc": "Violet et rose vampire · un classique des développeurs"
+  },
+  "catppuccin": {
+    "desc": "Pastels doux · Latte / Mocha"
+  },
+  "tokyoNight": {
+    "desc": "Tokyo la nuit · bleu et violet néon"
+  },
+  "gruvbox": {
+    "desc": "Jaune rétro chaleureux · doux pour les yeux"
+  },
+  "rosePine": {
+    "desc": "Rose et pin · discret et élégant"
+  },
+  "solarized": {
+    "desc": "Classique précis · équilibre chaud et froid"
+  }
+}

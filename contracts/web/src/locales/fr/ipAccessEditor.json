@@ -1,0 +1,21 @@
+{
+  "title": "Contrôle d'accès IP",
+  "off": "Désactivé",
+  "whitelist": "Liste d'autorisation",
+  "blacklist": "Liste de blocage",
+  "help": "Décide d'après l'IP source si un client peut se connecter, vérifié avant la connexion à la cible. Les adresses bannies par la Prévention des intrusions sont toujours refusées, même si elles figurent dans la liste d'autorisation. Si un proxy inverse ou un autre relais se trouve devant la règle, la source vue est son adresse.",
+  "range": "IP / sous-réseaux",
+  "rangePlaceholder": "Une par ligne, par ex. 192.168.1.0/24",
+  "sets": "Listes abonnées",
+  "setsPlaceholder": "Choisir des listes d'IP abonnées (facultatif)",
+  "setsEmpty": "Aucune liste abonnée pour l'instant ; ajoutez-en dans les paramètres globaux des Services Web",
+  "setNotLoaded": "non chargée",
+  "ipDeny": "Liste de refus prioritaire",
+  "ipDenyHelp": "Une IP ou un sous-réseau par ligne. Les sources concernées sont toujours refusées, avant la liste d'autorisation et la liste de blocage et quel que soit le mode ci-dessus ; une adresse figurant aussi dans la liste d'autorisation est refusée. Utile pour un refus prioritaire, par exemple abonné à un flux d'IP malveillantes tout en gardant une liste d'autorisation",
+  "ipDenySets": "Listes à refuser",
+  "setsHelp": "Vérifiées avec les plages ci-dessus ; correspondre à l'une d'elles revient à figurer dans la liste. Une liste actualisée s'applique immédiatement, sans redémarrer la règle",
+  "setsWhitelistHelp": "Vérifiées avec les plages ci-dessus ; correspondre à l'une d'elles autorise la connexion. Une liste actualisée s'applique immédiatement, sans redémarrer la règle. Les listes sont téléchargées périodiquement par le module Services Web et comptent comme vides jusqu'au premier téléchargement réussi",
+  "denied": "Refusés",
+  "knock": "Frappe requise",
+  "knockHelp": "Une fois une règle de port knocking choisie, l'adresse source doit aussi avoir frappé avec succès via fwknop, et ne peut établir de nouvelles connexions que pendant la durée d'accès ; les autres connexions sont coupées. Gately décide lui-même, sans droits sur le pare-feu. Si une liste est aussi définie, les deux conditions doivent être remplies."
+}

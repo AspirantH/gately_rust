@@ -1,0 +1,24 @@
+{
+  "keyPlaceholder": "식별자, 예: github",
+  "namePlaceholder": "표시 이름",
+  "clientIdPlaceholder": "Client ID (QQ는 APP ID)",
+  "clientSecretPlaceholder": "Client Secret (QQ는 APP Key)",
+  "issuerPlaceholder": "Issuer, 예: https://login.example.com",
+  "identityClaim": "ID 필드",
+  "claimAuto": "자동(이메일 인증됨이면 이메일, 아니면 sub)",
+  "claimEmail": "이메일(인증 필수)",
+  "claimUsername": "preferred_username",
+  "claimSub": "sub(고정 ID)",
+  "identityClaimHint": "로그인 ID로 표시·기록할 필드를 정합니다. 허용 목록에는 해당 필드, sub, 인증된 이메일 중 무엇이든 쓸 수 있습니다. 이메일을 선택하면 인증된 이메일이 없을 때 로그인이 거부됩니다. 사용자 이름은 변경 가능한 제공자가 많아 여기서 선택한 경우에만 사용됩니다.",
+  "identityClaimUsernameWarn": "사용자 이름을 선택하면 ID 공급자에서 사용자가 자기 사용자 이름을 바꿀 수 없는지 확인하세요. 바꿀 수 있으면 허용 목록에 있는 다른 사람의 사용자 이름으로 바꿔 로그인할 수 있습니다. 이메일 형식의 사용자 이름은 본인의 확인된 이메일과, 숫자로만 된 사용자 이름은 본인의 sub와 같아야 하며 그렇지 않으면 로그인이 거부됩니다.",
+  "proxyPlaceholder": "프록시(선택), 예: http://127.0.0.1:7890 또는 socks5://127.0.0.1:7890",
+  "proxyHint": "서버가 토큰을 교환하고 사용자 정보를 조회할 때 이 프록시를 통해 제공자에 접속합니다. 서버가 Google 등에 직접 연결할 수 없을 때 사용합니다. 이 로그인 방식에만 적용되며, 비워 두면 직접 연결합니다. Docker에서는 127.0.0.1이 컨테이너 자신이므로 호스트 주소를 입력하세요.",
+  "addProvider": "로그인 방식 추가",
+  "oidc": "범용 OIDC",
+  "hints": {
+    "github": "GitHub → Settings → Developer settings → OAuth Apps에서 앱을 만드세요. ID에는 로그인 이름 또는 숫자 ID를 쓸 수 있으며, 숫자 ID는 이름을 바꿔도 유효합니다.",
+    "google": "Google Cloud Console에서 OAuth 클라이언트(웹 애플리케이션)를 만드세요. ID에는 인증된 이메일 또는 sub를 쓸 수 있습니다.",
+    "qq": "QQ 커넥트에서 웹사이트 앱을 만드세요. openid는 앱마다 다르며, 첫 로그인이 거부되면 화면에 계정 식별자가 표시되므로 허용 목록에 추가하면 됩니다.",
+    "oidc": "OIDC 디스커버리 문서를 지원하는 모든 서비스(Authentik, Keycloak, Casdoor 등)를 사용할 수 있습니다. ID에는 인증된 이메일 또는 sub를 쓸 수 있습니다."
+  }
+}

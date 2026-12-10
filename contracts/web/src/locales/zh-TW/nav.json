@@ -1,0 +1,190 @@
+{
+  "login": "登入",
+  "groups": {
+    "network": "網路",
+    "security": "安全",
+    "tunnel": "組網與穿透",
+    "web": "Web",
+    "storage": "檔案服務",
+    "host": "主機管理",
+    "automation": "自動化",
+    "monitor": "監控與診斷",
+    "system": "系統"
+  },
+  "items": {
+    "overview": {
+      "title": "概覽"
+    },
+    "portforward": {
+      "title": "連接埠轉發",
+      "desc": "TCP / UDP 連接埠轉發與負載平衡"
+    },
+    "protoroute": {
+      "title": "協定分流",
+      "desc": "依協定、SNI 與 Host 共用連接埠，取代 sslh 與 haproxy SNI 分流"
+    },
+    "ddns": {
+      "title": "動態網域",
+      "desc": "公網 IP 變動時自動更新解析"
+    },
+    "guard": {
+      "title": "入侵防護",
+      "desc": "封鎖惡意 IP，聯動系統防火牆"
+    },
+    "knock": {
+      "title": "連接埠敲門",
+      "desc": "敲門成功才放行 SSH 等連接埠"
+    },
+    "stun": {
+      "title": "STUN 穿透",
+      "desc": "NAT1 網路下無公網 IP 穿透"
+    },
+    "mesh": {
+      "title": "組網"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "加入 Tailscale / Headscale 組網"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "加入 NetBird 官方雲或自建組網"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "加入 EasyTier 組網（P2P 優先，支援自建中繼）"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "frpc / frps 內網穿透"
+    },
+    "cloudflared": {
+      "title": "Cloudflare 通道",
+      "desc": "無需公網 IP 發佈內網服務"
+    },
+    "web": {
+      "title": "Web 服務",
+      "desc": "反向代理、重新導向與靜態網站"
+    },
+    "webtopology": {
+      "title": "網路拓撲"
+    },
+    "webvisitors": {
+      "title": "訪客稽核"
+    },
+    "webpanels": {
+      "title": "導覽面板"
+    },
+    "waf": {
+      "title": "WAF 防火牆",
+      "desc": "基於 OWASP CRS 的應用程式防火牆"
+    },
+    "ssl": {
+      "title": "SSL 憑證",
+      "desc": "ACME 自動申請與續簽"
+    },
+    "webusers": {
+      "title": "認證使用者",
+      "desc": "Web 服務的共用使用者與 OIDC 身分提供者"
+    },
+    "storage": {
+      "title": "儲存掛載",
+      "desc": "掛載本機目錄、遠端 WebDAV 或 SMB 共用，線上管理檔案"
+    },
+    "files": {
+      "title": "檔案共用"
+    },
+    "webdav": {
+      "title": "WebDAV 服務",
+      "desc": "WebDAV 檔案分享服務"
+    },
+    "ftp": {
+      "title": "FTP 服務",
+      "desc": "FTP / FTPS 檔案分享服務"
+    },
+    "smb": {
+      "title": "SMB 服務",
+      "desc": "SMB 檔案分享服務"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "網頁檔案管理器，支援預覽與分享"
+    },
+    "fileusers": {
+      "title": "檔案共用使用者",
+      "desc": "WebDAV、FTP、SMB 共用的使用者"
+    },
+    "wol": {
+      "title": "網路喚醒",
+      "desc": "遠端喚醒區域網路裝置"
+    },
+    "terminal": {
+      "title": "Web 終端機",
+      "desc": "瀏覽器中的 SSH 與本機 Shell"
+    },
+    "nettools": {
+      "title": "網路診斷",
+      "desc": "Ping、路由追蹤、連接埠探測、DNS 與區域網路掃描"
+    },
+    "diagnostics": {
+      "title": "診斷"
+    },
+    "selfcheck": {
+      "title": "系統自檢"
+    },
+    "diagBundle": {
+      "title": "診斷包"
+    },
+    "docker": {
+      "title": "Docker 管理",
+      "desc": "容器管理與映像檔更新"
+    },
+    "cron": {
+      "title": "排程工作",
+      "desc": "定時執行命令或 HTTP 請求"
+    },
+    "notify": {
+      "title": "通知中心",
+      "desc": "事件推送到 Telegram、電子郵件、企業微信等"
+    },
+    "ntfy": {
+      "title": "ntfy 推送服務",
+      "desc": "自建 ntfy，一鍵安裝"
+    },
+    "perf": {
+      "title": "效能監控",
+      "desc": "效能趨勢與門檻告警"
+    },
+    "logsHub": {
+      "title": "日誌"
+    },
+    "logs": {
+      "title": "系統日誌"
+    },
+    "audit": {
+      "title": "操作稽核"
+    },
+    "history": {
+      "title": "設定歷史"
+    },
+    "apiTokens": {
+      "title": "API 權杖"
+    },
+    "apiDocs": {
+      "title": "API 文件"
+    },
+    "settings": {
+      "title": "設定"
+    },
+    "about": {
+      "title": "關於"
+    }
+  },
+  "tabs": {
+    "webSites": "站點",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "共用使用者"
+  }
+}

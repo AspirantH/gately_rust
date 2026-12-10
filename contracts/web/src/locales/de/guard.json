@@ -1,0 +1,293 @@
+{
+  "title": "Einbruchschutz",
+  "desc": "Schutz im Stil von fail2ban: findet bösartige IPs über Protokollregeln, Köderports und Portscan-Erkennung, sperrt sie und überträgt die Sperren in die System-Firewall (nftables / iptables + ipset)",
+  "savedApplied": "Gespeichert und angewendet",
+  "banTime": "Sperrdauer",
+  "banTimeDefaultValue": "Standard ({d})",
+  "tabs": {
+    "bans": "Sperren ({count})",
+    "jails": "Protokollregeln",
+    "scan": "Köderports & Scans",
+    "settings": "Einstellungen"
+  },
+  "unit": {
+    "seconds": "{n} s",
+    "minutes": "{n} min",
+    "hours": "{n} h",
+    "days": "{n} T"
+  },
+  "fw": {
+    "title": "System-Firewall",
+    "viewRules": "Regeln anzeigen",
+    "rulesTitle": "Von Gately in nftables geschriebene Regeln (Tabelle inet gately)",
+    "rulesTitleIpt": "Von Gately in iptables geschriebene Regeln (GATELY_*-Ketten in der mangle-Tabelle und ipset-Sets)",
+    "active": "Aktiv",
+    "inactive": "Nicht aktiv",
+    "unavailable": "Nicht verfügbar",
+    "disabled": "Aus",
+    "activeBans": "Gesperrt",
+    "dropped": "Verworfene Pakete",
+    "trapHits": "Köderport-Treffer",
+    "scanHits": "Erkannte Scans",
+    "disabledTitle": "Firewall-Synchronisierung ist aus",
+    "disabledHint": "Sperren gelten nur für Gatelys eigene Dienste (Portweiterleitung, Webdienst, STUN, WebDAV, FTP, SMB und Verwaltungsoberfläche). Köderports bedient Gately selbst, die Portscan-Erkennung ist nicht verfügbar. In den Einstellungen einschalten.",
+    "reasonOS": "Dieses System hat kein nftables",
+    "hintOS": "Die Firewall-Synchronisierung gibt es nur unter Linux. Sperren gelten weiterhin für Gatelys eigene Dienste, Köderports bedient Gately selbst, die Portscan-Erkennung ist nicht verfügbar.",
+    "reasonUnsupported": "Der Systemkernel unterstützt nftables nicht",
+    "hintUnsupported": "Im Kernel ist nf_tables nicht aktiviert (z. B. Synology DSM) und es wurden kein nutzbares iptables (legacy) und ipset gefunden, daher wurden die Wiederholungsversuche beendet. Bei Docker auf das neueste Image aktualisieren (es enthält iptables-legacy und ipset); bei direkter Installation ipset und iptables (legacy-Variante) installieren und dann unter Einstellungen einmal speichern. Bis dahin gelten Sperren für die Dienste von Gately (Portweiterleitung, Webdienst, STUN, WebDAV, FTP, SMB und Verwaltungsoberfläche), Köderports bedient Gately selbst und die Portscan-Erkennung ist nicht verfügbar.",
+    "reasonMissing": "Befehl nft nicht gefunden",
+    "hintMissing": "Installieren Sie nftables (Debian / Ubuntu: apt install nftables; OpenWrt ab 22.03 bringt es mit). Danach die Einstellungen einmal speichern.",
+    "hintMissingDocker": "Dieses Image enthält kein nft. Aktualisieren Sie auf das neueste Image.",
+    "reasonPermission": "Keine Berechtigung zum Ändern der Firewall",
+    "hintPermission": "Schreiben in nftables erfordert root oder CAP_NET_ADMIN. Für einen systemd-Dienst unter [Service] AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE ergänzen.",
+    "hintPermissionDocker": "Ergänzen Sie cap_add: [NET_ADMIN] in docker-compose.yml, verwenden Sie network_mode: host und erstellen Sie den Container neu.",
+    "reasonError": "Schreiben der Firewall-Regeln fehlgeschlagen",
+    "hintError": "Dem Kernel fehlen möglicherweise nftables-Module (nf_tables, nft_set_hash usw.) oder nft ist zu alt (0.9.0 oder neuer nötig). Details unten."
+  },
+  "ban": {
+    "add": "Manuell sperren",
+    "submit": "Sperren",
+    "added": "Gesperrt",
+    "removed": "Sperre von {key} aufgehoben",
+    "search": "Adresse, Quelle oder Grund suchen",
+    "empty": "Keine IP ist gesperrt",
+    "address": "IP / Netz",
+    "source": "Quelle",
+    "reason": "Grund",
+    "reasonPlaceholder": "Optional, z. B. verdächtiger Zugriff",
+    "count": "Anzahl",
+    "created": "Gesperrt am",
+    "until": "Verbleibend",
+    "permanent": "Dauerhaft",
+    "unban": "Entsperren",
+    "remainDays": "{d} T {h} h",
+    "remainHours": "{h} h {m} min",
+    "remainMinutes": "{m} min",
+    "sourceManual": "Manuell",
+    "sourceWeb": "Web-Anmeldefehler",
+    "sourceTrap": "Köderport",
+    "sourceScan": "Portscan",
+    "sourceJailDeleted": "Gelöschte Regel"
+  },
+  "source": {
+    "file": "Protokolldatei",
+    "journal": "systemd-Journal",
+    "command": "Befehlsausgabe",
+    "docker": "Docker-Container",
+    "event": "Gately-Ereignis",
+    "web": "Web-Pfadsondierung",
+    "tls": "TLS-Handshake-Fehler"
+  },
+  "target": {
+    "file": "Dateipfad",
+    "journal": "Diensteinheit",
+    "command": "Befehl",
+    "docker": "Container",
+    "event": "Ereignis",
+    "web": "Listener",
+    "tls": "Listener"
+  },
+  "event": {
+    "authFailed": "Fehlgeschlagene Anmeldung an der Oberfläche",
+    "wafBlocked": "Von der WAF blockierte Anfrage",
+    "knockFailed": "Port-Knocking abgelehnt",
+    "fileAuthFailed": "Fehlgeschlagene Anmeldung beim Dateidienst"
+  },
+  "sourceHelp": {
+    "file": "Liest neu angehängte Zeilen und wechselt nach einer Rotation zur neuen Datei. Ein Pfad pro Zeile.",
+    "fileDocker": "Gately läuft in einem Container und kann nur hineingemountete Dateien lesen. Mounten Sie z. B. /var/log des Hosts schreibgeschützt nach /var/log/host im Container und geben Sie /var/log/host/auth.log an.",
+    "journal": "Liest das Protokoll des Dienstes über journalctl. Eine Einheit pro Zeile, z. B. ssh.service.",
+    "journalMissing": "journalctl wurde nicht gefunden (in einem Container oder auf einem System ohne systemd), daher ist diese Quelle nicht verfügbar.",
+    "command": "Führt einen Befehl aus, der fortlaufend Protokollzeilen ausgibt, und liest seine Ausgabe, z. B. logread -f unter OpenWrt. Der Befehl wird nach dem Beenden neu gestartet.",
+    "docker": "Liest das Protokoll des Containers. Das Docker-Modul muss Docker erreichen können.",
+    "event": "Zählt Gatelys eigene Ereignisse, die die Quell-IP enthalten. Kein Filter nötig.",
+    "web": "Zählt die vom Webdienst verarbeiteten Anfragen nach Listener, Pfad und Statuscode, ganz ohne Protokolle zu lesen. Egal welcher Listener auslöst: Die Sperre gilt für alle Sites und die Systemfirewall.",
+    "tls": "Zählt TLS-Handshake-Fehler auf den HTTPS-Listenern des Webdienstes nach Fehlertyp, Listener und Anzahl. Sonden, die mitten im Handshake abbrechen, senden nie eine HTTP-Anfrage; die Pfaderkennung sieht sie nicht. Die Sperre gilt für alle Sites und die System-Firewall."
+  },
+  "jail": {
+    "intro": "Findet Fehlschläge in Protokollen. Eine IP, die die Anzahl im Zeitfenster erreicht, wird gesperrt.",
+    "add": "Regel hinzufügen",
+    "edit": "Regel bearbeiten",
+    "fromPreset": "Aus Vorlage",
+    "empty": "Noch keine Regeln. Fügen Sie gängige Dienste wie SSH, Nginx oder Vaultwarden aus einer Vorlage hinzu.",
+    "deleteConfirm": "Diese Regel löschen? Bestehende Sperren bleiben bis zum Ablauf.",
+    "source": "Protokollquelle",
+    "filter": "Filter",
+    "filterHelp": "Reguläre Ausdrücke (Go), einer pro Zeile. <HOST> steht für die Quell-IP (IPv4 und IPv6). Jede Zeile, die einem Filter entspricht, zählt als ein Fehlschlag.",
+    "filterEventPlaceholder": "Optional",
+    "ignore": "Ausnahmen",
+    "ignoreHelp": "Optionale reguläre Ausdrücke, einer pro Zeile. Passende Zeilen werden nicht gezählt.",
+    "condition": "Auslöser",
+    "conditionValue": "{count}-mal in {window}",
+    "within": "Zeitfenster,",
+    "timesThenBan": "Fehlschläge, dann Sperre",
+    "banTime": "Sperrdauer",
+    "matches": "Treffer",
+    "bans": "Sperren",
+    "bansValue": "{total} insgesamt, {active} aktiv",
+    "statusRunning": "Läuft",
+    "statusOff": "Deaktiviert",
+    "statusError": "Fehler",
+    "testTitle": "Test",
+    "testLines": "Beispielzeilen",
+    "testPlaceholder": "Fügen Sie einige Protokollzeilen ein, um zu prüfen, ob die Filter die IP finden",
+    "testSummary": "{matched} von {total} Zeilen passen",
+    "testNoMatch": "Kein Treffer",
+    "testIgnored": "{host} (Whitelist)",
+    "allListeners": "Alle Listener",
+    "listenersHelp": "Leer lassen für alle Listener. Egal welcher Listener auslöst: Die Sperre gilt für alle Sites und die Systemfirewall.",
+    "webPreset": "Vorlage",
+    "webPresetNone": "Keine Vorlage",
+    "paths": "Pfade",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "Einer pro Zeile; leer für alle Pfade. * passt auf beliebige Zeichen (auch /), verglichen wird der ganze Pfad ohne Beachtung der Groß-/Kleinschreibung. Beispiel: */.env passt auf /.env und /api/.env. Zeilen mit ~ am Anfang sind reguläre Ausdrücke in Go-Syntax.",
+    "ignorePaths": "Ausgenommene Pfade",
+    "ignorePathsHelp": "Optional, gleiche Syntax wie Pfade. Passende Anfragen werden nicht gezählt.",
+    "anyStatus": "Jeder Statuscode",
+    "anyStatusHelp": "Ausgeschaltet werden nur 404 und 444 (nicht vorhandene Inhalte oder getrennte Verbindung) gezählt, damit normale Besucher und Nutzer mit gemeinsamer Ausgangs-IP nicht versehentlich gesperrt werden. Köderpfade rufen normale Nutzer nie auf, dort kann es eingeschaltet werden: Single-Page-Apps liefern für jeden Pfad 200.",
+    "unknownHost": "Nur unbekannte Domains",
+    "unknownHostHelp": "Zählt nur Anfragen, deren Domain zu keiner Site passt, also solche, die die Standardsite verarbeitet oder die mit 404 beantwortet werden.",
+    "withinWeb": "Fenster,",
+    "webCount": "Gezählt",
+    "scopeNotFound": "404 und 444",
+    "scopeAnyStatus": "Jeder Statuscode",
+    "scopeUnknownHost": "nur unbekannte Domains",
+    "allPaths": "Alle Pfade",
+    "morePaths": "{n} weitere",
+    "testPaths": "Anfragepfade",
+    "testPathsPlaceholder": "Ein Pfad pro Zeile, etwa /.env. Getestet werden nur die Pfadregeln",
+    "testHit": "Treffer",
+    "tlsKinds": "Fehlertypen",
+    "tlsKindsHelp": "Die zu zählenden Fehlertypen auswählen, mindestens einen. Auch Browser-Preconnects und Mobilfunk-Wechsel verursachen „Abbruch mitten im Handshake“, daher die Anzahl großzügig wählen.",
+    "withinTls": "Handshake-Fehler innerhalb",
+    "testReasons": "Fehlergründe",
+    "testReasonsPlaceholder": "Ein Handshake-Fehlergrund pro Zeile, z. B. EOF oder tls: first record does not look like a TLS handshake; getestet wird nur der Typ"
+  },
+  "trap": {
+    "title": "Köderports",
+    "help": "Legt Köder auf Ports, die dieser Host nicht nutzt. Jede Quelle, die sich dorthin verbindet, wird gesperrt. Normale Nutzer greifen nie auf diese Ports zu, daher fängt das Massenscans gut ab. Ports, auf denen gelauscht wird, werden automatisch ausgenommen.",
+    "ports": "Ports",
+    "portsHelp": "Kommagetrennt, Bereiche erlaubt, z. B. 23,3389,5900-5910. LAN- und Whitelist-Adressen lösen sie nicht aus.",
+    "effective": "Aktive Ports: {ports}",
+    "userspace": "Firewall nicht aktiv, Gately lauscht auf: {ports} (erkennt nur Scans, die den Verbindungsaufbau abschließen)",
+    "skipped": "Diese Ports sind belegt und wurden ausgenommen: {ports}"
+  },
+  "scan": {
+    "title": "Portscan-Erkennung",
+    "help": "Zählt, wie oft jede Quelle sich zu nicht geöffneten Ports dieses Hosts verbindet, und sperrt sie, wenn der Schwellenwert pro Minute überschritten wird. Es zählen nur neue Verbindungen zu diesem Host; an Container oder LAN-Geräte weitergeleiteter Verkehr zählt nicht.",
+    "needFirewall": "Köderports im Kernel und die Portscan-Erkennung erfordern eine aktive Firewall-Synchronisierung. Siehe Status oben.",
+    "needRedirect": "Der Kernel kann Verbindungen nicht zur Handshake-Bestätigung an Gately umleiten (nftables braucht Linux 5.2 oder neuer, iptables das REDIRECT-Ziel der nat-Tabelle): Gately lauscht selbst auf den Köder-Ports, die Portscan-Erkennung ist nicht verfügbar.",
+    "handshakeHelp": "Eine Verbindung zählt erst nach abgeschlossenem TCP-Handshake, SYNs mit gefälschter Absenderadresse können also niemanden sperren lassen; Scans, die nur SYNs senden und den Handshake nicht abschließen (etwa masscan), sehen die Ports offen, werden aber nicht gesperrt.",
+    "threshold": "Schwellenwert",
+    "perMinute": "pro Minute",
+    "thresholdHelp": "Eine Quelle wird gesperrt, wenn sie sich öfter als diese Anzahl pro Minute zu geschlossenen Ports verbindet. Ein normaler Client versucht einen geschlossenen Port etwa 5-mal pro Minute erneut, daher mindestens 10 empfohlen.",
+    "exclude": "Zusätzliche offene Ports",
+    "excludeHelp": "{count} Ports lauschen und gelten automatisch als offen. Ports, die andere Programme über Firewall-Regeln nutzen, hier ergänzen.",
+    "ipv6Strict": "IPv6-Strikt-Modus",
+    "ipv6StrictHelp": "Wenn aktiv, dürfen IPv6-Quellen nur offene Ports erreichen (lauschende Ports plus die zusätzlichen offenen Ports oben); schon die erste Verbindung zu einem anderen Port führt zur Sperre, ohne Schwellenwert. IPv4 nutzt weiterhin den Schwellenwert. Die Sperre gilt für das gesamte /64, andere Geräte im selben /64 werden mitgesperrt; Adressen der Whitelist sind ausgenommen. Ein neu lauschender Port gilt nach etwa 10 Sekunden als offen, der Modus wirkt etwa 15 Sekunden nach dem Einschalten oder einem Neustart. Ports, die andere Programme über Firewall-Regeln nutzen, müssen zuerst zu den zusätzlichen offenen Ports hinzugefügt werden, sonst werden Besucher gesperrt. Nur TCP. Legen Sie beim FTP-Dienst einen passiven Portbereich fest; der ganze Bereich zählt automatisch als offen."
+  },
+  "settings": {
+    "firewall": "Mit System-Firewall synchronisieren",
+    "firewallHelp": "Legt in nftables die Tabelle inet gately an und verwirft im Kernel allen Verkehr von gesperrten Adressen, auch den an Docker-Container und LAN-Geräte weitergeleiteten. Antworten auf Verbindungen, die dieser Host zu diesen Adressen aufbaut (DNS, Paketquellen usw.), kommen weiterhin an. Die Regeln werden beim Ausschalten oder Beenden von Gately entfernt. Hat der Kernel kein nf_tables (z. B. Synology DSM), werden stattdessen die mangle-Tabelle von iptables (legacy) und ipset-Sets verwendet, mit derselben Wirkung.",
+    "firewallUnsupported": "Der Systemkernel unterstützt nftables nicht, daher hat dies keine Wirkung und kann ausgeschaltet werden.",
+    "banSeconds": "Standard-Sperrdauer",
+    "increment": "Steigende Sperren",
+    "incrementHelp": "Wird eine Adresse innerhalb von 30 Tagen erneut gesperrt, verdoppelt sich die Dauer jedes Mal.",
+    "maxBanSeconds": "Maximale Sperrdauer",
+    "whitelist": "Whitelist",
+    "ignorePrivate": "LAN-Adressen ignorieren",
+    "ignorePrivateHelp": "Loopback-, private, 100.64.0.0/10- (Carrier-Grade-NAT und Tailscale) und Link-Local-Adressen sowie die IPv6-/64-Netze der Schnittstellen dieses Hosts werden nie automatisch gesperrt; Köderports und Scan-Erkennung ignorieren sie.",
+    "ignoreList": "Erlaubte Adressen",
+    "ignoreListHelp": "Eine IP oder ein CIDR-Netz pro Zeile. Werden nie automatisch gesperrt; manuelle Sperren ignorieren die Whitelist."
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH (Protokolldatei)",
+      "desc": "Liest /var/log/auth.log (/var/log/secure bei RHEL-ähnlichen Systemen)"
+    },
+    "sshd-journal": {
+      "name": "SSH (systemd-Journal)",
+      "desc": "Liest das Protokoll von ssh.service / sshd.service"
+    },
+    "dropbear": {
+      "name": "Dropbear (OpenWrt)",
+      "desc": "Liest fehlgeschlagene SSH-Anmeldungen unter OpenWrt über logread -f"
+    },
+    "nginx-http-auth": {
+      "name": "Nginx-Basic-Auth",
+      "desc": "Falsche Benutzernamen oder Passwörter in error.log"
+    },
+    "nginx-botsearch": {
+      "name": "Nginx-Bot-Scans",
+      "desc": "Anfragen in access.log, die nach wp-login, .env, phpMyAdmin und ähnlichen Pfaden suchen"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "Fehlgeschlagene Anmeldungen und Zwei-Faktor-Prüfungen im Container vaultwarden"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "Fehlgeschlagene Anmeldungen im Container homeassistant (http-Protokollierung nötig)"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "Fehlgeschlagene Web-Anmeldungen von pvedaemon"
+    },
+    "gately-admin": {
+      "name": "Gately-Anmeldung",
+      "desc": "Fehlgeschlagene Anmeldungen an der Oberfläche (Passwort, Zwei-Faktor-Code, Passkey)"
+    },
+    "gately-waf": {
+      "name": "WAF-Blockierungen",
+      "desc": "Quellen, die die WAF wiederholt blockiert hat. Nicht für Sites hinter einem CDN verwenden, das die echte IP per Header übergibt, sonst werden die CDN-Knoten gesperrt"
+    },
+    "gately-knock": {
+      "name": "Fehlgeschlagenes Port Knocking",
+      "desc": "Quellen, die wiederholt Klopfpakete senden, deren Authentifizierung fehlschlägt, die wiederholt wurden oder nicht autorisierte Ports anfordern (dieselbe Quelle zählt höchstens alle 5 Sekunden einmal)"
+    },
+    "gately-files": {
+      "name": "Fehlgeschlagene Anmeldungen bei Dateidiensten",
+      "desc": "Quellen, deren Anmeldungen bei WebDAV, FTP oder SMB fehlschlagen oder nach zu vielen Fehlversuchen abgelehnt werden (dieselbe Quelle zählt höchstens alle 5 Sekunden einmal)"
+    },
+    "web-decoy": {
+      "name": "Web-Köderpfade",
+      "desc": "Sperrt schon bei der ersten Anfrage an Pfade, die Scanner gern abfragen, etwa /.env, /.git oder wp-login.php – unabhängig vom Statuscode. Läuft auf einer Site tatsächlich WordPress, phpMyAdmin o. Ä., zuerst die passenden Zeilen entfernen"
+    },
+    "web-unknown-host": {
+      "name": "Scans unbekannter Domains",
+      "desc": "Sperrt nach 5 Anfragen innerhalb 1 Minute per IP oder über eine Domain ohne Site (von der Standardsite verarbeitet oder mit 404 beantwortet)"
+    },
+    "web-404": {
+      "name": "Web-404-Sondierung",
+      "desc": "Sperrt nach 10 Anfragen an nicht vorhandene Pfade (404 oder 444) innerhalb 1 Minute; gängige Pfade wie favicon und robots.txt sind ausgenommen"
+    },
+    "tls-probe": {
+      "name": "TLS-Handshake ungewöhnlich",
+      "desc": "Quellen, die unverschlüsseltes HTTP, eine zu alte Protokollversion oder nicht aushandelbare Parameter senden, werden nach 5 Mal in 1 Minute gesperrt. Normale Browser verursachen das nie"
+    },
+    "tls-abort": {
+      "name": "TLS-Handshake abgebrochen",
+      "desc": "Abgebrochene, zurückgesetzte oder zeitüberschrittene Handshakes werden nach 20 Mal in 1 Minute gesperrt. Browser-Preconnects und instabile Netze verursachen das ebenfalls; die Anzahl nicht senken"
+    }
+  },
+  "tlsKind": {
+    "eof": "Abbruch mitten im Handshake (EOF)",
+    "reset": "Verbindung zurückgesetzt",
+    "timeout": "Handshake-Zeitüberschreitung",
+    "protocol": "Kein TLS / Protokollfehler",
+    "negotiation": "Parameter nicht aushandelbar",
+    "nocert": "Unbekannte Domain (kein Zertifikat)",
+    "alert": "Client abgebrochen (TLS-Alert)",
+    "other": "Sonstige"
+  },
+  "tlsKindHelp": {
+    "eof": "Die Gegenseite verbindet sich und schließt, oder bricht mitten im Handshake ab. Häufig bei Port-Scans; auch Browser-Preconnects.",
+    "reset": "Die Gegenseite hat die Verbindung zurückgesetzt (connection reset, broken pipe).",
+    "timeout": "Die Gegenseite verbindet sich, schließt den Handshake aber nie ab.",
+    "protocol": "Die Gegenseite sendet unverschlüsseltes HTTP, SSLv2, Datenmüll oder eine zu alte Protokollversion. Normale Browser tun das nie.",
+    "negotiation": "Keine gemeinsame Cipher-Suite, kein gemeinsamer Schlüsselaustausch, keine Kurve oder kein Anwendungsprotokoll.",
+    "nocert": "Die angefragte Domain gehört zu keiner Site (kein Zertifikat). Eine Site mit eingetragener Domain, aber ohne Zertifikat ist ein Konfigurationsproblem und wird nicht gezählt.",
+    "alert": "Die Gegenseite bricht mit einem TLS-Alert ab, z. B. weil sie dem Zertifikat nicht vertraut. Meist deren eigene Einstellung; zum Sperren nicht empfohlen.",
+    "other": "Fehler, die zu keinem der obigen Typen passen."
+  }
+}

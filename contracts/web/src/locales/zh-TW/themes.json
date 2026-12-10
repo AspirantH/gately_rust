@@ -1,0 +1,54 @@
+{
+  "emerald": {
+    "name": "翠綠",
+    "desc": "預設 · 沉穩清晰"
+  },
+  "ocean": {
+    "name": "海洋",
+    "desc": "深藍海岸 · 冷靜通透"
+  },
+  "fresh": {
+    "name": "清新",
+    "desc": "薄荷檸綠 · 明亮輕盈"
+  },
+  "sakura": {
+    "name": "櫻花",
+    "desc": "柔粉暖調 · 溫柔明快"
+  },
+  "sunset": {
+    "name": "暮光",
+    "desc": "琥珀橙紅 · 溫暖厚重"
+  },
+  "midnight": {
+    "name": "午夜",
+    "desc": "靛藍星空 · 沉浸專注"
+  },
+  "punk": {
+    "name": "龐克",
+    "desc": "霓虹粉青 · 銳角賽博"
+  },
+  "github": {
+    "desc": "GitHub 官方配色 · 熟悉簡潔"
+  },
+  "nord": {
+    "desc": "北極冰藍 · 低飽和冷調"
+  },
+  "dracula": {
+    "desc": "吸血鬼紫粉 · 經典開發者配色"
+  },
+  "catppuccin": {
+    "desc": "馬卡龍柔彩 · Latte / Mocha"
+  },
+  "tokyoNight": {
+    "desc": "東京夜景 · 霓虹藍紫"
+  },
+  "gruvbox": {
+    "desc": "復古暖黃 · 柔和護眼"
+  },
+  "rosePine": {
+    "desc": "玫瑰松林 · 低調雅緻"
+  },
+  "solarized": {
+    "desc": "經典精確配色 · 冷暖平衡"
+  }
+}

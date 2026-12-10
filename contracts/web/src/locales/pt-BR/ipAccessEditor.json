@@ -1,0 +1,21 @@
+{
+  "title": "Controle de acesso por IP",
+  "off": "Desligado",
+  "whitelist": "Lista de permissões",
+  "blacklist": "Lista de bloqueio",
+  "help": "Decide pelo IP de origem se um cliente pode se conectar, verificado antes de conectar ao destino. Endereços banidos pela Prevenção de intrusão são sempre recusados, mesmo na lista de permissões. Quando há um proxy reverso ou outro encaminhamento antes da regra, a origem vista é o endereço dele.",
+  "range": "IPs / sub-redes",
+  "rangePlaceholder": "Um por linha, ex.: 192.168.1.0/24",
+  "sets": "Listas assinadas",
+  "setsPlaceholder": "Escolha listas de IP assinadas (opcional)",
+  "setsEmpty": "Ainda não há listas assinadas; adicione-as nas configurações globais dos Serviços Web",
+  "setNotLoaded": "não carregada",
+  "ipDeny": "Lista de bloqueio prioritário",
+  "ipDenyHelp": "Um IP ou sub-rede por linha. As origens que coincidirem são sempre recusadas, antes da lista de permitidos e da de bloqueados e independentemente do modo acima; um endereço que também esteja na lista de permitidos continua sendo recusado. Serve para o esquema de bloquear primeiro, como assinar uma lista de IPs maliciosos mantendo uma lista de permitidos",
+  "ipDenySets": "Listas a bloquear",
+  "setsHelp": "Verificadas junto com as faixas acima; corresponder a qualquer uma conta como estar na lista. Uma assinatura atualizada vale na hora, sem reiniciar a regra",
+  "setsWhitelistHelp": "Verificadas junto com as faixas acima; corresponder a qualquer uma permite a conexão. Uma assinatura atualizada vale na hora, sem reiniciar a regra. As listas são baixadas periodicamente pelo módulo Serviços Web e contam como vazias até o primeiro download bem-sucedido",
+  "denied": "Recusados",
+  "knock": "Exigir batida",
+  "knockHelp": "Ao escolher uma regra de port knocking, o endereço de origem também precisa ter batido antes com fwknop e só pode fazer novas conexões durante o tempo de acesso; as demais conexões são encerradas. O próprio Gately decide, sem precisar de permissão no firewall. Se uma lista também estiver definida, as duas condições precisam ser atendidas."
+}

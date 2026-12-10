@@ -1,0 +1,190 @@
+{
+  "login": "로그인",
+  "groups": {
+    "network": "네트워크",
+    "security": "보안",
+    "tunnel": "연결 및 터널링",
+    "web": "Web",
+    "storage": "파일 서비스",
+    "host": "호스트 관리",
+    "automation": "자동화",
+    "monitor": "모니터링 및 진단",
+    "system": "시스템"
+  },
+  "items": {
+    "overview": {
+      "title": "개요"
+    },
+    "portforward": {
+      "title": "포트 포워딩",
+      "desc": "TCP / UDP 포트 포워딩과 로드 밸런싱"
+    },
+    "protoroute": {
+      "title": "프로토콜 라우팅",
+      "desc": "프로토콜, SNI, Host로 포트 공유. sslh와 haproxy SNI 라우팅 대체"
+    },
+    "ddns": {
+      "title": "동적 DNS",
+      "desc": "공인 IP가 바뀌면 DNS 레코드를 자동 업데이트"
+    },
+    "guard": {
+      "title": "침입 방지",
+      "desc": "시스템 방화벽에서 악성 IP 차단"
+    },
+    "knock": {
+      "title": "포트 노킹",
+      "desc": "노크에 성공해야 SSH 등의 포트 허용"
+    },
+    "stun": {
+      "title": "STUN 홀 펀칭",
+      "desc": "NAT1 환경에서 공인 IP 없이 외부 접속"
+    },
+    "mesh": {
+      "title": "메시 VPN"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "Tailscale / Headscale 네트워크에 참여"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "NetBird 네트워크에 참여(클라우드 또는 자체 호스팅)"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "EasyTier 네트워크 참여(P2P 우선, 자체 릴레이 지원)"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "frpc / frps 내부망 터널링"
+    },
+    "cloudflared": {
+      "title": "Cloudflare 터널",
+      "desc": "공인 IP 없이 내부망 서비스 게시"
+    },
+    "web": {
+      "title": "Web 서비스",
+      "desc": "리버스 프록시, 리디렉션, 정적 사이트"
+    },
+    "webtopology": {
+      "title": "토폴로지"
+    },
+    "webvisitors": {
+      "title": "방문자 감사"
+    },
+    "webpanels": {
+      "title": "내비게이션 패널"
+    },
+    "waf": {
+      "title": "WAF 방화벽",
+      "desc": "OWASP CRS 기반 웹 애플리케이션 방화벽"
+    },
+    "ssl": {
+      "title": "SSL 인증서",
+      "desc": "ACME 자동 발급 및 갱신"
+    },
+    "webusers": {
+      "title": "인증 사용자",
+      "desc": "웹 서비스의 공유 사용자와 OIDC ID 공급자"
+    },
+    "storage": {
+      "title": "스토리지 마운트",
+      "desc": "로컬 디렉터리, 원격 WebDAV 또는 SMB 공유를 마운트하고 온라인으로 파일 관리"
+    },
+    "files": {
+      "title": "파일 공유"
+    },
+    "webdav": {
+      "title": "WebDAV 서비스",
+      "desc": "WebDAV 파일 공유 서비스"
+    },
+    "ftp": {
+      "title": "FTP 서비스",
+      "desc": "FTP / FTPS 파일 공유 서비스"
+    },
+    "smb": {
+      "title": "SMB 서비스",
+      "desc": "SMB 파일 공유 서비스"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "미리 보기와 공유를 지원하는 웹 파일 관리자"
+    },
+    "fileusers": {
+      "title": "파일 공유 사용자",
+      "desc": "WebDAV, FTP, SMB가 함께 쓰는 사용자"
+    },
+    "wol": {
+      "title": "Wake-on-LAN",
+      "desc": "LAN 기기를 원격으로 깨우기"
+    },
+    "terminal": {
+      "title": "Web 터미널",
+      "desc": "브라우저에서 SSH와 로컬 셸 사용"
+    },
+    "nettools": {
+      "title": "네트워크 진단",
+      "desc": "Ping, 경로 추적, 포트 확인, DNS, LAN 스캔"
+    },
+    "diagnostics": {
+      "title": "진단"
+    },
+    "selfcheck": {
+      "title": "자체 점검"
+    },
+    "diagBundle": {
+      "title": "진단 패키지"
+    },
+    "docker": {
+      "title": "Docker 관리",
+      "desc": "컨테이너 관리와 이미지 업데이트"
+    },
+    "cron": {
+      "title": "예약 작업",
+      "desc": "명령 또는 HTTP 요청을 예약 실행"
+    },
+    "notify": {
+      "title": "알림 센터",
+      "desc": "이벤트를 Telegram, 이메일, WeCom 등으로 전송"
+    },
+    "ntfy": {
+      "title": "ntfy 푸시 서버",
+      "desc": "자체 ntfy를 원클릭 설치"
+    },
+    "perf": {
+      "title": "성능 모니터링",
+      "desc": "성능 추이와 임계값 경보"
+    },
+    "logsHub": {
+      "title": "로그"
+    },
+    "logs": {
+      "title": "시스템 로그"
+    },
+    "audit": {
+      "title": "감사 로그"
+    },
+    "history": {
+      "title": "설정 기록"
+    },
+    "apiTokens": {
+      "title": "API 토큰"
+    },
+    "apiDocs": {
+      "title": "API 문서"
+    },
+    "settings": {
+      "title": "설정"
+    },
+    "about": {
+      "title": "정보"
+    }
+  },
+  "tabs": {
+    "webSites": "사이트",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "공유 사용자"
+  }
+}

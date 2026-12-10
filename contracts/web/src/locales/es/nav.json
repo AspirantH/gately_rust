@@ -1,0 +1,190 @@
+{
+  "login": "Iniciar sesión",
+  "groups": {
+    "network": "Red",
+    "security": "Seguridad",
+    "tunnel": "Redes y túneles",
+    "web": "Web",
+    "storage": "Servicios de archivos",
+    "host": "Equipos",
+    "automation": "Automatización",
+    "monitor": "Monitorización y diagnóstico",
+    "system": "Sistema"
+  },
+  "items": {
+    "overview": {
+      "title": "Resumen"
+    },
+    "portforward": {
+      "title": "Reenvío de puertos",
+      "desc": "Reenvío de puertos TCP / UDP y balanceo de carga"
+    },
+    "protoroute": {
+      "title": "Enrutamiento por protocolo",
+      "desc": "Comparte puertos por protocolo, SNI y Host, en lugar de sslh y el enrutamiento SNI de haproxy"
+    },
+    "ddns": {
+      "title": "DNS dinámico",
+      "desc": "Actualiza los registros DNS automáticamente cuando cambia tu IP pública"
+    },
+    "guard": {
+      "title": "Prevención de intrusiones",
+      "desc": "Bloquea IP maliciosas en el cortafuegos del sistema"
+    },
+    "knock": {
+      "title": "Port knocking",
+      "desc": "Abre SSH y otros puertos solo tras una llamada correcta"
+    },
+    "stun": {
+      "title": "Traversal STUN",
+      "desc": "Accede a servicios tras NAT1 sin IP pública"
+    },
+    "mesh": {
+      "title": "VPN mesh"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "Únete a una red Tailscale / Headscale"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "Unirse a una red NetBird (nube o autoalojada)"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "Unirse a una red EasyTier (P2P primero, relés propios)"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "Traversal NAT con frpc / frps"
+    },
+    "cloudflared": {
+      "title": "Túnel de Cloudflare",
+      "desc": "Publica servicios internos sin IP pública"
+    },
+    "web": {
+      "title": "Servicios web",
+      "desc": "Proxy inverso, redirecciones y sitios estáticos"
+    },
+    "webtopology": {
+      "title": "Topología"
+    },
+    "webvisitors": {
+      "title": "Auditoría de visitantes"
+    },
+    "webpanels": {
+      "title": "Paneles de navegación"
+    },
+    "waf": {
+      "title": "Cortafuegos WAF",
+      "desc": "Cortafuegos de aplicaciones web basado en OWASP CRS"
+    },
+    "ssl": {
+      "title": "Certificados SSL",
+      "desc": "Emisión y renovación automática con ACME"
+    },
+    "webusers": {
+      "title": "Usuarios de autenticación",
+      "desc": "Usuarios compartidos y proveedor de identidad OIDC del servicio web"
+    },
+    "storage": {
+      "title": "Montajes de almacenamiento",
+      "desc": "Monta directorios locales, WebDAV remoto o recursos compartidos SMB y gestiona archivos en línea"
+    },
+    "files": {
+      "title": "Compartir archivos"
+    },
+    "webdav": {
+      "title": "Servicio WebDAV",
+      "desc": "Servicio para compartir archivos por WebDAV"
+    },
+    "ftp": {
+      "title": "Servicio FTP",
+      "desc": "Servicio para compartir archivos por FTP / FTPS"
+    },
+    "smb": {
+      "title": "Servicio SMB",
+      "desc": "Servicio para compartir archivos por SMB"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "Gestor de archivos web con vistas previas y uso compartido"
+    },
+    "fileusers": {
+      "title": "Usuarios compartidos de archivos",
+      "desc": "Usuarios compartidos por WebDAV, FTP y SMB"
+    },
+    "wol": {
+      "title": "Wake-on-LAN",
+      "desc": "Enciende dispositivos de tu red local de forma remota"
+    },
+    "terminal": {
+      "title": "Terminal web",
+      "desc": "SSH y shell local en tu navegador"
+    },
+    "nettools": {
+      "title": "Diagnóstico de red",
+      "desc": "Ping, traceroute, sondeo de puertos, DNS y escaneo de la red local"
+    },
+    "diagnostics": {
+      "title": "Diagnóstico"
+    },
+    "selfcheck": {
+      "title": "Autocomprobación"
+    },
+    "diagBundle": {
+      "title": "Paquete de diagnóstico"
+    },
+    "docker": {
+      "title": "Gestión de Docker",
+      "desc": "Gestión de contenedores y actualización de imágenes"
+    },
+    "cron": {
+      "title": "Tareas programadas",
+      "desc": "Ejecuta comandos o solicitudes HTTP según un horario"
+    },
+    "notify": {
+      "title": "Notificaciones",
+      "desc": "Envía eventos a Telegram, correo, WeCom y más"
+    },
+    "ntfy": {
+      "title": "Servidor push ntfy",
+      "desc": "ntfy propio con instalación en un clic"
+    },
+    "perf": {
+      "title": "Rendimiento",
+      "desc": "Tendencias de rendimiento y alertas por umbral"
+    },
+    "logsHub": {
+      "title": "Registros"
+    },
+    "logs": {
+      "title": "Registros del sistema"
+    },
+    "audit": {
+      "title": "Registro de auditoría"
+    },
+    "history": {
+      "title": "Historial de configuración"
+    },
+    "apiTokens": {
+      "title": "Tokens de API"
+    },
+    "apiDocs": {
+      "title": "Documentación de la API"
+    },
+    "settings": {
+      "title": "Ajustes"
+    },
+    "about": {
+      "title": "Acerca de"
+    }
+  },
+  "tabs": {
+    "webSites": "Sitios",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "Usuarios compartidos"
+  }
+}

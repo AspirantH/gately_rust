@@ -1,0 +1,23 @@
+{
+  "title": "SMB 服务",
+  "desc": "把本机目录以 SMB 协议共享给 Windows、macOS、Linux、手机与电视",
+  "service": "服务",
+  "listenIp": "监听地址",
+  "listenIpPlaceholder": "留空表示所有地址",
+  "port": "端口",
+  "portHelp": "Windows 只能连接 445 端口；本机已有 Samba 等服务占用 445 时请改用其他端口，macOS、Linux 与多数播放器可以指定端口",
+  "encryption": "强制加密",
+  "encryptionHelp": "要求所有连接使用 SMB 3 加密，只支持 SMB 2 的旧设备与部分电视将无法连接",
+  "mdnsHelp": "在 macOS 访达的「网络」、Linux 文件管理器等支持 Bonjour 的客户端中显示本服务",
+  "usersDesc": "每个目录是一个共享，单目录时共享名为用户名",
+  "mountSummary": "{count} 个共享",
+  "shareName": "共享名",
+  "connect": "连接地址",
+  "connectDesc": "按已保存的配置生成，主机取当前访问地址",
+  "user": "用户",
+  "windowsPortOnly": "非 445 端口，Windows 无法直接连接",
+  "statusOff": "已停用",
+  "statusError": "启动失败",
+  "statusNotRunning": "未运行",
+  "unsupported": "当前系统不支持 SMB 服务，仅支持 Linux 与 macOS"
+}

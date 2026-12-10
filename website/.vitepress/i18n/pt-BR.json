@@ -1,0 +1,449 @@
+{
+  "label": "Português (Brasil)",
+  "lang": "pt-BR",
+  "description": "Um kit de ferramentas de gateway de rede de código aberto e auditável: DDNS, travessia de NAT com STUN, redirecionamento de portas, proxy reverso, certificados, WAF, Tailscale, NetBird e frp em um único binário.",
+  "keywords": "Gately,DDNS,STUN,travessia de NAT,redirecionamento de portas,proxy reverso,ACME,WAF,Tailscale,NetBird,frp,NAS,homelab,self-hosted,autohospedado,fnOS",
+  "ogTitle": "Gately - Kit de gateway de rede de código aberto e auditável",
+  "nav": {
+    "home": "Início",
+    "docs": "Documentação",
+    "tutorials": "Tutoriais",
+    "modules": "Módulos",
+    "download": "Download",
+    "changelog": "Changelog",
+    "sponsor": "Apoiar"
+  },
+  "sidebar": {
+    "groups": {
+      "start": "Primeiros passos",
+      "modules": "Módulos",
+      "security": "Segurança",
+      "reference": "Referência"
+    },
+    "tutorialsHome": "Todos os tutoriais",
+    "tutorialGroups": {
+      "basics": "Primeiros passos",
+      "advanced": "Avançado",
+      "scenarios": "Cenários práticos"
+    },
+    "items": {
+      "guide/introduction": "Introdução",
+      "guide/quick-start": "Início rápido",
+      "guide/install": "Instalação",
+      "guide/configuration": "Configuração e opções de execução",
+      "guide/lists": "Agrupar, ordenar, operar em lote e duplicar",
+      "guide/cli-mcp": "CLI e MCP",
+      "guide/migration": "Guia de migração",
+      "guide/benchmarks": "Comparativo de desempenho",
+      "guide/faq": "Perguntas frequentes",
+      "tutorials/remote-access-without-public-ip": "Acessar o NAS sem IPv4 público",
+      "tutorials/one-port-443": "Tudo em uma única porta 443",
+      "tutorials/https-and-login-for-apps": "HTTPS e login para apps populares",
+      "tutorials/wildcard-cert-ddns": "Certificado curinga e DNS dinâmico",
+      "tutorials/migrate-from-nginx": "Migrar do nginx ou NPM",
+      "tutorials/replace-haproxy-nginx-fail2ban": "Substituir haproxy + nginx + fail2ban",
+      "modules/index": "Visão geral dos módulos",
+      "modules/ddns": "DNS dinâmico (DDNS)",
+      "modules/stun": "Travessia STUN",
+      "modules/portforward": "Redirecionamento de portas",
+      "modules/protoroute": "Roteamento por protocolo",
+      "modules/ssl": "Certificados SSL",
+      "modules/web": "Serviços Web",
+      "modules/oidc": "Login único OIDC",
+      "modules/waf": "Firewall WAF",
+      "modules/guard": "Prevenção de intrusão",
+      "modules/knock": "Port Knocking",
+      "modules/tunnels": "Tailscale / NetBird / EasyTier / frp / cloudflared",
+      "modules/docker": "Gerenciamento do Docker",
+      "modules/terminal": "Terminal Web",
+      "modules/nettools": "Diagnóstico de rede",
+      "modules/notify": "Central de notificações",
+      "modules/perf": "Desempenho",
+      "modules/backup": "Backup da configuração",
+      "modules/tools": "Arquivos e ferramentas de operação",
+      "guide/security": "Modelo de segurança e compromisso de privacidade",
+      "guide/audit": "Auditoria e histórico de configuração",
+      "guide/hardening": "Guia de reforço de segurança",
+      "guide/verify": "Verificar versões",
+      "reference/api": "Tokens de API e OpenAPI",
+      "reference/api-reference": "Referência da API",
+      "reference/docker-api": "API do Docker",
+      "reference/webterminal-api": "API do Terminal Web",
+      "reference/diagnostics": "Pacote de diagnóstico",
+      "reference/monitoring": "Monitoramento",
+      "guide/contributing": "Como contribuir"
+    }
+  },
+  "ui": {
+    "searchButton": "Pesquisar na documentação",
+    "noResultsText": "Nenhum resultado encontrado",
+    "resetButtonTitle": "Limpar a pesquisa",
+    "selectText": "para selecionar",
+    "navigateText": "para navegar",
+    "closeText": "para fechar",
+    "editLink": "Editar esta página no GitHub",
+    "lastUpdated": "Última atualização",
+    "outlineLabel": "Nesta página",
+    "docPrev": "Página anterior",
+    "docNext": "Próxima página",
+    "darkModeSwitchLabel": "Aparência",
+    "sidebarMenuLabel": "Menu",
+    "returnToTopLabel": "Voltar ao topo",
+    "langMenuLabel": "Idioma",
+    "lightModeSwitchTitle": "Mudar para o tema claro",
+    "darkModeSwitchTitle": "Mudar para o tema escuro",
+    "footerMessage": "Distribuído sob a licença Apache-2.0.",
+    "aiNotice": "Esta página foi traduzida com IA e pode conter imprecisões. Ajude a melhorar no GitHub."
+  },
+  "home": {
+    "pill": "Gratuito e de código aberto · Apache-2.0",
+    "announce": {
+      "text": "v0.7.5: instalação por apt e Homebrew, configuração adicional dos programas gerenciados, diretório de projeto Compose, interface de administração como PWA →",
+      "link": "/pt-BR/news/v0.7.5"
+    },
+    "titleLine1": "Uma única entrada para os seus serviços auto-hospedados",
+    "titleLine2": "Proxy reverso, HTTPS, DDNS, travessia de NAT, WAF e bloqueios em um único binário",
+    "lead": "O Gately fica na entrada da sua rede doméstica ou de um servidor e cuida do caminho da internet até os seus serviços: mantém o seu domínio apontado para um IP que muda, obtém e renova certificados, passa todos os serviços por uma única porta 443, coloca login e um WAF na frente deles e bloqueia endereços que fazem varreduras. Instale em um NAS, um roteador ou um servidor na nuvem e configure tudo pelo navegador.",
+    "ctaStart": "Início rápido",
+    "ctaDownload": "Download",
+    "product": {
+      "overview": "Visão geral",
+      "tour": "Ver o tour de 2 minutos",
+      "close": "Fechar"
+    },
+    "replaces": {
+      "title": "O que o Gately substitui",
+      "desc": "As ferramentas que você usa hoje e o módulo do Gately que assume a tarefa.",
+      "note": "Você pode desligar os módulos de que não precisa ou gerar em <a href=\"https://build.gately.cn\" target=\"_blank\" rel=\"noreferrer\">build.gately.cn</a> um binário só com os módulos escolhidos.",
+      "items": [
+        {
+          "from": "nginx, Nginx Proxy Manager",
+          "module": "Serviços Web",
+          "text": "Proxy reverso, sites estáticos, redirecionamentos, HTTP/3, regras de acesso por site; importa configurações do nginx e do Nginx Proxy Manager"
+        },
+        {
+          "from": "certbot, acme.sh",
+          "module": "Certificados SSL",
+          "text": "DNS-01 e HTTP-01, curinga, renovação e implantação automáticas"
+        },
+        {
+          "from": "ddns-go, scripts de DDNS",
+          "module": "DNS dinâmico",
+          "text": "Mais de 30 provedores, IPv4 e IPv6"
+        },
+        {
+          "from": "Roteamento SNI do haproxy, sslh",
+          "module": "Roteamento por protocolo",
+          "text": "HTTPS, SSH, RDP e outros compartilham uma porta"
+        },
+        {
+          "from": "fail2ban",
+          "module": "Prevenção de intrusão",
+          "text": "Regras sobre logs, portas isca e detecção de varreduras; bloqueios no nftables ou iptables"
+        },
+        {
+          "from": "Um WAF separado",
+          "module": "Firewall WAF",
+          "text": "Coraza com OWASP CRS v4, por site"
+        },
+        {
+          "from": "Um gateway de login na frente dos apps",
+          "module": "Autenticação web",
+          "text": "Login integrado, TOTP, Passkeys e provedor OIDC; forward auth também é suportado"
+        },
+        {
+          "from": "frpc, cloudflared e tailscaled mantidos à mão",
+          "module": "Redes e túneis",
+          "text": "frp, Cloudflare Tunnel, Tailscale, NetBird e EasyTier gerenciados, com instalação, atualização e reversão"
+        },
+        {
+          "from": "Soluções de perfuração de NAT sem IPv4 público",
+          "module": "Travessia STUN",
+          "text": "Perfuração TCP e UDP; mudanças de endereço vão automaticamente para o DNS e as notificações"
+        }
+      ]
+    },
+    "featuresTitle": "As ferramentas de rede do dia a dia, prontas para usar",
+    "featuresDesc": "De apontar um domínio para a sua casa a proteger uma fileira inteira de sites, tudo acontece na mesma interface.",
+    "features": [
+      {
+        "title": "DNS dinâmico",
+        "text": "Os principais provedores, incluindo Alibaba Cloud, Cloudflare, Tencent Cloud, DNSPod, Huawei Cloud, Route 53, OVH, Gandi e Namecheap; detecção de IP por URL, interface de rede ou comando, IPv4 e IPv6, notificações por webhook."
+      },
+      {
+        "title": "Travessia STUN",
+        "text": "Hole punching e keep-alive para TCP / UDP, UPnP / NAT-PMP, abertura automática da porta no firewall do host, encaminhamento embutido; dispara webhooks e scripts quando o endereço público muda."
+      },
+      {
+        "title": "Redirecionamento de portas",
+        "text": "TCP / UDP, IPv4 / IPv6, intervalos de portas, failover entre vários destinos, limite de conexões e estatísticas de tráfego; pode enviar o protocolo PROXY ao destino para preservar o endereço real do cliente."
+      },
+      {
+        "title": "Certificados SSL",
+        "text": "Emissão e renovação automáticas via ACME, com DNS-01 (incluindo wildcard), HTTP-01 e EAB, além de certificados de curta duração e para endereços IP; mapeie certificados para um diretório e execute um script após cada alteração."
+      },
+      {
+        "title": "Serviços Web",
+        "text": "Proxy reverso por domínio, redirecionamentos e arquivos estáticos; HTTPS, HTTP/3, WebSocket e protocolo PROXY; políticas com vários backends e pesos, health checks, compressão, limitação de taxa e cache de respostas; pode substituir o nginx: backends por caminho, autenticação delegada e usuários compartilhados com TOTP e login único, além de um provedor OIDC integrado."
+      },
+      {
+        "title": "Firewall WAF",
+        "text": "Coraza e OWASP CRS v4 embutidos, regras ativadas por arquivo, suporte a SecLang personalizado, modo de bloqueio ou apenas detecção; também pode enviar as requisições a um mecanismo de detecção semântica SafeLine auto-hospedado."
+      },
+      {
+        "title": "Redes e túneis",
+        "text": "Gerencia Tailscale, NetBird, EasyTier, frp (frpc / frps) e túneis cloudflared como processos supervisionados, com instalação, atualização, rollback e desinstalação online."
+      },
+      {
+        "title": "Gerenciamento do Docker",
+        "text": "Criação e edição de contêineres, logs e terminais, Compose, atualização de imagens com upgrade em um clique (rollback automático em caso de falha), redes e volumes."
+      },
+      {
+        "title": "Terminal Web",
+        "text": "SSH, Telnet e shell local (desativado por padrão), com suporte a proxy, sessões persistentes, gerenciamento de arquivos via SFTP e painéis divididos."
+      },
+      {
+        "title": "Serviços de arquivos",
+        "text": "Serviços WebDAV, FTP e SMB, File Browser e montagens de armazenamento para diretórios locais, WebDAV remoto e compartilhamentos SMB, com gerenciador de arquivos online."
+      },
+      {
+        "title": "Tarefas agendadas e Wake-on-LAN",
+        "text": "Tarefas cron que executam comandos ou requisições HTTP e mantêm o histórico de execuções; broadcast do pacote mágico de Wake-on-LAN e verificação de status online; desligamento, reinício e suspensão remotos pelo cliente, SSH ou HTTP."
+      },
+      {
+        "title": "Reforço de segurança",
+        "text": "Passkey e autenticação em dois fatores, contas somente leitura, log de auditoria, histórico de configuração com reversão em um clique, limitação de tentativas de login, caminho de entrada seguro, acesso apenas pela rede local e ocultação da porta de administração."
+      },
+      {
+        "title": "Controle de acesso",
+        "text": "Regras de caminho por site, links de compartilhamento temporários, banimento automático após falhas de autenticação, filtro de países por GeoIP e listas de IPs permitidos e bloqueados; port knocking (SPA) compatível com fwknop que libera o SSH e outras portas apenas após um knock válido."
+      },
+      {
+        "title": "Estatísticas e monitoramento",
+        "text": "Painel de desempenho com tendências do host, do processo e dos sites, incluindo o tempo até o primeiro byte, e alertas por limite com duração; métricas Prometheus globais e painel Grafana para certificados, DDNS, redirecionamento de portas e sites; autodiagnóstico de rede em um clique verifica NAT, portas, horário e resolução DNS."
+      },
+      {
+        "title": "Central de notificações",
+        "text": "Webhook, Telegram, Bark, ntfy, Gotify, Pushover, Discord, Slack, ServerChan, PushPlus, WeCom, DingTalk, Feishu e e-mail; modelos de regra embutidos e desduplicação por tempo de silêncio."
+      },
+      {
+        "title": "Backup da configuração",
+        "text": "Backups criptografados (scrypt + AES-GCM), políticas de retenção e backups agendados em um diretório local ou ponto de montagem de armazenamento."
+      },
+      {
+        "title": "Diagnóstico de rede",
+        "text": "Ping, traceroute, sondagem de portas, consulta DNS, teste de velocidade e varredura da rede local, executados como tarefas em segundo plano."
+      },
+      {
+        "title": "API, CLI e MCP",
+        "text": "Vários tokens com permissões por módulo e documentação OpenAPI gerada automaticamente; use gately ctl para controlar uma instância e gately mcp para conectar assistentes de IA."
+      },
+      {
+        "title": "Prevenção de intrusão",
+        "text": "Regras de log no estilo fail2ban, portas armadilha e detecção de varreduras, e bloqueio de sondagem de caminhos web; os bloqueios são sincronizados com o nftables e descartados no kernel."
+      },
+      {
+        "title": "Roteamento por protocolo",
+        "text": "Identifica o protocolo pelos primeiros bytes de cada conexão para que HTTPS, SSH, RDP, OpenVPN e 20 protocolos no total compartilhem uma porta; TLS é roteado por SNI e ALPN e HTTP por Host, sem descriptografar o tráfego; pode enviar o protocolo PROXY aos backends."
+      },
+      {
+        "title": "Topologia de rede",
+        "text": "Um mapa em tempo real dos visitantes aos backends, passando por listeners e sites, com sete layouts, filtro por IP e ocultação de dados com um clique para capturas de tela."
+      }
+    ],
+    "moreModules": "Ver todos os módulos →",
+    "fnos": {
+      "tag": "Aplicativo nativo para fnOS",
+      "title": "Usa fnOS? É só instalar e abrir",
+      "desc": "Pacotes offline para x86 e ARM, instalados manualmente pela Central de aplicativos. Abra pela área de trabalho do fnOS, via gateway unificado do fnOS; administradores já conectados ao fnOS entram direto.",
+      "cta": "Guia de instalação no fnOS",
+      "points": [
+        {
+          "title": "Pelo gateway unificado do fnOS",
+          "text": "Clique no ícone na área de trabalho do fnOS e a interface de administração abre em /app/gately/. Tanto o endereço da rede local quanto o seu domínio remoto do fnOS funcionam, sem porta extra para abrir ou redirecionar, e o fnOS cuida do controle de acesso."
+        },
+        {
+          "title": "Sem segundo login para admins do fnOS",
+          "text": "Ative Entrar com o fnOS e os administradores que já estão conectados ao fnOS entram direto no Gately, sem senha nem código de verificação em dois fatores. Os usuários comuns do fnOS continuam fazendo login. Desativado por padrão."
+        },
+        {
+          "title": "Todos os recursos, rodando nativamente",
+          "text": "Roda como root, então pode escutar nas portas 80/443, gerenciar o Docker e abrir o terminal Web. A configuração é mantida na desinstalação, e para atualizar basta instalar o .fpk mais novo."
+        }
+      ]
+    },
+    "installTitle": "Funcionando em um minuto",
+    "installDesc": "Imagens disponíveis para amd64, arm64 e arm/v7. Depois de iniciar, abra <code>http://IP_DO_DISPOSITIVO:16680</code> e entre com a conta padrão <code>admin</code> e a senha padrão <code>gately.cn</code>; troque a senha em seguida.",
+    "installTabBinary": "Binário",
+    "installDocker": "docker run -d --name gately --network host --cap-add NET_ADMIN \\\n  -v ./gately-data:/etc/gately \\\n  ghcr.io/wangwanjie/gately:latest\n\n# Para gerenciar o Docker pelo Gately, adicione também:\n#   -v /var/run/docker.sock:/var/run/docker.sock",
+    "composeDockerHint": "Descomente a próxima linha para gerenciar o Docker pelo Gately",
+    "installBinary": "# Baixe o pacote da sua plataforma em Releases e extraia\n./gately -c /etc/gately\n\n# A interface de administração escuta em :16680 por padrão\n# Conta padrão admin, senha padrão gately.cn",
+    "installTabFnos": "fnOS",
+    "installFnos": "# 1. Baixe gately_<version>_fnos_x86.fpk em Releases (_arm.fpk para dispositivos ARM)\n# 2. No fnOS, abra Central de aplicativos → Instalação manual, escolha o arquivo e conclua o assistente\n# 3. Clique no ícone do Gately na área de trabalho do fnOS para abri-lo pelo gateway unificado\n\n# Conta padrão admin, senha padrão gately.cn",
+    "installOpenwrt": "# 1. Confira a arquitetura do dispositivo e baixe o pacote OpenWrt correspondente em Releases\ngrep DISTRIB_ARCH /etc/openwrt_release\n\n# 2. Instale (x86_64 como exemplo)\ncd /tmp\n# OpenWrt 24.10 / iStoreOS\nopkg install ./gately_<version>_openwrt_amd64.ipk\n# OpenWrt 25.12\napk add --allow-untrusted ./gately_<version>_openwrt_amd64.apk\n\n# O Gately inicia logo após a instalação; a interface fica em http://IP_DO_ROTEADOR:16680\n# Opcional: instale o luci-app-gately para gerenciá-lo em Serviços → Gately no LuCI\n# Conta padrão admin, senha padrão gately.cn",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "fullInstall": "Guia completo de instalação →",
+    "faqTitle": "Perguntas frequentes",
+    "faqs": [
+      {
+        "q": "Ele precisa se conectar aos servidores de vocês?",
+        "a": "Não. O Gately não se conecta a nenhum servidor do projeto e não envia nenhuma informação; por padrão, consulta anonimamente no GitHub novas versões e avisos de segurança, o que pode ser desativado."
+      },
+      {
+        "q": "Em quais dispositivos ele roda?",
+        "a": "NAS domésticos, soft routers, servidores em nuvem e servidores de todo tipo. Há binários para Linux (amd64 / arm64 / arm / mips / mipsle / riscv64), macOS, Windows e FreeBSD, além de imagens Docker para amd64 / arm64 / arm/v7, um pacote de aplicativo nativo para o fnOS e pacotes para OpenWrt (.ipk / .apk)."
+      },
+      {
+        "q": "Ele é compatível com o fnOS?",
+        "a": "Sim. Cada versão inclui pacotes offline para o fnOS (.fpk), que você instala manualmente pela Central de aplicativos. O Gately se integra ao gateway unificado do fnOS, então abre pelo ícone na área de trabalho e também funciona pelo seu domínio remoto do fnOS. Ative Entrar com o fnOS em Configurações → Acesso administrativo e os administradores que já estão conectados ao fnOS entram direto, sem senha nem código de verificação em dois fatores."
+      },
+      {
+        "q": "Por que a rede host é recomendada para redirecionamento de portas e STUN?",
+        "a": "Esses módulos escutam diretamente nas portas do host. --cap-add NET_ADMIN permite que a prevenção de intrusão grave os bloqueios no firewall do host; monte /var/run/docker.sock só se quiser o gerenciamento do Docker."
+      }
+    ],
+    "moreFaq": "Mais perguntas →",
+    "finalTitle": "Experimente hoje",
+    "finalDesc": "Gratuito, de código aberto e pronto assim que instalado. Dúvidas? Pergunte no GitHub Discussions Q&A (as respostas ficam pesquisáveis) ou converse na hora no grupo do Telegram.",
+    "starOnGithub": "Dar uma estrela no GitHub",
+    "telegramScan": "Escaneie com o celular para entrar no grupo do Telegram",
+    "worksWith": "Plataformas e integrações",
+    "flow": {
+      "in": "Internet",
+      "out": "Seus serviços",
+      "blocked": "Bloqueado"
+    },
+    "why": {
+      "title": "Por que o Gately",
+      "desc": "Cada item corresponde a um recurso que você já pode usar.",
+      "items": [
+        {
+          "title": "Aberto e transparente",
+          "text": "Código aberto sob Apache-2.0. Por padrão, não se conecta a servidores do projeto e não coleta nem envia nenhum dado."
+        },
+        {
+          "title": "Tudo em um",
+          "text": "DDNS, travessia de NAT, proxy reverso, certificados, WAF, redes privadas, Docker e serviços de arquivos em um só painel."
+        },
+        {
+          "title": "Segurança em camadas",
+          "text": "WAF, bloqueio de intrusões, regras por IP e país, login único e verificação em duas etapas, configurados por site."
+        },
+        {
+          "title": "Log de auditoria",
+          "text": "Logins, alterações de configuração e acesso a conteúdo sensível ficam registrados: dá para ver quem fez o quê e quando."
+        },
+        {
+          "title": "Rollback de configuração",
+          "text": "Cada alteração guarda a versão anterior. Compare as diferenças e restaure com um clique se algo der errado."
+        },
+        {
+          "title": "API completa",
+          "text": "O painel de administração usa a mesma API REST. Os tokens são autorizados por módulo, com documentação OpenAPI, CLI e MCP."
+        },
+        {
+          "title": "Feito para o celular",
+          "text": "O painel tem um layout próprio para telas de celular, então você confere o status e muda configurações de onde estiver."
+        },
+        {
+          "title": "Pronto para usar",
+          "text": "Um comando ou um pacote basta para colocar no ar, e toda a configuração é feita no navegador."
+        }
+      ]
+    },
+    "showcase": [
+      {
+        "tag": "Tudo em um",
+        "title": "Toda a entrada da sua rede em um só painel",
+        "text": "A visão geral mostra os recursos do host, as interfaces de rede e os endereços públicos, além do estado de cada módulo. O que precisa de atenção aparece logo.",
+        "points": [
+          "Redirecionamento de portas, DDNS, certificados e serviços web em uma só tela",
+          "Autodiagnóstico de rede em um clique: IP público, CGNAT, portas, DNS e certificados",
+          "Métricas do Prometheus e um painel do Grafana pronto"
+        ]
+      },
+      {
+        "tag": "Topologia de rede",
+        "title": "Veja o tráfego em movimento",
+        "text": "Um mapa em tempo real de como as requisições vão da internet, passando por listeners e sites, até os backends, com QPS, erros e visitantes ativos em cada nó.",
+        "points": [
+          "Sete layouts: árvore, vertical, radial, Sankey, sunburst, treemap e bolhas",
+          "Filtre por IP de visitante, recolha listeners movimentados e use zoom e arrastar no computador e no celular",
+          "Oculte IPs de visitantes, endereços de backend e domínios com um clique antes de compartilhar uma captura"
+        ]
+      },
+      {
+        "tag": "Segurança em camadas",
+        "title": "Controles em cada camada, do site ao kernel",
+        "text": "Cada site pode ativar seu próprio WAF, regras de IP e login. A prevenção de intrusões bloqueia automaticamente com base em regras de log e sincroniza com o firewall do sistema.",
+        "points": [
+          "Coraza + OWASP CRS v4, bloqueando ou só detectando",
+          "Bloqueios no estilo fail2ban, descartados no kernel via nftables",
+          "Usuários compartilhados, verificação em duas etapas e login único OIDC"
+        ]
+      },
+      {
+        "tag": "Auditoria · Rollback",
+        "title": "Toda alteração deixa rastro",
+        "text": "Logins, alterações de configuração e acesso a conteúdo sensível vão para o log de auditoria. Arquivos de configuração sobrescritos mantêm as versões anteriores, com diff e rollback em um clique.",
+        "points": [
+          "O log de auditoria nunca registra corpos de requisição nem segredos",
+          "Configuração em JSON simples, que você pode versionar no git",
+          "Diretório de configuração declarativa com -apply"
+        ]
+      },
+      {
+        "tag": "API completa",
+        "title": "Tudo o que o painel faz, a API também faz",
+        "text": "O próprio painel de administração é construído sobre a API REST. Os tokens recebem acesso somente leitura ou leitura e escrita por módulo, e a documentação OpenAPI embutida facilita automatizar tarefas com scripts.",
+        "points": [
+          "Vários tokens, cada um com suas permissões e validade",
+          "gately ctl controla uma instância em execução pela linha de comando",
+          "gately mcp conecta assistentes de IA, somente leitura por padrão"
+        ]
+      },
+      {
+        "tag": "Feito para o celular",
+        "title": "Fácil de gerenciar pelo celular",
+        "text": "Navegação, listas e formulários são reorganizados para telas pequenas. Abra o mesmo endereço no navegador do celular para conferir o status e mudar configurações.",
+        "points": [
+          "Funciona no navegador do celular, sem instalar App",
+          "Tema claro, escuro e várias paletas de cores",
+          "Interface multilíngue que segue o idioma do navegador"
+        ]
+      }
+    ],
+    "featureGroups": [
+      "Acesso à rede",
+      "Sites e certificados",
+      "Segurança",
+      "Operações",
+      "Monitoramento e automação"
+    ]
+  },
+  "download": {
+    "other": "Outros",
+    "loading": "Buscando a versão mais recente…",
+    "failed": "Não foi possível obter a lista de versões agora (o GitHub está inacessível ou limitou as requisições). Baixe diretamente em {releases} ou use a imagem Docker {image}.",
+    "publishedAt": "Publicado em {date}",
+    "releaseNotes": "Notas da versão",
+    "checksums": "Checksums"
+  },
+  "sponsor": {
+    "cnTitle": "Afdian / WeChat Pay",
+    "cnDesc": "Pagamento em yuan (CNY), prático para usuários da China continental. O Afdian aceita doações únicas de qualquer valor e apoio mensal; você também pode escanear um QR code diretamente.",
+    "afdianButton": "Apoiar no Afdian",
+    "afdianDesc": "Abre direto no navegador do celular",
+    "wechat": "Escanear com WeChat",
+    "afdianQr": "Escanear para o Afdian",
+    "cryptoTitle": "USDT (criptomoeda)",
+    "cryptoDesc": "Funciona de qualquer lugar do mundo. Escolha uma das três redes; estes endereços aceitam somente USDT.",
+    "cryptoWarn": "Antes de enviar, confira se a rede corresponde ao endereço: ERC20 e Arbitrum One usam o mesmo endereço, e o endereço TRC20 começa com T. Fundos enviados pela rede errada ou em outro token não podem ser recuperados.",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "note": "Todos os recursos do Gately são gratuitos para todos, e apoiar é totalmente voluntário. As doações cobrem equipamentos de teste, servidores e domínios, e dão ao autor mais tempo para manutenção e novos recursos. Obrigado a todas as pessoas que apoiam o projeto!",
+    "thanksTitle": "Agradecimentos",
+    "thanksDesc": "Obrigado a cada apoiador. Deixe na mensagem do apoio o nome que deseja exibir (e, se quiser, um link) e ele aparecerá aqui e no README do GitHub; sem mensagem, você permanece anônimo."
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "title": "认证用户",
+  "desc": "Web 服务的共享认证用户与 OIDC 身份提供方：站点的网页认证、基本认证与接入 OIDC 的应用共用这里的账号",
+  "usersDesc": "保存后各站点与 OIDC 应用立即生效",
+  "sites": {
+    "title": "使用共享用户的站点",
+    "count": "已勾选 {on} / {total}",
+    "help": "勾选的站点在网页认证与基本认证中接受共享用户，可与站点自有用户同时使用；未开启认证的站点勾选后会同时开启网页认证。OIDC 应用能否登录由下方各客户端的允许名单决定。取消勾选只靠共享用户认证的站点，保存后会同时关闭该站点的认证。",
+    "search": "按站点名称、域名或监听筛选",
+    "checkVisible": "全选筛选结果",
+    "uncheckVisible": "全不选筛选结果",
+    "disabled": "已停用",
+    "defaultSite": "默认站点",
+    "forwardAuth": "转发认证",
+    "webAuth": "网页认证",
+    "basicAuth": "基本认证",
+    "noAuth": "未开启认证",
+    "willEnableAuth": "保存后开启网页认证",
+    "willDisableAuth": "保存后关闭认证",
+    "lockForward": "使用转发认证的站点不能同时使用共享用户",
+    "none": "还没有可以开启认证的站点",
+    "noMatch": "没有匹配的站点",
+    "groupCount": "已选 {on} / {total}",
+    "disableTitle": "关闭站点认证",
+    "disableConfirm": "以下站点只通过共享用户认证，取消后将同时关闭认证，任何人无需登录即可访问：{sites}。确定保存吗？",
+    "disableOk": "关闭认证并保存",
+    "sep": "、"
+  }
+}

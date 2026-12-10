@@ -1,0 +1,29 @@
+{
+  "title": "Auth-Benutzer",
+  "desc": "Gemeinsame Benutzer und OIDC-Identitätsanbieter des Webdienstes: Web- und Basic-Auth der Sites sowie per OIDC angemeldete Apps verwenden diese Konten",
+  "usersDesc": "Gilt nach dem Speichern sofort für alle Sites und OIDC-Apps",
+  "sites": {
+    "title": "Sites mit gemeinsamen Benutzern",
+    "count": "{on} von {total} ausgewählt",
+    "help": "Ausgewählte Sites akzeptieren gemeinsame Benutzer bei Web- und Basic-Auth, zusätzlich zu ihren eigenen Benutzern; wird eine Site ohne Authentifizierung ausgewählt, wird auch Web-Auth eingeschaltet. Ob sich jemand bei einer OIDC-App anmelden kann, legt die Erlaubnisliste des jeweiligen Clients unten fest. Wird eine Site abgewählt, die nur über gemeinsame Benutzer authentifiziert, wird beim Speichern auch ihre Authentifizierung ausgeschaltet.",
+    "search": "Nach Site-Name, Domain oder Listener filtern",
+    "checkVisible": "Angezeigte auswählen",
+    "uncheckVisible": "Angezeigte abwählen",
+    "disabled": "Deaktiviert",
+    "defaultSite": "Standard-Site",
+    "forwardAuth": "Forward-Auth",
+    "webAuth": "Web-Auth",
+    "basicAuth": "Basic-Auth",
+    "noAuth": "Keine Authentifizierung",
+    "willEnableAuth": "Web-Auth wird beim Speichern eingeschaltet",
+    "willDisableAuth": "Auth nach Speichern aus",
+    "lockForward": "Sites mit Forward-Auth können keine gemeinsamen Benutzer verwenden",
+    "none": "Noch keine Sites, die Authentifizierung nutzen können",
+    "noMatch": "Keine passenden Sites",
+    "groupCount": "{on} / {total} ausgewählt",
+    "disableTitle": "Site-Authentifizierung ausschalten",
+    "disableConfirm": "Diese Sites authentifizieren nur über gemeinsame Benutzer. Beim Abwählen wird auch ihre Authentifizierung ausgeschaltet, sodass jeder ohne Anmeldung darauf zugreifen kann: {sites}. Trotzdem speichern?",
+    "disableOk": "Auth ausschalten und speichern",
+    "sep": ", "
+  }
+}

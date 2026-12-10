@@ -1,0 +1,16 @@
+{
+  "enable": "Activer le Webhook",
+  "url": "URL de la requête",
+  "method": "Méthode de la requête",
+  "headers": "En-têtes de la requête",
+  "headersPlaceholder": "Un par ligne, au format Clé: Valeur",
+  "body": "Corps de la requête",
+  "successMark": "Marqueur de réussite",
+  "successPlaceholder": "Un par ligne ; la requête réussit si la réponse contient l'un d'eux. Laisser vide pour vérifier uniquement le code d'état 2xx",
+  "timeout": "Délai d'expiration (s)",
+  "ignoreCertError": "Ignorer les erreurs de certificat",
+  "variables": "Variables disponibles",
+  "varsTip": "{plain} ou {hash}",
+  "proxy": "Proxy",
+  "proxyHelp": "Passer par un proxy lorsque l'URL de rappel n'est pas joignable directement. http://, https:// et socks5:// sont pris en charge. Sans proxy, HTTPS_PROXY et les variables similaires s'appliquent."
+}

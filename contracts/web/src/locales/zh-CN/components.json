@@ -1,0 +1,229 @@
+{
+  "clipboard": {
+    "copyFailed": "无法自动复制，已选中文本，请按 Ctrl/Cmd+C 复制",
+    "copyUnavailable": "无法自动复制，请手动选择文本后复制"
+  },
+  "themePicker": {
+    "switchTheme": "切换主题",
+    "title": "主题配色",
+    "mode": "亮暗模式",
+    "modeLight": "亮色",
+    "modeDark": "暗色",
+    "modeAuto": "跟随系统",
+    "groupOriginal": "Gately 原创",
+    "groupClassic": "经典配色",
+    "darkOnly": "仅暗色",
+    "lightOnly": "仅亮色",
+    "custom": "自定义",
+    "accent": "主色",
+    "accentCustom": "自选颜色",
+    "accentReset": "恢复色系自带主色",
+    "radius": "圆角",
+    "radiusSharp": "直角",
+    "radiusDefault": "跟随色系",
+    "radiusRound": "圆润"
+  },
+  "moduleBanner": {
+    "defaultDesc": "模块停用期间，下列条目全部不会运行；启用模块后，各条目按自身开关生效。",
+    "enable": "启用模块"
+  },
+  "saveBar": {
+    "dirty": "有未保存的修改",
+    "saved": "所有修改已保存",
+    "undo": "撤销",
+    "save": "保存设置"
+  },
+  "logCard": {
+    "title": "运行日志"
+  },
+  "logViewer": {
+    "levelAll": "全部级别",
+    "levelInfo": "信息及以上",
+    "levelWarn": "警告及以上",
+    "levelError": "仅错误",
+    "autoScroll": "自动滚动",
+    "empty": "暂无日志",
+    "loadEarlier": "加载更早的日志",
+    "source": "来源",
+    "keyword": "关键词",
+    "keywordTip": "空格分隔表示同时包含，双引号包住短语，词前加 - 表示排除，例如：GET \"timeout\" -debug",
+    "exclude": "不包含",
+    "excludeTip": "包含其中任意一个词的日志不显示，与关键词同时生效；空格分隔，双引号包住短语，例如：debug \"health check\"",
+    "moreFilters": "更多筛选",
+    "reset": "重置",
+    "ip": "IP 或网段，如 1.2.3.4、10.0.0.0/8；前加 ! 表示排除",
+    "host": "站点名称或域名",
+    "status": "状态码，如 404、5xx",
+    "to": "结束时间",
+    "fieldTip": "点击日志中的来源或字段标签可快速按其筛选；内存中不够时会继续查找日志文件里保留的历史",
+    "filterBy": "按此筛选",
+    "noMatch": "没有符合条件的日志",
+    "range": {
+      "all": "不限时间",
+      "15m": "最近 15 分钟",
+      "1h": "最近 1 小时",
+      "6h": "最近 6 小时",
+      "24h": "最近 24 小时",
+      "7d": "最近 7 天",
+      "custom": "自定义"
+    },
+    "field": {
+      "ip": "IP",
+      "host": "域名",
+      "site": "站点",
+      "status": "状态码",
+      "method": "方法",
+      "path": "路径",
+      "rule": "规则",
+      "user": "用户",
+      "deny": "拦截原因",
+      "admin": "后台用户"
+    },
+    "from": "开始时间",
+    "hideBanned": "隐藏被封禁来源",
+    "hideBannedTip": "不显示被封禁来源的请求：封禁后被拒绝的请求，以及当前仍在封禁中的来源的全部请求（包括触发封禁的请求）。只影响显示，日志照常保存，取消勾选即可查看",
+    "hideAdmin": "隐藏后台自身请求",
+    "hideAdminTip": "不显示带管理后台登录态的请求，例如经本站点访问后台时日志页的轮询；只影响显示，日志照常保存",
+    "deny": {
+      "ban": "已封禁",
+      "ip": "IP 访问控制",
+      "country": "国家过滤",
+      "rateLimit": "限流",
+      "waf": "WAF"
+    },
+    "siteChip": "站点：{site}",
+    "listenerChip": "监听：{listener}",
+    "export": "导出",
+    "exportTip": "导出当前筛选条件下的全部日志，包括日志文件与压缩归档中保留的历史",
+    "exportCsv": "CSV（表格软件）",
+    "exportJsonl": "JSON Lines",
+    "fullscreen": "全屏",
+    "exitFullscreen": "退出全屏（Esc）",
+    "resizeTip": "拖动调整日志区高度；双击恢复默认高度；获得焦点后可用方向键调整",
+    "jumpLatest": "回到最新",
+    "newLogs": "{n} 条新日志"
+  },
+  "scopeTags": {
+    "allWrite": "全部读写",
+    "allRead": "全部只读",
+    "write": "读写",
+    "read": "只读",
+    "none": "无权限"
+  },
+  "restartOverlay": {
+    "resumeHint": "服务恢复后页面会自动刷新，请勿关闭此页面。",
+    "waited": "已等待 {seconds} 秒",
+    "timeoutTitle": "等待超时",
+    "timeoutDesc": "服务长时间未响应。如修改了管理端口或监听地址，请手动访问新地址；也可以查看程序日志确认启动情况。",
+    "reload": "刷新页面"
+  },
+  "duration": {
+    "minutes": "分钟",
+    "hours": "小时",
+    "days": "天"
+  },
+  "banTime": {
+    "default": "默认",
+    "custom": "自定义",
+    "permanent": "永久"
+  },
+  "programInstall": {
+    "title": "{name} 在线安装",
+    "install": "下载安装",
+    "update": "更新到最新版",
+    "installVersion": "安装指定版本",
+    "installed": "已安装",
+    "unknownVersion": "未知版本",
+    "missing": "缺少 {files}，请重新安装",
+    "notInstalled": "尚未安装到 {dir}，当前使用 PATH 或填写的路径中的程序",
+    "notUsed": "当前使用的是 {path}，在线安装的版本只在可执行文件路径留空时生效",
+    "proxy": "下载代理",
+    "proxyPlaceholder": "留空使用全局更新代理",
+    "proxyHelp": "支持 http、https 与 socks5，例如 http://127.0.0.1:7890，只用于下载该程序，开始安装时保存",
+    "progress": "安装进度",
+    "upToDate": "已是最新版本 {version}",
+    "backups": "旧版本",
+    "backupsHelp": "更新或回滚前的版本保留在这里，最多 {count} 个，新版本有问题时可以切回",
+    "version": "版本",
+    "savedAt": "保存时间",
+    "rollback": "回滚",
+    "confirmRollback": "切换到 {version}？当前版本会保留为旧版本，相关进程会重启",
+    "confirmDelete": "删除这个旧版本？",
+    "noBackups": "暂无旧版本",
+    "installDone": "已安装 {name} {version}",
+    "rolledBack": "已切换到 {version}",
+    "versionPrompt": "输入要安装的版本号，例如 v0.65.0 或 2025.8.0，也可用于降级",
+    "versionRequired": "请输入版本号",
+    "stage": {
+      "checking": "查询版本",
+      "downloading": "下载中",
+      "verifying": "校验中",
+      "extracting": "解压中",
+      "installing": "安装中",
+      "done": "完成",
+      "failed": "失败",
+      "uptodate": "已是最新"
+    },
+    "systemNotInstalled": "尚未安装 WinFsp。Windows 盘符挂载依赖它，请点击下载安装。",
+    "adminRequired": "当前不是管理员权限，无法静默安装系统组件。请以管理员身份运行 Gately，或手动安装后重试。",
+    "uninstall": "卸载",
+    "confirmUninstall": "删除 {dir} 下的 {files} 与全部旧版本？使用它的进程会重启，PATH 中没有同名程序时将无法运行。模块配置保留。",
+    "uninstalled": "已卸载 {name}",
+    "checkUpdate": "检查更新",
+    "newVersion": "新版本 {version}",
+    "latestVersion": "最新版本 {version}（检查于 {time}）",
+    "assetUrl": "适配当前架构的官方下载直链：",
+    "checkFailed": "检查更新失败：{error}",
+    "latestOnly": "最新版本为 {version}"
+  },
+  "resetConfig": {
+    "button": "恢复默认配置",
+    "title": "恢复默认配置",
+    "common": "安装的程序保留，旧配置可以在配置历史中恢复。",
+    "done": "已恢复默认配置",
+    "frp": "将停止全部 frpc 与 frps 实例，清空实例、代理、程序路径与下载代理设置，并删除生成的配置文件。",
+    "cloudflared": "将停止并删除全部隧道，清空程序路径与下载代理设置。",
+    "tailscale": "将停止全部 Tailscale 实例（使用默认状态目录且由 Gately 托管的 tailscaled 会先退出登录），删除全部实例与程序设置，并删除默认状态目录中的登录状态；自定义状态目录保留。",
+    "netbird": "将停止全部 NetBird 实例（使用默认状态目录且由 Gately 托管的守护进程会先退出登录，本机从组网中删除），删除全部实例与程序设置，并删除默认状态目录中的登录状态与密钥；自定义状态目录保留。",
+    "easytier": "将停止全部 EasyTier 实例，并删除全部实例与程序设置（含网络密钥）。EasyTier 不在配置目录中保存其他状态。",
+    "filebrowser": "将停止并删除全部实例，连同各实例的用户、分享链接与缓存（共享目录中的文件不受影响），并清空程序路径与下载代理设置。",
+    "ntfy": "将停止 ntfy 并删除其数据（用户库、消息缓存与附件），清空管理员密码、访问令牌、程序路径与下载代理设置。"
+  },
+  "secretInput": {
+    "show": "显示",
+    "hide": "隐藏"
+  },
+  "urlLink": {
+    "copy": "复制地址",
+    "copied": "已复制地址"
+  },
+  "proxyInput": {
+    "inherit": "跟随通知设置",
+    "direct": "直连（不使用代理）",
+    "none": "不使用代理",
+    "update": "使用全局更新代理",
+    "custom": "自定义代理"
+  },
+  "targetHint": {
+    "split": "「{addr}」带有端口 {port}：目标地址只填主机或 IP，保存时端口会自动移到目标端口。",
+    "splitNow": "现在拆分",
+    "conflict": "「{addr}」带有端口 {port}，与目标端口 {ports} 不一致，保存会失败。请只在一处填写端口。",
+    "mixed": "多个目标地址写了不同的端口，保存会失败。请去掉地址里的端口，把端口填在目标端口里。",
+    "invalid": "「{addr}」不是有效的目标地址：只填主机名或 IP（IPv6 带端口写成 [地址]:端口），不带 http:// 或路径。"
+  },
+  "extraConfig": {
+    "toggleConfig": "附加配置（{program}）",
+    "toggleArgs": "附加参数（{program}）",
+    "labelArgs": "命令行参数",
+    "helpToml": "按 {program} 配置文件的 TOML 格式填写表单没有提供的参数，可以写成 transport.poolCount = 5，也可以用 [transport] 小节。保存时合并进 Gately 生成的配置并检查，同名参数以这里为准；表单中已有的参数请在表单中填写。",
+    "helpYaml": "按 {program} 配置文件的 YAML 格式填写表单没有提供的参数，保存时逐层合并进 Gately 生成的配置，同名参数以这里为准；表单中已有的参数请在表单中填写。",
+    "helpArgs": "追加到 {program} 命令行的参数，支持引号；令牌、协议等表单中已有的参数请在表单中填写。",
+    "docs": "参数说明"
+  },
+  "discovery": {
+    "label": "局域网广播",
+    "name": "广播名称",
+    "namePlaceholder": "留空为「主机名 (Gately)」",
+    "nameHelp": "局域网中显示的服务名称"
+  }
+}

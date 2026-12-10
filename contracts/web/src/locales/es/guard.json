@@ -1,0 +1,293 @@
+{
+  "title": "Prevención de intrusiones",
+  "desc": "Protección al estilo de fail2ban: detecta IP maliciosas mediante reglas de registros, puertos trampa y detección de escaneos, las bloquea y sincroniza los bloqueos con el cortafuegos del sistema (nftables / iptables + ipset)",
+  "savedApplied": "Guardado y aplicado",
+  "banTime": "Duración del bloqueo",
+  "banTimeDefaultValue": "Predeterminada ({d})",
+  "tabs": {
+    "bans": "Bloqueos ({count})",
+    "jails": "Reglas de registros",
+    "scan": "Puertos trampa y escaneos",
+    "settings": "Configuración"
+  },
+  "unit": {
+    "seconds": "{n} s",
+    "minutes": "{n} min",
+    "hours": "{n} h",
+    "days": "{n} d"
+  },
+  "fw": {
+    "title": "Cortafuegos del sistema",
+    "viewRules": "Ver reglas",
+    "rulesTitle": "Reglas que Gately escribió en nftables (tabla inet gately)",
+    "rulesTitleIpt": "Reglas que Gately escribió en iptables (cadenas GATELY_* de la tabla mangle y conjuntos de ipset)",
+    "active": "Activo",
+    "inactive": "Inactivo",
+    "unavailable": "No disponible",
+    "disabled": "Desactivado",
+    "activeBans": "Bloqueadas",
+    "dropped": "Paquetes descartados",
+    "trapHits": "Activaciones de puertos trampa",
+    "scanHits": "Escaneos detectados",
+    "disabledTitle": "La sincronización con el cortafuegos está desactivada",
+    "disabledHint": "Los bloqueos solo afectan a los servicios de Gately (reenvío de puertos, servicio web, STUN, WebDAV, FTP, SMB y el panel de administración). Gately escucha él mismo en los puertos trampa y la detección de escaneos no está disponible. Actívala en Configuración.",
+    "reasonOS": "Este sistema no tiene nftables",
+    "hintOS": "La sincronización con el cortafuegos solo funciona en Linux. Los bloqueos siguen afectando a los servicios de Gately, Gately escucha él mismo en los puertos trampa y la detección de escaneos no está disponible.",
+    "reasonUnsupported": "El kernel del sistema no admite nftables",
+    "hintUnsupported": "El kernel no tiene nf_tables habilitado (por ejemplo, Synology DSM) y no se encontraron iptables (legacy) ni ipset utilizables, así que se han detenido los reintentos. Con Docker, actualice a la imagen más reciente (incluye iptables-legacy e ipset); en una instalación directa, instale ipset e iptables (la variante legacy) y guarde una vez en Ajustes. Hasta entonces los bloqueos se aplican a los servicios de Gately (reenvío de puertos, servicio web, STUN, WebDAV, FTP, SMB y la consola de administración), los puertos trampa los atiende Gately y la detección de escaneo de puertos no está disponible.",
+    "reasonMissing": "No se encuentra el comando nft",
+    "hintMissing": "Instala nftables (Debian / Ubuntu: apt install nftables; OpenWrt 22.03 y posteriores ya lo incluyen). Después guarda la configuración una vez.",
+    "hintMissingDocker": "Esta imagen no incluye nft. Actualiza a la imagen más reciente.",
+    "reasonPermission": "Sin permiso para modificar el cortafuegos",
+    "hintPermission": "Escribir en nftables requiere root o CAP_NET_ADMIN. Para un servicio systemd añade AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE en [Service].",
+    "hintPermissionDocker": "Añade cap_add: [NET_ADMIN] a docker-compose.yml, usa network_mode: host y vuelve a crear el contenedor.",
+    "reasonError": "No se pudieron escribir las reglas del cortafuegos",
+    "hintError": "Puede que al kernel le falten módulos de nftables (nf_tables, nft_set_hash, etc.) o que nft sea demasiado antiguo (se necesita 0.9.0 o posterior). Detalles a continuación."
+  },
+  "ban": {
+    "add": "Bloquear manualmente",
+    "submit": "Bloquear",
+    "added": "Bloqueada",
+    "removed": "Se desbloqueó {key}",
+    "search": "Buscar dirección, origen o motivo",
+    "empty": "No hay ninguna IP bloqueada",
+    "address": "IP / red",
+    "source": "Origen",
+    "reason": "Motivo",
+    "reasonPlaceholder": "Opcional, p. ej. tráfico sospechoso",
+    "count": "Veces",
+    "created": "Bloqueada el",
+    "until": "Restante",
+    "permanent": "Permanente",
+    "unban": "Desbloquear",
+    "remainDays": "{d} d {h} h",
+    "remainHours": "{h} h {m} min",
+    "remainMinutes": "{m} min",
+    "sourceManual": "Manual",
+    "sourceWeb": "Fallos de autenticación web",
+    "sourceTrap": "Puerto trampa",
+    "sourceScan": "Escaneo de puertos",
+    "sourceJailDeleted": "Regla eliminada"
+  },
+  "source": {
+    "file": "Archivo de registro",
+    "journal": "Diario de systemd",
+    "command": "Salida de un comando",
+    "docker": "Contenedor Docker",
+    "event": "Evento de Gately",
+    "web": "Sondeo de rutas web",
+    "tls": "Fallos de handshake TLS"
+  },
+  "target": {
+    "file": "Ruta del archivo",
+    "journal": "Unidad de servicio",
+    "command": "Comando",
+    "docker": "Contenedor",
+    "event": "Evento",
+    "web": "Escuchas",
+    "tls": "Listeners"
+  },
+  "event": {
+    "authFailed": "Inicio de sesión fallido en el panel",
+    "wafBlocked": "Solicitud bloqueada por el WAF",
+    "knockFailed": "Llamada de port knocking rechazada",
+    "fileAuthFailed": "Inicio de sesión fallido en servicio de archivos"
+  },
+  "sourceHelp": {
+    "file": "Lee las líneas nuevas del archivo y cambia al archivo nuevo tras la rotación. Una ruta por línea.",
+    "fileDocker": "Gately se ejecuta en un contenedor y solo puede leer archivos montados en él. Por ejemplo, monta /var/log del anfitrión en modo de solo lectura en /var/log/host dentro del contenedor e indica /var/log/host/auth.log.",
+    "journal": "Lee el registro del servicio con journalctl. Una unidad por línea, p. ej. ssh.service.",
+    "journalMissing": "No se encuentra journalctl (dentro de un contenedor o en un sistema sin systemd), así que este origen no está disponible.",
+    "command": "Ejecuta un comando que imprime registros de forma continua y lee su salida, p. ej. logread -f en OpenWrt. El comando se reinicia si termina.",
+    "docker": "Lee el registro del contenedor. El módulo Docker debe poder conectarse a Docker.",
+    "event": "Cuenta eventos propios de Gately que incluyen la IP de origen. No hace falta filtro.",
+    "web": "Cuenta las solicitudes que atiende el servicio web por escucha, ruta y código de estado, sin leer ningún registro. Sea cual sea la escucha que lo active, el bloqueo se aplica a todos los sitios y al cortafuegos del sistema.",
+    "tls": "Cuenta los fallos de handshake TLS en los listeners HTTPS del servicio Web por tipo de fallo, listener y número de veces. Los sondeos que cortan durante el handshake nunca envían una petición HTTP, por lo que el sondeo de rutas no los ve. El bloqueo se aplica a todos los sitios y al firewall del sistema."
+  },
+  "jail": {
+    "intro": "Busca fallos en los registros. Una IP que alcanza el número de fallos dentro de la ventana de tiempo queda bloqueada.",
+    "add": "Añadir regla",
+    "edit": "Editar regla",
+    "fromPreset": "Desde plantilla",
+    "empty": "Aún no hay reglas. Añade servicios habituales como SSH, Nginx o Vaultwarden desde una plantilla.",
+    "deleteConfirm": "¿Eliminar esta regla? Los bloqueos existentes se mantienen hasta que expiren.",
+    "source": "Origen de registros",
+    "filter": "Filtros",
+    "filterHelp": "Expresiones regulares de Go, una por línea. <HOST> representa la IP de origen (IPv4 e IPv6). Cada línea que coincide con algún filtro cuenta como un fallo.",
+    "filterEventPlaceholder": "Opcional",
+    "ignore": "Excluir",
+    "ignoreHelp": "Expresiones regulares opcionales, una por línea. Las líneas que coinciden no se cuentan.",
+    "condition": "Condición",
+    "conditionValue": "{count} veces en {window}",
+    "within": "de ventana,",
+    "timesThenBan": "fallos y se bloquea",
+    "banTime": "Duración del bloqueo",
+    "matches": "Coincidencias",
+    "bans": "Bloqueos",
+    "bansValue": "{total} en total, {active} activos",
+    "statusRunning": "En ejecución",
+    "statusOff": "Desactivada",
+    "statusError": "Error",
+    "testTitle": "Prueba",
+    "testLines": "Líneas de ejemplo",
+    "testPlaceholder": "Pega algunas líneas de registro para comprobar que los filtros extraen la IP",
+    "testSummary": "{matched} de {total} líneas coinciden",
+    "testNoMatch": "Sin coincidencia",
+    "testIgnored": "{host} (lista blanca)",
+    "allListeners": "Todas las escuchas",
+    "listenersHelp": "Déjelo vacío para todas las escuchas. Sea cual sea la escucha que lo active, el bloqueo se aplica a todos los sitios y al cortafuegos del sistema.",
+    "webPreset": "Plantilla",
+    "webPresetNone": "Sin plantilla",
+    "paths": "Rutas",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "Una por línea; vacío para todas las rutas. * coincide con cualquier carácter (incluido /), se compara la ruta completa sin distinguir mayúsculas. Por ejemplo, */.env coincide con /.env y /api/.env. Las líneas que empiezan por ~ son expresiones regulares de Go.",
+    "ignorePaths": "Rutas excluidas",
+    "ignorePathsHelp": "Opcional, misma sintaxis que Rutas. Las solicitudes que coincidan no se cuentan.",
+    "anyStatus": "Cualquier código de estado",
+    "anyStatusHelp": "Desactivado, solo se cuentan 404 y 444 (contenido inexistente o conexión cerrada), así no se bloquea por error a visitantes normales ni a usuarios que comparten IP de salida. Los usuarios normales nunca visitan rutas señuelo, así que ahí puede activarse: las aplicaciones de una sola página devuelven 200 para cualquier ruta.",
+    "unknownHost": "Solo dominios desconocidos",
+    "unknownHostHelp": "Cuenta solo las solicitudes cuyo dominio no coincide con ningún sitio, es decir, las atendidas por el sitio predeterminado o respondidas con 404.",
+    "withinWeb": "de ventana,",
+    "webCount": "Cuenta",
+    "scopeNotFound": "404 y 444",
+    "scopeAnyStatus": "Cualquier código de estado",
+    "scopeUnknownHost": "solo dominios desconocidos",
+    "allPaths": "Todas las rutas",
+    "morePaths": "{n} más",
+    "testPaths": "Rutas de solicitud",
+    "testPathsPlaceholder": "Una ruta por línea, como /.env. Solo se prueban las reglas de ruta",
+    "testHit": "Coincide",
+    "tlsKinds": "Tipos de fallo",
+    "tlsKindsHelp": "Marca los tipos de fallo que se cuentan, al menos uno. Las preconexiones del navegador y los cambios de red del móvil también causan «corte a mitad del handshake», así que usa un número generoso.",
+    "withinTls": "fallos de handshake en",
+    "testReasons": "Motivos del fallo",
+    "testReasonsPlaceholder": "Un motivo de fallo de handshake por línea, p. ej. EOF o tls: first record does not look like a TLS handshake; solo se prueba el tipo"
+  },
+  "trap": {
+    "title": "Puertos trampa",
+    "help": "Coloca trampas en puertos que este equipo no usa. Cualquier origen que se conecte a ellos queda bloqueado. Los usuarios normales nunca usan estos puertos, así que detiene bien los escaneos masivos. Los puertos en escucha se excluyen automáticamente.",
+    "ports": "Puertos",
+    "portsHelp": "Separados por comas, admite rangos, p. ej. 23,3389,5900-5910. Las direcciones de la LAN y de la lista blanca no los activan.",
+    "effective": "Puertos activos: {ports}",
+    "userspace": "Cortafuegos inactivo, Gately escucha en: {ports} (solo detecta escaneos que completan la conexión)",
+    "skipped": "Estos puertos están en uso y se excluyeron: {ports}"
+  },
+  "scan": {
+    "title": "Detección de escaneos de puertos",
+    "help": "Cuenta cuántas veces cada origen se conecta a puertos cerrados de este equipo y lo bloquea si supera el umbral por minuto. Solo cuentan las conexiones nuevas a este equipo; el tráfico reenviado a contenedores o dispositivos de la LAN no cuenta.",
+    "needFirewall": "Los puertos trampa en el kernel y la detección de escaneos requieren que la sincronización con el cortafuegos esté activa. Consulta el estado arriba.",
+    "needRedirect": "El kernel no puede redirigir conexiones a Gately para confirmar el handshake (nftables requiere Linux 5.2 o posterior; iptables, el destino REDIRECT de la tabla nat): Gately escucha directamente en los puertos señuelo y la detección de escaneos no está disponible.",
+    "handshakeHelp": "Una conexión solo cuenta cuando completa el handshake TCP, así que los SYN con dirección de origen falsificada no pueden hacer que se bloquee a nadie; los escaneos que solo envían SYN sin completar el handshake (como masscan) ven los puertos abiertos, pero no se bloquean.",
+    "threshold": "Umbral",
+    "perMinute": "por minuto",
+    "thresholdHelp": "Un origen se bloquea si se conecta a puertos cerrados más veces por minuto que este valor. Un cliente normal reintenta un puerto cerrado unas 5 veces por minuto, así que conviene no bajar de 10.",
+    "exclude": "Puertos abiertos adicionales",
+    "excludeHelp": "Hay {count} puertos en escucha que se consideran abiertos automáticamente. Añade aquí los puertos que otros programas usan mediante reglas del cortafuegos.",
+    "ipv6Strict": "Modo estricto IPv6",
+    "ipv6StrictHelp": "Al activarlo, los orígenes IPv6 solo pueden conectarse a puertos abiertos (puertos en escucha más los puertos abiertos adicionales de arriba); la primera conexión a cualquier otro puerto provoca el bloqueo, sin contar umbral. IPv4 sigue usando el umbral. El bloqueo se aplica a todo el /64, así que los demás dispositivos del mismo /64 también quedan bloqueados; las direcciones de la lista blanca no se ven afectadas. Un puerto que empieza a escuchar se considera abierto en unos 10 segundos, y el modo surte efecto unos 15 segundos después de activarlo o de reiniciar. Los puertos que otros programas usan mediante reglas del cortafuegos deben añadirse antes a los puertos abiertos adicionales; de lo contrario, los visitantes serán bloqueados. Solo TCP. Si usa el servicio FTP, configure un rango de puertos pasivos; todo el rango cuenta como abierto automáticamente."
+  },
+  "settings": {
+    "firewall": "Sincronizar con el cortafuegos",
+    "firewallHelp": "Crea la tabla inet gately en nftables y descarta en el kernel todo el tráfico que llega de las direcciones bloqueadas, incluido el reenviado a contenedores Docker y dispositivos de la LAN. Las respuestas a las conexiones que este equipo abre hacia esas direcciones (DNS, repositorios, etc.) siguen pasando. Las reglas se eliminan al desactivarla o al detener Gately. Si el kernel no tiene nf_tables (por ejemplo, Synology DSM), se usan la tabla mangle de iptables (legacy) y conjuntos de ipset, con el mismo efecto.",
+    "firewallUnsupported": "El kernel del sistema no admite nftables, así que activarlo no tiene efecto y puede desactivarlo.",
+    "banSeconds": "Duración predeterminada",
+    "increment": "Bloqueos progresivos",
+    "incrementHelp": "Si una dirección vuelve a bloquearse en 30 días, la duración se duplica cada vez.",
+    "maxBanSeconds": "Duración máxima",
+    "whitelist": "Lista blanca",
+    "ignorePrivate": "Ignorar direcciones de la LAN",
+    "ignorePrivateHelp": "Las direcciones de loopback, privadas, 100.64.0.0/10 (NAT de operador y Tailscale), de enlace local y las redes IPv6 /64 de las interfaces de este equipo nunca se bloquean automáticamente, y los puertos trampa y la detección de escaneos las ignoran.",
+    "ignoreList": "Direcciones permitidas",
+    "ignoreListHelp": "Una IP o red CIDR por línea. Nunca se bloquean automáticamente; los bloqueos manuales no tienen en cuenta la lista blanca."
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH (archivo de registro)",
+      "desc": "Lee /var/log/auth.log (/var/log/secure en sistemas tipo RHEL)"
+    },
+    "sshd-journal": {
+      "name": "SSH (diario de systemd)",
+      "desc": "Lee el registro de ssh.service / sshd.service"
+    },
+    "dropbear": {
+      "name": "Dropbear (OpenWrt)",
+      "desc": "Lee los fallos de inicio de sesión SSH de OpenWrt con logread -f"
+    },
+    "nginx-http-auth": {
+      "name": "Autenticación básica de Nginx",
+      "desc": "Usuarios o contraseñas incorrectos en error.log"
+    },
+    "nginx-botsearch": {
+      "name": "Escaneo de bots en Nginx",
+      "desc": "Solicitudes en access.log que buscan wp-login, .env, phpMyAdmin y rutas similares"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "Fallos de inicio de sesión y de verificación en dos pasos del contenedor vaultwarden"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "Fallos de inicio de sesión del contenedor homeassistant (requiere registros http)"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "Fallos de inicio de sesión web de pvedaemon"
+    },
+    "gately-admin": {
+      "name": "Inicio de sesión en Gately",
+      "desc": "Inicios de sesión fallidos en el panel (contraseña, código de dos pasos, llave de acceso)"
+    },
+    "gately-waf": {
+      "name": "Bloqueos del WAF",
+      "desc": "Orígenes bloqueados repetidamente por el WAF. No lo uses en sitios detrás de una CDN que pasa la IP real en una cabecera, o se bloquearán los nodos de la CDN"
+    },
+    "gately-knock": {
+      "name": "Llamadas de port knocking fallidas",
+      "desc": "Orígenes que envían repetidamente paquetes de llamada que fallan la autenticación, son repetidos o piden puertos no autorizados (un mismo origen cuenta como máximo una vez cada 5 segundos)"
+    },
+    "gately-files": {
+      "name": "Inicios de sesión fallidos en servicios de archivos",
+      "desc": "Orígenes cuyos inicios de sesión en WebDAV, FTP o SMB fallan o se rechazan tras demasiados fallos (un mismo origen cuenta como máximo una vez cada 5 segundos)"
+    },
+    "web-decoy": {
+      "name": "Rutas señuelo web",
+      "desc": "Bloquea en la primera solicitud a rutas que los escáneres buscan, como /.env, /.git o wp-login.php, con cualquier código de estado. Si un sitio usa realmente WordPress, phpMyAdmin u otros similares, elimine antes las líneas correspondientes"
+    },
+    "web-unknown-host": {
+      "name": "Escaneo de dominios desconocidos",
+      "desc": "Bloquea tras 5 solicitudes en 1 minuto por IP o por un dominio sin sitio (atendidas por el sitio predeterminado o respondidas con 404)"
+    },
+    "web-404": {
+      "name": "Sondeo web 404",
+      "desc": "Bloquea tras 10 solicitudes a rutas inexistentes (404 o 444) en 1 minuto; se excluyen rutas habituales como favicon y robots.txt"
+    },
+    "tls-probe": {
+      "name": "Handshake TLS anómalo",
+      "desc": "Orígenes que envían HTTP en claro, una versión de protocolo demasiado antigua o parámetros imposibles de negociar se bloquean tras 5 veces en 1 minuto. Un navegador normal nunca los causa"
+    },
+    "tls-abort": {
+      "name": "Handshake TLS interrumpido",
+      "desc": "Handshakes cortados, reiniciados o con tiempo agotado se bloquean tras 20 veces en 1 minuto. Las preconexiones del navegador y las redes inestables también los causan; no bajes el número"
+    }
+  },
+  "tlsKind": {
+    "eof": "Corte a mitad del handshake (EOF)",
+    "reset": "Conexión reiniciada",
+    "timeout": "Tiempo de handshake agotado",
+    "protocol": "No es TLS / error de protocolo",
+    "negotiation": "No se pueden negociar parámetros",
+    "nocert": "Dominio desconocido (sin certificado)",
+    "alert": "Cliente abortó (alerta TLS)",
+    "other": "Otro"
+  },
+  "tlsKindHelp": {
+    "eof": "El otro extremo se conecta y cierra, o corta a mitad del handshake. Común en sondeos de puertos; las preconexiones del navegador también.",
+    "reset": "El otro extremo reinició la conexión (connection reset, broken pipe).",
+    "timeout": "El otro extremo se conecta pero nunca completa el handshake.",
+    "protocol": "Envía HTTP en claro, SSLv2, basura o una versión de protocolo demasiado antigua. Un navegador normal nunca lo hace.",
+    "negotiation": "No hay suite de cifrado, intercambio de claves, curva ni protocolo de aplicación en común.",
+    "nocert": "El dominio solicitado no pertenece a ningún sitio (sin certificado). Un sitio con el dominio indicado pero sin certificado es un problema de configuración y no se cuenta.",
+    "alert": "El otro extremo aborta con una alerta TLS, p. ej. no confía en el certificado. Suele ser su propia configuración; no se recomienda bloquear por esto.",
+    "other": "Fallos que no encajan en ningún tipo anterior."
+  }
+}

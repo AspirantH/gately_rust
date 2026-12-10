@@ -1,0 +1,23 @@
+{
+  "title": "SMB 서버",
+  "desc": "로컬 디렉터리를 SMB 로 Windows, macOS, Linux, 휴대폰, TV 와 공유합니다",
+  "service": "서비스",
+  "listenIp": "수신 주소",
+  "listenIpPlaceholder": "비워 두면 모든 주소",
+  "port": "포트",
+  "portHelp": "Windows 는 445 포트에만 연결할 수 있습니다. 이 호스트에서 Samba 등이 445 를 사용 중이면 다른 포트를 사용하세요. macOS, Linux 와 대부분의 플레이어는 포트를 지정할 수 있습니다",
+  "encryption": "암호화 필수",
+  "encryptionHelp": "모든 연결에 SMB 3 암호화를 요구합니다. SMB 2 만 지원하는 오래된 기기와 일부 TV 는 연결할 수 없습니다",
+  "mdnsHelp": "macOS Finder 의 '네트워크', Linux 파일 관리자 등 Bonjour 를 지원하는 클라이언트에 이 서비스를 표시합니다",
+  "usersDesc": "디렉터리마다 공유 하나, 단일 디렉터리는 사용자 이름이 공유 이름",
+  "mountSummary": "공유 {count}개",
+  "shareName": "공유 이름",
+  "connect": "연결 주소",
+  "connectDesc": "저장된 설정으로 생성하며 호스트는 현재 접속한 주소를 사용합니다",
+  "user": "사용자",
+  "windowsPortOnly": "445 포트가 아니므로 Windows 에서 바로 연결할 수 없습니다",
+  "statusOff": "사용 안 함",
+  "statusError": "시작 실패",
+  "statusNotRunning": "실행 중 아님",
+  "unsupported": "현재 시스템은 SMB 서비스를 지원하지 않습니다. Linux 와 macOS 만 지원합니다"
+}

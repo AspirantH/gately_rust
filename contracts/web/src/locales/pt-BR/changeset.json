@@ -1,0 +1,18 @@
+{
+  "begin": "Iniciar alterações em lote",
+  "started": "Alterações em lote iniciadas: as próximas alterações ficam em espera",
+  "help": "Para alterações que só funcionam juntas (por exemplo, a porta para a qual o roteamento por protocolo envia ao serviço web e a porta em que o serviço web escuta), inicie primeiro as alterações em lote: o que você salvar em encaminhamento de portas, roteamento por protocolo e serviço web só atualiza a configuração, o caminho de acesso atual continua funcionando e, ao terminar, você clica em \"Aplicar tudo\" no topo da página.",
+  "bannerTitle": "Alterações em lote: salvas, ainda não aplicadas",
+  "bannerDesc": "Estes {n} itens serão aplicados juntos quando você clicar em \"Aplicar tudo\"; até lá o caminho de acesso atual continua funcionando. Alterações nas configurações globais continuam valendo na hora.",
+  "bannerEmpty": "As alterações em encaminhamento de portas, roteamento por protocolo e serviço web são salvas, mas ficam em espera; clique em \"Aplicar tudo\" ao terminar.",
+  "item": "{module}: {name}",
+  "deleted": "excluído ({key})",
+  "apply": "Aplicar tudo",
+  "discard": "Descartar alterações",
+  "discardConfirm": "O Gately vai restaurar a configuração de antes do lote e reiniciar; as alterações feitas desde então são descartadas (ficam no histórico de configuração).",
+  "applied": "Tudo aplicado ({n} itens), verificando o acesso",
+  "checkTitle": "Estes listeners vão falhar ao iniciar",
+  "checkDesc": "Estes endereços de escuta não podem ser usados nesta máquina (não são locais ou o sistema não permite). Depois de aplicar, o acesso por eles falha e, sem confirmação, todo o lote é revertido. O macOS só configura 127.0.0.1 por padrão; para usar 127.0.0.2 e semelhantes, execute antes sudo ifconfig lo0 alias 127.0.0.2.",
+  "checkItem": "{item} — endereço de escuta {addr} indisponível ({error})",
+  "checkContinue": "Aplicar tudo mesmo assim"
+}

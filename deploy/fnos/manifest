@@ -1,0 +1,14 @@
+appname               = gately
+version               = @VERSION@
+display_name          = Gately
+desc                  = 开源网络网关工具集：端口转发、动态域名、STUN 穿透、反向代理与证书管理。点击桌面图标即可经 NAS 当前地址打开管理界面，局域网也可直接访问 16680 端口；默认账号 admin，默认密码 gately.cn，登录后请立即修改。
+source                = thirdparty
+platform              = @PLATFORM@
+maintainer            = wangwanjie
+maintainer_url        = https://github.com/wangwanjie/gately
+distributor           = wangwanjie
+distributor_url       = https://gately.cn
+desktop_uidir         = ui
+desktop_applaunchname = gately.Application
+service_port          = 16680
+disable_authorization_path = true

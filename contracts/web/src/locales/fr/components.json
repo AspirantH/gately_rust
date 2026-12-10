@@ -1,0 +1,229 @@
+{
+  "clipboard": {
+    "copyFailed": "Copie automatique impossible. Le texte est sélectionné ; appuyez sur Ctrl/Cmd+C pour le copier.",
+    "copyUnavailable": "Copie automatique impossible. Sélectionnez le texte et copiez-le manuellement."
+  },
+  "themePicker": {
+    "switchTheme": "Changer de thème",
+    "title": "Couleurs du thème",
+    "mode": "Apparence",
+    "modeLight": "Clair",
+    "modeDark": "Sombre",
+    "modeAuto": "Système",
+    "groupOriginal": "Créations Gately",
+    "groupClassic": "Palettes classiques",
+    "darkOnly": "Sombre uniquement",
+    "lightOnly": "Clair uniquement",
+    "custom": "Personnaliser",
+    "accent": "Accent",
+    "accentCustom": "Choisir une couleur",
+    "accentReset": "Revenir à l'accent de la palette",
+    "radius": "Coins",
+    "radiusSharp": "Nets",
+    "radiusDefault": "Palette",
+    "radiusRound": "Arrondis"
+  },
+  "moduleBanner": {
+    "defaultDesc": "Tant que le module est désactivé, aucun des éléments ci-dessous ne s'exécute. Une fois activé, chaque élément suit son propre interrupteur.",
+    "enable": "Activer le module"
+  },
+  "saveBar": {
+    "dirty": "Vous avez des modifications non enregistrées",
+    "saved": "Toutes les modifications sont enregistrées",
+    "undo": "Annuler",
+    "save": "Enregistrer les paramètres"
+  },
+  "logCard": {
+    "title": "Journaux d'exécution"
+  },
+  "logViewer": {
+    "levelAll": "Tous les niveaux",
+    "levelInfo": "Info et supérieur",
+    "levelWarn": "Avertissement et supérieur",
+    "levelError": "Erreurs uniquement",
+    "autoScroll": "Défilement automatique",
+    "empty": "Aucun journal",
+    "loadEarlier": "Charger les journaux plus anciens",
+    "source": "Source",
+    "keyword": "Mots-clés",
+    "keywordTip": "Les termes séparés par des espaces doivent tous correspondre, les guillemets doubles regroupent une expression, un - initial exclut, par ex. GET \"timeout\" -debug",
+    "exclude": "Exclure",
+    "excludeTip": "Masque les journaux contenant l’un de ces termes, en plus des mots-clés ; séparés par des espaces, les guillemets doubles regroupent une expression, ex. debug \"health check\"",
+    "moreFilters": "Plus de filtres",
+    "reset": "Réinitialiser",
+    "ip": "IP ou plage, ex. 1.2.3.4, 10.0.0.0/8 ; préfixe ! pour exclure",
+    "host": "Nom du site ou domaine",
+    "status": "Code d’état, par ex. 404, 5xx",
+    "to": "Fin",
+    "fieldTip": "Cliquez sur une source ou une étiquette de champ du journal pour filtrer dessus ; si la mémoire n’en contient pas assez, l’historique conservé dans les fichiers journaux est aussi parcouru",
+    "filterBy": "Filtrer sur cette valeur",
+    "noMatch": "Aucun journal correspondant",
+    "range": {
+      "all": "Toute période",
+      "15m": "15 dernières minutes",
+      "1h": "Dernière heure",
+      "6h": "6 dernières heures",
+      "24h": "24 dernières heures",
+      "7d": "7 derniers jours",
+      "custom": "Personnalisé"
+    },
+    "field": {
+      "ip": "IP",
+      "host": "Domaine",
+      "site": "Site",
+      "status": "État",
+      "method": "Méthode",
+      "path": "Chemin",
+      "rule": "Règle",
+      "user": "Utilisateur",
+      "deny": "Bloqué par",
+      "admin": "Utilisateur de la console"
+    },
+    "from": "Début",
+    "hideBanned": "Masquer les sources bannies",
+    "hideBannedTip": "Masque les requêtes des sources bannies : celles refusées à cause du bannissement et toutes celles des sources encore bannies, y compris celles qui l'ont déclenché. Affichage uniquement : les journaux sont conservés, décochez pour les voir",
+    "hideAdmin": "Masquer les requêtes de la console",
+    "hideAdminTip": "Masque les requêtes portant une session de la console d'administration, comme l'interrogation de la page des journaux lorsque vous ouvrez la console via ce site. Affichage uniquement : les journaux sont conservés",
+    "deny": {
+      "ban": "Banni",
+      "ip": "Contrôle d'accès IP",
+      "country": "Filtre par pays",
+      "rateLimit": "Limitation de débit",
+      "waf": "WAF"
+    },
+    "siteChip": "Site : {site}",
+    "listenerChip": "Écouteur : {listener}",
+    "export": "Exporter",
+    "exportTip": "Exporte tous les journaux correspondant aux filtres actuels, y compris l’historique conservé dans les fichiers journaux et les archives compressées",
+    "exportCsv": "CSV (tableur)",
+    "exportJsonl": "JSON Lines",
+    "fullscreen": "Plein écran",
+    "exitFullscreen": "Quitter le plein écran (Échap)",
+    "resizeTip": "Faites glisser pour redimensionner la zone des journaux ; double-cliquez pour rétablir la hauteur par défaut ; les flèches fonctionnent aussi quand la poignée a le focus",
+    "jumpLatest": "Aller au plus récent",
+    "newLogs": "{n} nouveaux journaux"
+  },
+  "scopeTags": {
+    "allWrite": "Accès complet",
+    "allRead": "Lecture seule (tout)",
+    "write": "lecture/écriture",
+    "read": "lecture seule",
+    "none": "Aucune permission"
+  },
+  "restartOverlay": {
+    "resumeHint": "La page s'actualisera automatiquement dès que le service sera de retour. Gardez cette page ouverte.",
+    "waited": "Attente : {seconds} s",
+    "timeoutTitle": "Délai dépassé",
+    "timeoutDesc": "Le service ne répond plus depuis longtemps. Si vous avez modifié le port d'administration ou l'adresse d'écoute, ouvrez manuellement la nouvelle adresse. Vous pouvez aussi consulter les journaux du programme pour suivre le démarrage.",
+    "reload": "Recharger la page"
+  },
+  "duration": {
+    "minutes": "minutes",
+    "hours": "heures",
+    "days": "jours"
+  },
+  "banTime": {
+    "default": "Par défaut",
+    "custom": "Personnalisée",
+    "permanent": "Permanent"
+  },
+  "programInstall": {
+    "title": "Installation en ligne de {name}",
+    "install": "Télécharger et installer",
+    "update": "Mettre à jour",
+    "installVersion": "Installer une version",
+    "installed": "Installé",
+    "unknownVersion": "version inconnue",
+    "missing": "{files} manquant, réinstallez",
+    "notInstalled": "Pas encore installé dans {dir} ; le programme du PATH ou du chemin indiqué est utilisé",
+    "notUsed": "{path} est utilisé ; la version installée en ligne ne s'applique que si le chemin de l'exécutable est vide",
+    "proxy": "Proxy de téléchargement",
+    "proxyPlaceholder": "Vide pour utiliser le proxy de mise à jour global",
+    "proxyHelp": "http, https et socks5 sont pris en charge, par ex. http://127.0.0.1:7890. Sert uniquement à télécharger ce programme, enregistré au lancement de l'installation",
+    "progress": "Progression",
+    "upToDate": "Déjà à la dernière version {version}",
+    "backups": "Versions précédentes",
+    "backupsHelp": "Les versions remplacées par une mise à jour ou un retour arrière sont conservées ici, {count} au plus, pour revenir en arrière si la nouvelle pose problème",
+    "version": "Version",
+    "savedAt": "Enregistrée le",
+    "rollback": "Revenir",
+    "confirmRollback": "Passer à {version} ? La version actuelle est conservée comme version précédente et les processus concernés redémarrent",
+    "confirmDelete": "Supprimer cette version précédente ?",
+    "noBackups": "Aucune version précédente",
+    "installDone": "{name} {version} installé",
+    "rolledBack": "Passé à {version}",
+    "versionPrompt": "Saisissez la version à installer, par ex. v0.65.0 ou 2025.8.0. Fonctionne aussi pour revenir à une version antérieure",
+    "versionRequired": "Saisissez une version",
+    "stage": {
+      "checking": "Recherche de version",
+      "downloading": "Téléchargement",
+      "verifying": "Vérification",
+      "extracting": "Extraction",
+      "installing": "Installation",
+      "done": "Terminé",
+      "failed": "Échec",
+      "uptodate": "À jour"
+    },
+    "systemNotInstalled": "WinFsp n'est pas installé. Requis pour les montages de lecteurs Windows ; téléchargez-le et installez-le.",
+    "adminRequired": "Pas de privilèges administrateur. Lancez Gately en tant qu'administrateur ou installez manuellement, puis réessayez.",
+    "uninstall": "Désinstaller",
+    "confirmUninstall": "Supprimer {files} et toutes les versions précédentes de {dir} ? Les processus qui l'utilisent redémarrent et ne pourront plus s'exécuter sans programme du même nom dans le PATH. Les paramètres du module sont conservés.",
+    "uninstalled": "{name} désinstallé",
+    "checkUpdate": "Rechercher des mises à jour",
+    "newVersion": "Nouvelle version {version}",
+    "latestVersion": "Dernière version {version} (vérifiée le {time})",
+    "assetUrl": "Official download for this platform:",
+    "checkFailed": "Échec de la vérification des mises à jour : {error}",
+    "latestOnly": "La dernière version est {version}"
+  },
+  "resetConfig": {
+    "button": "Rétablir les valeurs par défaut",
+    "title": "Rétablir les valeurs par défaut",
+    "common": "Les programmes installés sont conservés et les anciens paramètres peuvent être restaurés depuis l'historique de configuration.",
+    "done": "Valeurs par défaut rétablies",
+    "frp": "Arrête toutes les instances frpc et frps, efface les instances, les proxys, les chemins des programmes et le proxy de téléchargement, et supprime les fichiers de configuration générés.",
+    "cloudflared": "Tous les tunnels sont arrêtés et supprimés, le chemin du programme et le proxy de téléchargement sont effacés.",
+    "tailscale": "Arrête toutes les instances Tailscale (un tailscaled géré par Gately utilisant le répertoire d'état par défaut se déconnecte d'abord), supprime toutes les instances et les paramètres des programmes, et efface l'état de connexion des répertoires d'état par défaut ; les répertoires d'état personnalisés sont conservés.",
+    "netbird": "Toutes les instances NetBird sont arrêtées (un démon géré par Gately qui utilise le répertoire d’état par défaut se déconnecte d’abord, ce qui retire cette machine du réseau), toutes les instances et les paramètres du programme sont supprimés, ainsi que l’état de connexion et les clés des répertoires d’état par défaut ; les répertoires d’état personnalisés sont conservés.",
+    "easytier": "Cela arrête toutes les instances EasyTier et supprime toutes les instances ainsi que les réglages du programme (secrets de réseau compris). EasyTier ne conserve aucun autre état dans le dossier de configuration.",
+    "filebrowser": "Toutes les instances sont arrêtées et supprimées avec leurs utilisateurs, liens de partage et caches (les fichiers des répertoires partagés ne sont pas touchés), et le chemin du programme et le proxy de téléchargement sont effacés.",
+    "ntfy": "ntfy sera arrêté et ses données supprimées (base d'utilisateurs, cache des messages et pièces jointes) ; le mot de passe administrateur, le jeton d'accès, le chemin du programme et le proxy de téléchargement seront effacés."
+  },
+  "secretInput": {
+    "show": "Afficher",
+    "hide": "Masquer"
+  },
+  "urlLink": {
+    "copy": "Copier l’URL",
+    "copied": "URL copiée"
+  },
+  "proxyInput": {
+    "inherit": "Suivre les paramètres de notification",
+    "direct": "Direct (sans proxy)",
+    "none": "Sans proxy",
+    "update": "Utiliser le proxy global de mise à jour",
+    "custom": "Proxy personnalisé"
+  },
+  "targetHint": {
+    "split": "« {addr} » contient le port {port}. L'adresse cible ne prend qu'un hôte ou une IP ; le port sera déplacé vers le port cible à l'enregistrement.",
+    "splitNow": "Séparer maintenant",
+    "conflict": "« {addr} » contient le port {port}, différent du port cible {ports} : l'enregistrement échouera. Indiquez le port à un seul endroit.",
+    "mixed": "Plusieurs adresses cibles contiennent des ports différents : l'enregistrement échouera. Retirez les ports des adresses et indiquez-le dans le port cible.",
+    "invalid": "« {addr} » n'est pas une adresse cible valide : saisissez uniquement un nom d'hôte ou une IP (IPv6 avec port sous la forme [adresse]:port), sans http:// ni chemin."
+  },
+  "extraConfig": {
+    "toggleConfig": "Configuration supplémentaire ({program})",
+    "toggleArgs": "Arguments supplémentaires ({program})",
+    "labelArgs": "Arguments",
+    "helpToml": "Options absentes du formulaire, au format TOML de la configuration {program} : transport.poolCount = 5 ou une section [transport]. À l’enregistrement, elles sont fusionnées dans la configuration générée par Gately puis vérifiées ; les valeurs saisies ici l’emportent. Réglez dans le formulaire les options qu’il propose déjà.",
+    "helpYaml": "Options absentes du formulaire, au format YAML de la configuration {program}. À l’enregistrement, elles sont fusionnées niveau par niveau dans la configuration générée par Gately ; les valeurs saisies ici l’emportent. Réglez dans le formulaire les options qu’il propose déjà.",
+    "helpArgs": "Arguments ajoutés à la ligne de commande {program} ; les guillemets sont pris en charge. Réglez le jeton, le protocole et les autres options du formulaire dans le formulaire.",
+    "docs": "Référence des options"
+  },
+  "discovery": {
+    "label": "Découverte LAN",
+    "name": "Nom affiché",
+    "namePlaceholder": "Vide pour « nom d’hôte (Gately) »",
+    "nameHelp": "Nom du service affiché sur le réseau local"
+  }
+}

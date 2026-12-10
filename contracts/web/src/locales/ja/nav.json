@@ -1,0 +1,190 @@
+{
+  "login": "ログイン",
+  "groups": {
+    "network": "ネットワーク",
+    "security": "セキュリティ",
+    "tunnel": "ネットワーク接続と NAT 越え",
+    "web": "Web",
+    "storage": "ファイルサービス",
+    "host": "ホスト管理",
+    "automation": "自動化",
+    "monitor": "監視と診断",
+    "system": "システム"
+  },
+  "items": {
+    "overview": {
+      "title": "概要"
+    },
+    "portforward": {
+      "title": "ポート転送",
+      "desc": "TCP / UDP のポート転送とロードバランシング"
+    },
+    "protoroute": {
+      "title": "プロトコル振り分け",
+      "desc": "プロトコル・SNI・Host でポートを共有。sslh と haproxy の SNI 振り分けの代わりに"
+    },
+    "ddns": {
+      "title": "ダイナミック DNS",
+      "desc": "グローバル IP の変化時に DNS を自動更新"
+    },
+    "guard": {
+      "title": "侵入防御",
+      "desc": "悪意のある IP をシステムファイアウォールでブロック"
+    },
+    "knock": {
+      "title": "ポートノッキング",
+      "desc": "ノックに成功した場合のみ SSH などのポートを開放"
+    },
+    "stun": {
+      "title": "STUN 穿孔",
+      "desc": "NAT1 環境でグローバル IP なしで外部公開"
+    },
+    "mesh": {
+      "title": "メッシュ VPN"
+    },
+    "tailscale": {
+      "title": "Tailscale",
+      "desc": "Tailscale / Headscale のネットワークに参加"
+    },
+    "netbird": {
+      "title": "NetBird",
+      "desc": "NetBird ネットワークに参加（クラウドまたはセルフホスト）"
+    },
+    "easytier": {
+      "title": "EasyTier",
+      "desc": "EasyTier ネットワークに参加（P2P 優先、自前リレー対応）"
+    },
+    "frp": {
+      "title": "frp",
+      "desc": "frpc / frps による社内サービスの外部公開"
+    },
+    "cloudflared": {
+      "title": "Cloudflare トンネル",
+      "desc": "グローバル IP なしで社内サービスを公開"
+    },
+    "web": {
+      "title": "Web サービス",
+      "desc": "リバースプロキシ、リダイレクト、静的サイト"
+    },
+    "webtopology": {
+      "title": "トポロジー"
+    },
+    "webvisitors": {
+      "title": "訪問者監査"
+    },
+    "webpanels": {
+      "title": "ナビゲーションパネル"
+    },
+    "waf": {
+      "title": "WAF ファイアウォール",
+      "desc": "OWASP CRS ベースのアプリケーションファイアウォール"
+    },
+    "ssl": {
+      "title": "SSL 証明書",
+      "desc": "ACME による自動取得と更新"
+    },
+    "webusers": {
+      "title": "認証ユーザー",
+      "desc": "Web サービスの共有ユーザーと OIDC ID プロバイダー"
+    },
+    "storage": {
+      "title": "ストレージマウント",
+      "desc": "ローカルディレクトリ、リモート WebDAV、SMB 共有をマウントしてオンラインで管理"
+    },
+    "files": {
+      "title": "ファイル共有"
+    },
+    "webdav": {
+      "title": "WebDAV サービス",
+      "desc": "WebDAV ファイル共有サービス"
+    },
+    "ftp": {
+      "title": "FTP サービス",
+      "desc": "FTP / FTPS ファイル共有サービス"
+    },
+    "smb": {
+      "title": "SMB サービス",
+      "desc": "SMB ファイル共有サービス"
+    },
+    "filebrowser": {
+      "title": "File Browser",
+      "desc": "プレビューと共有に対応した Web ファイルマネージャー"
+    },
+    "fileusers": {
+      "title": "ファイル共有ユーザー",
+      "desc": "WebDAV・FTP・SMB で共用するユーザー"
+    },
+    "wol": {
+      "title": "Wake-on-LAN",
+      "desc": "LAN 内のデバイスをリモートで起動"
+    },
+    "terminal": {
+      "title": "Web ターミナル",
+      "desc": "ブラウザ上の SSH とローカルシェル"
+    },
+    "nettools": {
+      "title": "ネットワーク診断",
+      "desc": "Ping、トレースルート、ポート確認、DNS、LAN スキャン"
+    },
+    "diagnostics": {
+      "title": "診断"
+    },
+    "selfcheck": {
+      "title": "セルフチェック"
+    },
+    "diagBundle": {
+      "title": "診断パッケージ"
+    },
+    "docker": {
+      "title": "Docker 管理",
+      "desc": "コンテナ管理とイメージ更新"
+    },
+    "cron": {
+      "title": "スケジュールタスク",
+      "desc": "コマンドや HTTP リクエストを定期実行"
+    },
+    "notify": {
+      "title": "通知センター",
+      "desc": "イベントを Telegram、メール、WeCom などへ送信"
+    },
+    "ntfy": {
+      "title": "ntfy プッシュサーバー",
+      "desc": "自前の ntfy をワンクリックで導入"
+    },
+    "perf": {
+      "title": "パフォーマンス監視",
+      "desc": "パフォーマンス推移としきい値アラート"
+    },
+    "logsHub": {
+      "title": "ログ"
+    },
+    "logs": {
+      "title": "システムログ"
+    },
+    "audit": {
+      "title": "監査ログ"
+    },
+    "history": {
+      "title": "設定履歴"
+    },
+    "apiTokens": {
+      "title": "API トークン"
+    },
+    "apiDocs": {
+      "title": "API ドキュメント"
+    },
+    "settings": {
+      "title": "設定"
+    },
+    "about": {
+      "title": "バージョン情報"
+    }
+  },
+  "tabs": {
+    "webSites": "サイト",
+    "webdav": "WebDAV",
+    "ftp": "FTP",
+    "smb": "SMB",
+    "fileusers": "共有ユーザー"
+  }
+}

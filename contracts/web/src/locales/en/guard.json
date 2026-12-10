@@ -1,0 +1,293 @@
+{
+  "title": "Intrusion Prevention",
+  "desc": "fail2ban-style protection: finds malicious IPs through log jails, trap ports and port-scan detection, bans them and syncs the bans to the system firewall (nftables / iptables + ipset)",
+  "savedApplied": "Saved and applied",
+  "banTime": "Ban duration",
+  "banTimeDefaultValue": "Default ({d})",
+  "tabs": {
+    "bans": "Bans ({count})",
+    "jails": "Log jails",
+    "scan": "Trap ports & scan detection",
+    "settings": "Settings"
+  },
+  "unit": {
+    "seconds": "{n} s",
+    "minutes": "{n} min",
+    "hours": "{n} h",
+    "days": "{n} d"
+  },
+  "fw": {
+    "title": "System firewall",
+    "viewRules": "View rules",
+    "rulesTitle": "Rules Gately wrote to nftables (table inet gately)",
+    "rulesTitleIpt": "Rules Gately wrote to iptables (GATELY_* chains in the mangle table and ipset sets)",
+    "active": "Active",
+    "inactive": "Not active",
+    "unavailable": "Unavailable",
+    "disabled": "Off",
+    "activeBans": "Banned",
+    "dropped": "Packets dropped",
+    "trapHits": "Trap port hits",
+    "scanHits": "Scan detections",
+    "disabledTitle": "Firewall sync is off",
+    "disabledHint": "Bans only apply to Gately's own services (port forwarding, web service, STUN, WebDAV, FTP, SMB and the admin console). Trap ports are served by Gately itself and port-scan detection is unavailable. Turn it on under Settings.",
+    "reasonOS": "This system has no nftables",
+    "hintOS": "Firewall sync is Linux only. Bans still apply to Gately's own services, trap ports are served by Gately itself and port-scan detection is unavailable.",
+    "reasonUnsupported": "The system kernel does not support nftables",
+    "hintUnsupported": "The kernel does not have nf_tables enabled (Synology DSM, for example) and no usable iptables (legacy) and ipset were found, so retries have stopped. With Docker, update to the latest image (it includes iptables-legacy and ipset); for a direct install, install ipset and iptables (the legacy variant), then save once under Settings. Until then bans still apply to Gately's own services (port forwarding, web service, STUN, WebDAV, FTP, SMB and the admin console), trap ports are served by Gately itself and port-scan detection is unavailable.",
+    "reasonMissing": "The nft command was not found",
+    "hintMissing": "Install nftables (Debian / Ubuntu: apt install nftables; OpenWrt 22.03 and later ship it). Save the settings once after installing.",
+    "hintMissingDocker": "This image does not include nft. Update to the latest image.",
+    "reasonPermission": "No permission to change the firewall",
+    "hintPermission": "Writing to nftables requires root or CAP_NET_ADMIN. For a systemd service add AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE under [Service].",
+    "hintPermissionDocker": "Add cap_add: [NET_ADMIN] to docker-compose.yml, use network_mode: host and recreate the container.",
+    "reasonError": "Failed to write firewall rules",
+    "hintError": "The kernel may be missing nftables modules (nf_tables, nft_set_hash and so on), or nft is too old (0.9.0 or later is required). Details below."
+  },
+  "ban": {
+    "add": "Ban manually",
+    "submit": "Ban",
+    "added": "Banned",
+    "removed": "Unbanned {key}",
+    "search": "Search address, source or reason",
+    "empty": "No IP is banned",
+    "address": "IP / network",
+    "source": "Source",
+    "reason": "Reason",
+    "reasonPlaceholder": "Optional, e.g. suspicious traffic",
+    "count": "Count",
+    "created": "Banned at",
+    "until": "Remaining",
+    "permanent": "Permanent",
+    "unban": "Unban",
+    "remainDays": "{d} d {h} h",
+    "remainHours": "{h} h {m} min",
+    "remainMinutes": "{m} min",
+    "sourceManual": "Manual",
+    "sourceWeb": "Web auth failures",
+    "sourceTrap": "Trap port",
+    "sourceScan": "Port scan",
+    "sourceJailDeleted": "Deleted jail"
+  },
+  "source": {
+    "file": "Log file",
+    "journal": "systemd journal",
+    "command": "Command output",
+    "docker": "Docker container",
+    "event": "Gately event",
+    "web": "Web path probing",
+    "tls": "TLS handshake failures"
+  },
+  "target": {
+    "file": "File path",
+    "journal": "Service unit",
+    "command": "Command",
+    "docker": "Container",
+    "event": "Event",
+    "web": "Listeners",
+    "tls": "Listeners"
+  },
+  "event": {
+    "authFailed": "Admin console login failed",
+    "wafBlocked": "Request blocked by the WAF",
+    "knockFailed": "Port knock rejected",
+    "fileAuthFailed": "File service sign-in failed"
+  },
+  "sourceHelp": {
+    "file": "Follows new lines appended to the file and switches to the new file after rotation. One path per line.",
+    "fileDocker": "Gately runs in a container and can only read files mounted into it. For example, mount the host's /var/log read-only at /var/log/host inside the container and enter /var/log/host/auth.log.",
+    "journal": "Reads the service's log through journalctl. One unit per line, e.g. ssh.service.",
+    "journalMissing": "journalctl was not found (in a container or on a system without systemd), so this source is unavailable.",
+    "command": "Runs a command that keeps printing log lines and reads its output, e.g. logread -f on OpenWrt. The command is restarted when it exits.",
+    "docker": "Reads the container's log. The Docker module must be able to reach Docker.",
+    "event": "Counts Gately's own events, which carry the source IP. No filter is needed.",
+    "web": "Counts requests handled by the Web service by listener, path and status code, without reading any log. Whichever listener triggers it, the ban applies to all sites and the system firewall.",
+    "tls": "Counts TLS handshake failures on the Web service HTTPS listeners by failure type, listener and number of times. Probes that drop during the handshake never send an HTTP request, so path probing cannot see them. A ban applies to all sites and the system firewall."
+  },
+  "jail": {
+    "intro": "Finds failures in logs. An IP that reaches the count within the time window is banned.",
+    "add": "Add jail",
+    "edit": "Edit jail",
+    "fromPreset": "From template",
+    "empty": "No jails yet. Add common services such as SSH, Nginx or Vaultwarden from a template.",
+    "deleteConfirm": "Delete this jail? Existing bans stay until they expire.",
+    "source": "Log source",
+    "filter": "Filters",
+    "filterHelp": "Go regular expressions, one per line. <HOST> stands for the source IP (IPv4 and IPv6). Each line matching any filter counts as one failure.",
+    "filterEventPlaceholder": "Optional",
+    "ignore": "Ignore",
+    "ignoreHelp": "Optional regular expressions, one per line. Matching lines are not counted.",
+    "condition": "Trigger",
+    "conditionValue": "{count} times within {window}",
+    "within": "window,",
+    "timesThenBan": "failures, then ban",
+    "banTime": "Ban duration",
+    "matches": "Matches",
+    "bans": "Bans",
+    "bansValue": "{total} total, {active} active",
+    "statusRunning": "Running",
+    "statusOff": "Disabled",
+    "statusError": "Error",
+    "testTitle": "Test",
+    "testLines": "Sample lines",
+    "testPlaceholder": "Paste a few log lines to check that the filters extract the IP",
+    "testSummary": "{matched} of {total} lines matched",
+    "testNoMatch": "No match",
+    "testIgnored": "{host} (whitelisted)",
+    "allListeners": "All listeners",
+    "listenersHelp": "Leave empty for all listeners. Whichever listener triggers it, the ban applies to all sites and the system firewall.",
+    "webPreset": "Template",
+    "webPresetNone": "No template",
+    "paths": "Paths",
+    "pathsPlaceholder": "*/.env\n/wp-login.php\n~^/api/v[0-9]+/debug",
+    "pathsHelp": "One per line; leave empty for all paths. * matches any characters (including /), the whole path must match, case-insensitive. For example */.env matches /.env and /api/.env. Lines starting with ~ are Go regular expressions.",
+    "ignorePaths": "Excluded paths",
+    "ignorePathsHelp": "Optional, same syntax as Paths. Matching requests are not counted.",
+    "anyStatus": "Any status code",
+    "anyStatusHelp": "When off, only 404 and 444 (missing content or closed connection) are counted, so regular visitors and users sharing an outbound IP are not banned by mistake. Decoy paths are never visited by regular users, so it can be turned on there: single-page apps return 200 for any path.",
+    "unknownHost": "Unknown domains only",
+    "unknownHostHelp": "Counts only requests whose domain matches no site, that is, requests handled by the default site or answered with 404.",
+    "withinWeb": "window,",
+    "webCount": "Counts",
+    "scopeNotFound": "404 and 444",
+    "scopeAnyStatus": "Any status code",
+    "scopeUnknownHost": "unknown domains only",
+    "allPaths": "All paths",
+    "morePaths": "{n} more",
+    "testPaths": "Request paths",
+    "testPathsPlaceholder": "One path per line, such as /.env. Only the path rules are tested",
+    "testHit": "Match",
+    "tlsKinds": "Failure types",
+    "tlsKindsHelp": "Tick the failure types to count, at least one. Browser preconnects and phone network switches also cause \"dropped mid-handshake\", so set a generous count for those.",
+    "withinTls": "handshake failures within",
+    "testReasons": "Failure reasons",
+    "testReasonsPlaceholder": "One handshake failure reason per line, e.g. EOF or tls: first record does not look like a TLS handshake; only the type is tested"
+  },
+  "trap": {
+    "title": "Trap ports",
+    "help": "Sets traps on ports this host does not use. Any source that connects to them is banned. Normal users never touch these ports, so this catches mass scanning well. Ports that are listening are excluded automatically.",
+    "ports": "Ports",
+    "portsHelp": "Comma separated, ranges allowed, e.g. 23,3389,5900-5910. LAN and whitelisted addresses never trigger them.",
+    "effective": "Active ports: {ports}",
+    "userspace": "Firewall not active, Gately listens on: {ports} (only catches scans that complete the handshake)",
+    "skipped": "These ports are in use and were excluded: {ports}"
+  },
+  "scan": {
+    "title": "Port-scan detection",
+    "help": "Counts how often each source connects to ports that are not open on this host and bans it when it exceeds the threshold per minute. Only new connections to this host count; traffic forwarded to containers or LAN devices is ignored.",
+    "needFirewall": "Kernel-side trap ports and port-scan detection both require firewall sync to be active. See the status above.",
+    "needRedirect": "The kernel cannot redirect connections to Gately for handshake confirmation (nftables needs Linux 5.2 or later, iptables needs the REDIRECT target in the nat table): Gately listens on the decoy ports itself and port scan detection is unavailable.",
+    "handshakeHelp": "A connection only counts after the TCP handshake completes, so SYNs with a forged source address cannot get anyone banned; scans that only send SYNs without completing the handshake (such as masscan) see the ports as open but are not banned.",
+    "threshold": "Threshold",
+    "perMinute": "per minute",
+    "thresholdHelp": "A source is banned when it connects to closed ports more often than this per minute. A normal client retrying a closed port does so about 5 times a minute, so keep this at 10 or above.",
+    "exclude": "Extra open ports",
+    "excludeHelp": "{count} ports are listening and count as open automatically. Add ports used by other programs through firewall rules here.",
+    "ipv6Strict": "IPv6 strict mode",
+    "ipv6StrictHelp": "When on, IPv6 sources may only connect to open ports (listening ports plus the extra open ports above); the first connection to any other port gets them banned, with no threshold counting. IPv4 still uses the threshold. Bans apply to the whole /64, so other devices in the same /64 are banned too; whitelisted addresses are not affected. A port that starts listening counts as open within about 10 seconds, and the mode takes effect about 15 seconds after being turned on or after a restart. Ports used by other programs through firewall rules must be added to the extra open ports first, or visitors using them will be banned. TCP only. When using the FTP service, set a passive port range; the whole range counts as open automatically."
+  },
+  "settings": {
+    "firewall": "Sync to system firewall",
+    "firewallHelp": "Creates the inet gately table in nftables and drops all traffic from banned addresses in the kernel, including traffic forwarded to Docker containers and LAN devices. Replies to connections this host opens to those addresses (DNS, package mirrors and so on) still get through. The rules are removed when this is turned off or Gately stops. When the kernel has no nf_tables (Synology DSM, for example), the mangle table of iptables (legacy) and ipset sets are used instead, with the same effect.",
+    "firewallUnsupported": "The system kernel does not support nftables, so this has no effect and can be turned off.",
+    "banSeconds": "Default ban duration",
+    "increment": "Escalating bans",
+    "incrementHelp": "When an address is banned again within 30 days, the duration doubles each time.",
+    "maxBanSeconds": "Maximum ban duration",
+    "whitelist": "Whitelist",
+    "ignorePrivate": "Ignore LAN addresses",
+    "ignorePrivateHelp": "Loopback, private addresses, 100.64.0.0/10 (carrier-grade NAT and Tailscale), link-local addresses and the IPv6 /64 networks of this host's interfaces are never banned automatically, and trap ports and scan detection ignore them.",
+    "ignoreList": "Whitelisted addresses",
+    "ignoreListHelp": "One IP or CIDR network per line. These are never banned automatically; manual bans ignore the whitelist."
+  },
+  "presets": {
+    "sshd": {
+      "name": "SSH (log file)",
+      "desc": "Reads /var/log/auth.log (/var/log/secure on RHEL-like systems)"
+    },
+    "sshd-journal": {
+      "name": "SSH (systemd journal)",
+      "desc": "Reads the log of ssh.service / sshd.service"
+    },
+    "dropbear": {
+      "name": "Dropbear (OpenWrt)",
+      "desc": "Reads OpenWrt SSH login failures through logread -f"
+    },
+    "nginx-http-auth": {
+      "name": "Nginx basic auth",
+      "desc": "Wrong user names or passwords in error.log"
+    },
+    "nginx-botsearch": {
+      "name": "Nginx bot search",
+      "desc": "Requests in access.log probing wp-login, .env, phpMyAdmin and similar paths"
+    },
+    "vaultwarden": {
+      "name": "Vaultwarden",
+      "desc": "Login and two-step failures in the vaultwarden container"
+    },
+    "homeassistant": {
+      "name": "Home Assistant",
+      "desc": "Login failures in the homeassistant container (http logging must be on)"
+    },
+    "proxmox": {
+      "name": "Proxmox VE",
+      "desc": "Web login failures from pvedaemon"
+    },
+    "gately-admin": {
+      "name": "Gately admin login",
+      "desc": "Failed admin console logins (password, two-step code, passkey)"
+    },
+    "gately-waf": {
+      "name": "WAF blocks",
+      "desc": "Sources blocked by the WAF repeatedly. Do not use it for sites behind a CDN that passes the real IP in a header, or the CDN's nodes get banned"
+    },
+    "gately-knock": {
+      "name": "Failed port knocks",
+      "desc": "Sources that repeatedly send knock packets that fail authentication, are replayed or request unauthorized ports (counted at most once every 5 seconds per source)"
+    },
+    "gately-files": {
+      "name": "File service sign-in failures",
+      "desc": "Sources whose WebDAV, FTP or SMB sign-ins fail or are refused after too many failures (counted at most once every 5 seconds per source)"
+    },
+    "web-decoy": {
+      "name": "Web decoy paths",
+      "desc": "Bans on the first request to paths scanners love, such as /.env, /.git and wp-login.php, whatever the status code. Remove matching lines first if a site actually runs WordPress, phpMyAdmin and the like"
+    },
+    "web-unknown-host": {
+      "name": "Unknown domain scans",
+      "desc": "Bans after 5 requests within 1 minute by IP or by a domain with no site (handled by the default site or answered with 404)"
+    },
+    "web-404": {
+      "name": "Web 404 probing",
+      "desc": "Bans after 10 requests for missing paths (404 or 444) within 1 minute; common paths such as favicon and robots.txt are excluded"
+    },
+    "tls-probe": {
+      "name": "TLS abnormal handshake",
+      "desc": "Sources sending plain HTTP, a too-old protocol version or unnegotiable parameters are banned after 5 times in 1 minute. Normal browsers never cause these"
+    },
+    "tls-abort": {
+      "name": "TLS handshake aborted",
+      "desc": "Handshakes dropped, reset or timed out are banned after 20 times in 1 minute. Browser preconnects and unstable networks cause these too, so do not lower the count"
+    }
+  },
+  "tlsKind": {
+    "eof": "Dropped mid-handshake (EOF)",
+    "reset": "Connection reset",
+    "timeout": "Handshake timeout",
+    "protocol": "Not TLS / protocol error",
+    "negotiation": "Cannot negotiate parameters",
+    "nocert": "Unknown domain (no certificate)",
+    "alert": "Client aborted (TLS alert)",
+    "other": "Other"
+  },
+  "tlsKindHelp": {
+    "eof": "The peer connects then closes, or drops mid-handshake. Common in port probes; browser preconnects also do this.",
+    "reset": "The peer reset the connection (connection reset, broken pipe).",
+    "timeout": "The peer connects but never completes the handshake.",
+    "protocol": "The peer sends plain HTTP, SSLv2, garbage or a too-old protocol version. Normal browsers never do.",
+    "negotiation": "No shared cipher suite, key exchange, curve or application protocol.",
+    "nocert": "The requested domain belongs to no site (no certificate). A site with the domain filled in but no certificate is a configuration problem and is not counted.",
+    "alert": "The peer aborts with a TLS alert, e.g. it does not trust the certificate. Usually the client's own setup; not recommended for banning.",
+    "other": "Failures that fit none of the types above."
+  }
+}

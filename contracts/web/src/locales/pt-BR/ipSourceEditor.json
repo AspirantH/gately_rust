@@ -1,0 +1,17 @@
+{
+  "fetchIp": "Obter IPv{family}",
+  "method": "Método",
+  "typeUrl": "URL de consulta",
+  "typeInterface": "Interface de rede",
+  "typeCommand": "Comando",
+  "urls": "URLs de consulta",
+  "urlsPlaceholder": "Uma por linha, tentadas em ordem",
+  "interface": "Interface de rede",
+  "interfacePlaceholder": "Selecione uma interface de rede",
+  "command": "Comando",
+  "commandPlaceholder": "A saída só precisa conter um IP, por exemplo: curl -s https://ipv4.ddnspod.com",
+  "regex": "Regex de filtro",
+  "regexPlaceholder": "Opcional; deixe em branco para usar o primeiro endereço público",
+  "testFetch": "Testar obtenção",
+  "fetchSuccess": "Obtido com sucesso: {ip}"
+}

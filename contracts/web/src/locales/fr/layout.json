@@ -1,0 +1,29 @@
+{
+  "expandSidebar": "Développer la barre latérale",
+  "collapseSidebar": "Réduire la barre latérale",
+  "openMenu": "Ouvrir le menu",
+  "skipToContent": "Aller au contenu",
+  "changePassword": "Changer le mot de passe",
+  "systemSettings": "Paramètres système",
+  "logout": "Se déconnecter",
+  "logoutTitle": "Déconnexion",
+  "logoutConfirm": "Voulez-vous vraiment vous déconnecter ?",
+  "logoutOk": "Se déconnecter",
+  "readonlyBadge": "Lecture seule",
+  "update": {
+    "available": "Gately {latest} est disponible (actuelle {current})",
+    "securityAdvisories": "La version actuelle {current} est concernée par des problèmes de sécurité publiés ({count}). Mettez à jour vers {latest} dès que possible",
+    "securityNoFix": "La version actuelle {current} est concernée par des problèmes de sécurité publiés ({count}). Aucune version corrigée n'est encore disponible ; consultez les mesures d'atténuation de l'avis",
+    "securityReleases": "{versions} contiennent des correctifs de sécurité absents de la version actuelle {current}. Mettez à jour vers {latest} dès que possible",
+    "view": "Voir",
+    "snooze": "Me le rappeler demain",
+    "skip": "Ignorer cette version"
+  },
+  "sponsor": {
+    "text": "Gately est gratuit et open source, développé par une seule personne sur son temps libre, et chaque version demande de nombreuses heures. S'il vous est utile, votre soutien l'aide à continuer.",
+    "go": "Soutenir",
+    "done": "J'ai déjà soutenu",
+    "later": "Plus tard",
+    "release": "Soutenir le développement"
+  }
+}
