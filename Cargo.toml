@@ -12,6 +12,7 @@ members = [
     "crates/gately-auth",
     "crates/gately-iplist",
     "crates/gately-knockgate",
+    "crates/gately-geoip",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
