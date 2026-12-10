@@ -7,6 +7,7 @@
 pub mod firewall;
 pub mod iptables;
 pub mod runtime;
+pub mod state;
 
 use gately_banlist::{
     default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Change, Entry,
