@@ -16,6 +16,18 @@ pub const TABLE_NAME: &str = "gately";
 pub const V6_MASK: &str = "ffff:ffff:ffff:ffff::";
 pub const NFT_SET_SIZE: usize = 65_536;
 pub const SUSPECT_SECONDS: u32 = 600;
+
+/// 防火墙不可用的原因代码，与 Go 的前端契约一致。
+pub const REASON_DISABLED: &str = "disabled";
+pub const REASON_OS: &str = "os";
+pub const REASON_MISSING: &str = "missing";
+pub const REASON_PERMISSION: &str = "permission";
+pub const REASON_ERROR: &str = "error";
+pub const REASON_UNSUPPORTED: &str = "unsupported";
+
+pub const BACKEND_NFT: &str = "nftables";
+pub const BACKEND_IPT: &str = "iptables";
+
 const ELEMENT_BATCH: usize = 500;
 
 /// 确认握手的两个监听端口；二者都非零时才写重定向规则。
@@ -383,6 +395,24 @@ pub fn delete_stmt(key: &str) -> Option<String> {
 /// 按规则注释或封禁类别汇总的数据包数；键与 Go 的 `map[string]uint64` 一致。
 pub type Counts = HashMap<String, u64>;
 
+/// 防火墙同步状态；JSON 序列化在运行时切片接入，时间统一使用 `SystemTime`。
+#[derive(Debug, Clone, Default)]
+pub struct FirewallStatus {
+    pub enabled: bool,
+    pub active: bool,
+    pub reason: String,
+    pub error: String,
+    pub version: String,
+    pub backend: String,
+    pub dropped: Counts,
+    pub hits: Counts,
+    pub redirect: bool,
+    pub open_ports: usize,
+    pub trap_ports: String,
+    pub trap_skipped: Vec<u16>,
+    pub checked_at: Option<SystemTime>,
+}
+
 pub fn clone_counts(counts: &Counts) -> Counts {
     counts.clone()
 }
@@ -483,6 +513,117 @@ pub fn rule_counter(expr: &[Value]) -> Option<u64> {
         return Some(packets);
     }
     None
+}
+
+/// 把命令错误归为不可用原因；只读取错误消息，便于后续注入命令执行器。
+pub fn classify(message: &str) -> &'static str {
+    if message.contains("Operation not permitted") || message.contains("Permission denied") {
+        REASON_PERMISSION
+    } else {
+        REASON_ERROR
+    }
+}
+
+/// 判断基础查询的错误是否表示内核没有 nf_tables。
+pub fn kernel_unsupported(message: &str) -> bool {
+    let low = message.to_ascii_lowercase();
+    [
+        "invalid argument",
+        "protocol not supported",
+        "address family not supported",
+        "operation not supported",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+/// nftables 封禁表对账的结果；`statements` 已按删除优先排序，可直接交给命令执行层。
+#[derive(Debug, Clone, Default)]
+pub struct NftFlushPlan {
+    pub statements: Vec<String>,
+    pub members: HashMap<String, SystemTime>,
+    pub deny_text: String,
+}
+
+/// 把封禁表与已写入的 ban4 / ban6 对账；`members` 与 `deny_text` 是上一次写入后的状态。
+pub fn plan_nft_flush(
+    entries: &[Entry],
+    members: &HashMap<String, SystemTime>,
+    deny_text: &str,
+    now: SystemTime,
+) -> NftFlushPlan {
+    let mut want = HashMap::new();
+    for entry in entries {
+        if timed_element(entry, now).is_some() {
+            want.insert(entry.key.clone(), entry.clone());
+        }
+    }
+
+    let mut next_members = members.clone();
+    let mut statements = Vec::new();
+    for (key, until) in members {
+        let keep = want
+            .get(key)
+            .is_some_and(|entry| entry.until == Some(*until));
+        if keep {
+            continue;
+        }
+        if *until > now {
+            if let Some(stmt) = delete_stmt(key) {
+                statements.push(stmt);
+            }
+        }
+        next_members.remove(key);
+    }
+
+    let mut v4 = 0usize;
+    let mut v6 = 0usize;
+    for key in next_members.keys() {
+        match key_prefix(key).map(|prefix| prefix.addr()) {
+            Some(IpAddr::V4(_)) => v4 += 1,
+            _ => v6 += 1,
+        }
+    }
+    for (key, entry) in &want {
+        if next_members.contains_key(key) {
+            continue;
+        }
+        let Some((element, set, _)) = timed_element(entry, now) else {
+            continue;
+        };
+        if (set == "ban4" && v4 >= NFT_SET_SIZE) || (set == "ban6" && v6 >= NFT_SET_SIZE) {
+            continue;
+        }
+        if set == "ban4" {
+            v4 += 1;
+        } else {
+            v6 += 1;
+        }
+        statements.push(format!(
+            "add element inet {TABLE_NAME} {set} {{ {element} }}"
+        ));
+        if let Some(until) = entry.until {
+            next_members.insert(key.clone(), until);
+        }
+    }
+
+    let deny = deny_script(entries);
+    let deny_text = if deny == deny_text {
+        deny_text.to_owned()
+    } else {
+        statements.push(deny.trim().to_owned());
+        deny
+    };
+    statements.sort_by(|a, b| {
+        let a_delete = a.starts_with("delete ");
+        let b_delete = b.starts_with("delete ");
+        b_delete.cmp(&a_delete)
+    });
+    NftFlushPlan {
+        statements,
+        members: next_members,
+        deny_text,
+    }
 }
 
 /// 各来源最近命中的目的端口，去重且升序；键与封禁表一致（IPv4 地址或 IPv6 /64）。
@@ -855,5 +996,58 @@ mod tests {
         assert_eq!(hits.iter().count(), 2);
         assert!(!hits.is_empty());
         assert_eq!(hits.into_inner().len(), 2);
+    }
+
+    #[test]
+    fn classify_and_kernel_unsupported_match_go() {
+        assert_eq!(classify("nft: Operation not permitted"), REASON_PERMISSION);
+        assert_eq!(classify("Permission denied"), REASON_PERMISSION);
+        assert_eq!(classify("bad script"), REASON_ERROR);
+        assert!(kernel_unsupported("nft: Invalid argument"));
+        assert!(kernel_unsupported(
+            "EPROTONOSUPPORT: protocol not supported"
+        ));
+        assert!(kernel_unsupported(
+            "Address family not supported by protocol"
+        ));
+        assert!(kernel_unsupported("Operation not supported"));
+        assert!(!kernel_unsupported("Permission denied"));
+    }
+
+    #[test]
+    fn plan_nft_flush_matches_go() {
+        let entries = vec![
+            entry("1.2.3.4", Some(now() + Duration::from_secs(3600))),
+            entry("5.6.7.8", Some(now() + Duration::from_secs(7200))),
+            entry("9.9.9.9", None),
+            entry("10.0.0.0/24", Some(now() + Duration::from_secs(3600))),
+        ];
+        let mut members = HashMap::new();
+        members.insert("1.2.3.4".to_owned(), now() + Duration::from_secs(3600));
+        members.insert("5.6.7.8".to_owned(), now() + Duration::from_secs(3600));
+        members.insert("203.0.113.5".to_owned(), now() + Duration::from_secs(3600));
+        members.insert("203.0.113.6".to_owned(), now() - Duration::from_secs(1));
+
+        let plan = plan_nft_flush(&entries, &members, "", now());
+        let text = plan.statements.join("\n");
+        contains_all(
+            &text,
+            &[
+                "delete element inet gately ban4 { 5.6.7.8 }",
+                "delete element inet gately ban4 { 203.0.113.5 }",
+                "add element inet gately ban4 { 5.6.7.8 timeout 7201s }",
+                "flush set inet gately deny4",
+                "add element inet gately deny4 { 9.9.9.9, 10.0.0.0/24 }",
+            ],
+        );
+        assert!(!text.contains("203.0.113.6"));
+        assert!(text.find("delete ").unwrap() < text.find("add element").unwrap());
+        assert_eq!(plan.members["1.2.3.4"], now() + Duration::from_secs(3600));
+        assert_eq!(plan.members["5.6.7.8"], now() + Duration::from_secs(7200));
+        assert!(!plan.members.contains_key("203.0.113.5"));
+        assert!(!plan.deny_text.is_empty());
+
+        let again = plan_nft_flush(&entries, &plan.members, &plan.deny_text, now());
+        assert!(again.statements.is_empty());
     }
 }

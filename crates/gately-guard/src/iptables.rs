@@ -10,6 +10,7 @@ use gately_banlist::{is_single, key_prefix, Entry};
 use gately_iplist::Prefix;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
 pub const IPT_PRE: &str = "GATELY_PRE";
@@ -20,6 +21,17 @@ pub const IPT_SUS: &str = "GATELY_SUS";
 pub const IPT_MAX_HITCOUNT: i32 = 255;
 pub const IPT_MULTIPORT: usize = 15;
 pub const IPT_MAX_TIMEOUT: u64 = 2_147_483;
+pub const IPT_REFRESH: Duration = Duration::from_secs(24 * 3600);
+pub const IPT_MAX_ELEM: usize = NFT_SET_SIZE;
+
+pub const IPT_CHAINS: [&str; 2] = [IPT_PRE, IPT_DENY];
+pub const IPT_NAT_CHAINS: [&str; 3] = [IPT_NAT, IPT_SCAN, IPT_SUS];
+pub const IPT_LEGACY_CHAINS: [&str; 4] =
+    ["GATELY_IN", "GATELY_TRAP", "GATELY_SCAN", "GATELY_SCANHIT"];
+pub const IPT_LEGACY_JUMP: (&str, &str) = ("INPUT", "GATELY_IN");
+pub const IPT_LEGACY_SETS: [&str; 3] = ["trap", "scan", "port"];
+pub const IPT_JUMPS: [(&str, &str); 1] = [("PREROUTING", IPT_PRE)];
+pub const IPT_NAT_JUMP: (&str, &str) = ("PREROUTING", IPT_NAT);
 
 /// 一个地址族使用的 iptables 命令；`wait` 表示 restore 支持 `-w`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -381,6 +393,190 @@ pub fn ipt_counters(lines: &[IptLine]) -> (Counts, Counts) {
     (dropped, hits)
 }
 
+/// ipset 与 GATELY_DENY 对账的结果；`statements` 为删除在前、添加在后的 ipset restore 语句。
+#[derive(Debug, Clone, Default)]
+pub struct IptFlushPlan {
+    pub statements: Vec<String>,
+    pub members: HashMap<String, SystemTime>,
+    pub capped: HashMap<String, SystemTime>,
+    pub deny_text: String,
+    pub deny_changed: bool,
+}
+
+/// 把封禁表与已写入的 ipset 集合对账；`members`/`capped`/`deny_text` 是上一次写入后的状态。
+pub fn plan_ipt_flush(
+    entries: &[Entry],
+    members: &HashMap<String, SystemTime>,
+    capped: &HashMap<String, SystemTime>,
+    deny_text: &str,
+    has_v6: bool,
+    now: SystemTime,
+) -> IptFlushPlan {
+    let mut want = HashMap::new();
+    for entry in entries {
+        if ipt_element(entry, now).is_none() {
+            continue;
+        }
+        if !has_v6 && key_prefix(&entry.key).is_some_and(|p| matches!(p.addr(), IpAddr::V6(_))) {
+            continue;
+        }
+        want.insert(entry.key.clone(), entry.clone());
+    }
+
+    let mut next_members = members.clone();
+    let mut next_capped = capped.clone();
+    let mut deletions = Vec::new();
+    for (key, until) in members {
+        let keep = want
+            .get(key)
+            .is_some_and(|entry| entry.until == Some(*until));
+        let expires = capped.get(key).copied();
+        let fresh = match expires {
+            Some(exp) => exp.duration_since(now).is_ok_and(|d| d > IPT_REFRESH),
+            None => true,
+        };
+        if keep && fresh {
+            continue;
+        }
+        let still_in_kernel = *until > now && expires.is_none_or(|exp| exp > now);
+        if still_in_kernel {
+            if let Some(stmt) = ipt_del_stmt(key) {
+                deletions.push(stmt);
+            }
+        }
+        next_members.remove(key);
+        next_capped.remove(key);
+    }
+
+    let mut additions = Vec::new();
+    for (key, entry) in &want {
+        if next_members.contains_key(key) {
+            continue;
+        }
+        let Some(element) = ipt_element(entry, now) else {
+            continue;
+        };
+        additions.push(element.statement);
+        if let Some(until) = entry.until {
+            next_members.insert(key.clone(), until);
+        }
+        if element.capped {
+            next_capped.insert(key.clone(), element.expires);
+        }
+    }
+
+    let mut statements = deletions;
+    statements.extend(additions);
+    let deny = ipt_deny_text(entries);
+    let deny_changed = deny != deny_text;
+    let next_deny_text = if deny_changed {
+        deny
+    } else {
+        deny_text.to_owned()
+    };
+    IptFlushPlan {
+        statements,
+        members: next_members,
+        capped: next_capped,
+        deny_text: next_deny_text,
+        deny_changed,
+    }
+}
+
+/// 检查 iptables-save 声明的链，按 mangle、nat 顺序返回缺失的自有链。
+pub fn missing_own_chains(
+    chains: &HashSet<String>,
+    nat_chains: Option<&HashSet<String>>,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    for chain in IPT_CHAINS {
+        if !chains.contains(chain) {
+            missing.push(chain);
+        }
+    }
+    if let Some(nat_chains) = nat_chains {
+        for chain in IPT_NAT_CHAINS {
+            if !nat_chains.contains(chain) {
+                missing.push(chain);
+            }
+        }
+    }
+    missing
+}
+
+/// 跳转规则的插入位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpInsert {
+    First,
+    Append,
+}
+
+/// 一条需要修复的跳转规则；`delete_count` 为要先删除的同名跳转数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpFix {
+    pub table: &'static str,
+    pub builtin: String,
+    pub own: String,
+    pub delete_count: usize,
+    pub insert: JumpInsert,
+    pub report: bool,
+}
+
+/// 让 mangle 表内建链的第一条规则是跳到自有链；已在第一位且只有一条时无需修复。
+pub fn plan_jump_fixes(lines: &[IptLine]) -> Vec<JumpFix> {
+    let mut fixes = Vec::new();
+    for (builtin, own) in IPT_JUMPS {
+        let jump = format!("-j {own}");
+        let mut count = 0usize;
+        let mut first = true;
+        let mut seen = false;
+        for line in lines {
+            if line.chain != builtin {
+                continue;
+            }
+            if line.rule == jump {
+                count += 1;
+                seen = true;
+            } else if !seen {
+                first = false;
+            }
+        }
+        if count == 1 && first {
+            continue;
+        }
+        fixes.push(JumpFix {
+            table: "mangle",
+            builtin: builtin.to_owned(),
+            own: own.to_owned(),
+            delete_count: count,
+            insert: JumpInsert::First,
+            report: count > 0,
+        });
+    }
+    fixes
+}
+
+/// 确保 nat 表 PREROUTING 中恰好有一条跳到 GATELY_NAT 的规则，缺失或重复时追加到末尾。
+pub fn plan_nat_jump_fix(lines: &[IptLine]) -> Option<JumpFix> {
+    let (builtin, own) = IPT_NAT_JUMP;
+    let jump = format!("-j {own}");
+    let count = lines
+        .iter()
+        .filter(|line| line.chain == builtin && line.rule == jump)
+        .count();
+    if count == 1 {
+        return None;
+    }
+    Some(JumpFix {
+        table: "nat",
+        builtin: builtin.to_owned(),
+        own: own.to_owned(),
+        delete_count: count,
+        insert: JumpInsert::Append,
+        report: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,5 +837,109 @@ mod tests {
         assert_eq!(dropped["ban"], 12);
         assert_eq!(dropped["deny"], 3);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn plan_ipt_flush_matches_go() {
+        let long_until = now() + Duration::from_secs(30 * 24 * 3600);
+        let entries = vec![
+            entry("1.2.3.4", Some(now() + Duration::from_secs(3600))),
+            entry("5.6.7.8", Some(long_until)),
+            entry("9.9.9.9", None),
+        ];
+        let mut members = HashMap::new();
+        members.insert("1.2.3.4".to_owned(), now() + Duration::from_secs(3600));
+        members.insert(
+            "5.6.7.8".to_owned(),
+            now() + Duration::from_secs(10 * 24 * 3600),
+        );
+        members.insert("203.0.113.5".to_owned(), now() + Duration::from_secs(3600));
+        let mut capped = HashMap::new();
+        capped.insert(
+            "5.6.7.8".to_owned(),
+            now() + Duration::from_secs(2 * 24 * 3600),
+        );
+
+        let plan = plan_ipt_flush(&entries, &members, &capped, "", true, now());
+        let text = plan.statements.join("\n");
+        let capped_add = format!("add gately_ban4 5.6.7.8 timeout {IPT_MAX_TIMEOUT}");
+        contains_all(
+            &text,
+            &[
+                "del gately_ban4 5.6.7.8",
+                "del gately_ban4 203.0.113.5",
+                &capped_add,
+            ],
+        );
+        assert!(!text.contains("del gately_ban4 1.2.3.4"));
+        assert!(text.find("del ").unwrap() < text.find("add ").unwrap());
+        assert!(plan.deny_changed);
+        assert!(plan.deny_text.contains("9.9.9.9"));
+        assert_eq!(plan.members["5.6.7.8"], long_until);
+        assert_eq!(
+            plan.capped["5.6.7.8"],
+            now() + Duration::from_secs(IPT_MAX_TIMEOUT)
+        );
+
+        let again = plan_ipt_flush(
+            &entries,
+            &plan.members,
+            &plan.capped,
+            &plan.deny_text,
+            true,
+            now(),
+        );
+        assert!(again.statements.is_empty());
+        assert!(!again.deny_changed);
+    }
+
+    #[test]
+    fn missing_chains_and_jump_fixes_match_go() {
+        let save = concat!(
+            "*mangle\n",
+            ":PREROUTING ACCEPT [0:0]\n",
+            ":GATELY_PRE - [0:0]\n",
+            ":GATELY_DENY - [0:0]\n",
+            "[0:0] -A PREROUTING -j OTHER\n",
+            "[0:0] -A PREROUTING -j GATELY_PRE\n",
+            "COMMIT\n",
+        );
+        let (chains, lines) = parse_save(save);
+        assert!(missing_own_chains(&chains, None).is_empty());
+        assert_eq!(
+            plan_jump_fixes(&lines),
+            [JumpFix {
+                table: "mangle",
+                builtin: "PREROUTING".to_owned(),
+                own: IPT_PRE.to_owned(),
+                delete_count: 1,
+                insert: JumpInsert::First,
+                report: true,
+            }]
+        );
+
+        let nat_chains = HashSet::from([IPT_NAT.to_owned()]);
+        assert_eq!(
+            missing_own_chains(&chains, Some(&nat_chains)),
+            [IPT_SCAN, IPT_SUS]
+        );
+
+        let (_, nat_lines) =
+            parse_save("*nat\n:PREROUTING ACCEPT [0:0]\n:GATELY_NAT - [0:0]\nCOMMIT\n");
+        assert_eq!(
+            plan_nat_jump_fix(&nat_lines),
+            Some(JumpFix {
+                table: "nat",
+                builtin: "PREROUTING".to_owned(),
+                own: IPT_NAT.to_owned(),
+                delete_count: 0,
+                insert: JumpInsert::Append,
+                report: false,
+            })
+        );
+        let (_, good_nat) = parse_save(
+            "*nat\n:PREROUTING ACCEPT [0:0]\n[0:0] -A PREROUTING -j DOCKER\n[0:0] -A PREROUTING -j GATELY_NAT\nCOMMIT\n",
+        );
+        assert_eq!(plan_nat_jump_fix(&good_nat), None);
     }
 }
