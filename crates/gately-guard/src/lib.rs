@@ -8,10 +8,13 @@ use gately_banlist::{
     default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Entry, Options,
     Store, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
 };
-use gately_guardrules::{new_matcher, Jail, Matcher, SOURCE_EVENT, SOURCE_TLS, SOURCE_WEB};
+use gately_guardrules::{
+    new_matcher, split_lines, Jail, LogMatcher, Matcher, TLSMatcher, WebMatcher, SOURCE_EVENT,
+    SOURCE_TLS, SOURCE_WEB,
+};
 use gately_iplist::{unmap, Prefix};
 use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime as ModuleRuntime};
-use gately_webprobe::{set_handler, set_tls_handler, Hit, TLSFail};
+use gately_webprobe::{classify_tls, set_handler, set_tls_handler, Hit, TLSFail};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -39,6 +42,7 @@ pub const LOGIN_SUCCESSFUL: &str = "login.successful";
 
 const MAX_TRACKED: usize = 50_000;
 const CLIP_LIMIT: usize = 200;
+const MAX_TEST_LINES: usize = 1000;
 
 /// 闭区间端口范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +399,93 @@ pub fn manual_ban(
     options.increment = false;
     let (entry, _) = store.ban(&key, options).map_err(ManualBanError::Ban)?;
     Ok(entry)
+}
+
+/// 规则测试请求，对应 Go 的 `testRequest`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestRequest {
+    pub source: String,
+    pub filter: String,
+    pub ignore: String,
+    pub lines: String,
+}
+
+/// 一行日志的测试结果，对应 Go 的 `TestResult`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestResult {
+    pub line: String,
+    pub matched: bool,
+    pub host: String,
+    pub kind: &'static str,
+    pub ignored: bool,
+}
+
+/// 按来源测试规则；最多检查前 1000 行。
+pub fn test_jail(
+    req: &TestRequest,
+    settings: &Settings,
+    local: &[Prefix],
+) -> Result<Vec<TestResult>, String> {
+    let lines: Vec<String> = split_lines(&req.lines)
+        .into_iter()
+        .take(MAX_TEST_LINES)
+        .collect();
+    let mut out = Vec::with_capacity(lines.len());
+    match req.source.as_str() {
+        SOURCE_WEB => {
+            let matcher = WebMatcher::new(&Jail {
+                filter: req.filter.clone(),
+                ignore: req.ignore.clone(),
+                ..Jail::default()
+            })?;
+            for line in lines {
+                out.push(TestResult {
+                    matched: matcher.path_matches(&line),
+                    line,
+                    ..TestResult::default()
+                });
+            }
+        }
+        SOURCE_TLS => {
+            let matcher = TLSMatcher::new(&Jail {
+                filter: req.filter.clone(),
+                ..Jail::default()
+            })?;
+            for line in lines {
+                let kind = classify_tls(&line);
+                out.push(TestResult {
+                    matched: matcher.matches_kind(kind),
+                    kind,
+                    line,
+                    ..TestResult::default()
+                });
+            }
+        }
+        _ => {
+            let matcher = LogMatcher::new(&Jail {
+                filter: req.filter.clone(),
+                ignore: req.ignore.clone(),
+                ..Jail::default()
+            })?;
+            if matcher.filter_count() == 0 {
+                return Err("至少填写一条过滤规则".to_owned());
+            }
+            let ignore = settings.ignore_set(local);
+            for line in lines {
+                let mut result = TestResult {
+                    line,
+                    ..TestResult::default()
+                };
+                if let Some(addr) = matcher.match_line(&result.line) {
+                    result.matched = true;
+                    result.host = addr.to_string();
+                    result.ignored = ignore.contains(addr);
+                }
+                out.push(result);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 交给事件规则的最小事件表示。
@@ -795,6 +886,13 @@ impl Module {
 
     pub fn tls_jail_count(&self) -> usize {
         self.tls_jails.read().unwrap().len()
+    }
+
+    /// 使用模块当前设置与本机网段测试规则。
+    pub fn test_jail(&self, req: &TestRequest) -> Result<Vec<TestResult>, String> {
+        let settings = self.settings.read().unwrap().clone();
+        let local = self.local.read().unwrap().clone();
+        test_jail(req, &settings, &local)
     }
 
     /// 使用模块当前设置执行手动封禁。
@@ -1609,5 +1707,81 @@ mod tests {
         }
         assert!(!store.banned(addr("198.51.100.5")));
         module.stop();
+    }
+
+    fn request(source: &str, filter: &str, ignore: &str, lines: &str) -> TestRequest {
+        TestRequest {
+            source: source.to_owned(),
+            filter: filter.to_owned(),
+            ignore: ignore.to_owned(),
+            lines: lines.to_owned(),
+        }
+    }
+
+    #[test]
+    fn tests_web_and_tls_rules() {
+        let settings = Settings::default();
+        let web = test_jail(
+            &request(SOURCE_WEB, "/x/*", "", "/x/1\n/y\n/x/2"),
+            &settings,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(web.len(), 3);
+        assert_eq!(web[0].line, "/x/1");
+        assert!(web[0].matched);
+        assert!(!web[1].matched);
+        assert!(web[2].matched);
+
+        let tls = test_jail(
+            &request(
+                SOURCE_TLS,
+                "eof\nprotocol",
+                "",
+                "EOF\nclient sent an HTTP request to an HTTPS server\nremote error: tls: bad certificate",
+            ),
+            &settings,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tls.len(), 3);
+        assert_eq!(tls[0].kind, TLS_EOF);
+        assert!(tls[0].matched);
+        assert_eq!(tls[1].kind, TLS_PROTOCOL);
+        assert!(tls[1].matched);
+        assert_eq!(tls[2].kind, TLS_ALERT);
+        assert!(!tls[2].matched);
+    }
+
+    #[test]
+    fn tests_log_rules_and_limits() {
+        let module = Module::new(Arc::new(Store::new()));
+        let got = module
+            .test_jail(&request(
+                SOURCE_FILE,
+                "from <HOST>",
+                "trusted",
+                "fail from 1.2.3.4 port 22\nfail from 192.168.1.5 port 22 trusted\nfail from 192.168.1.9 port 22",
+            ))
+            .unwrap();
+        assert_eq!(got.len(), 3);
+        assert!(got[0].matched);
+        assert_eq!(got[0].host, "1.2.3.4");
+        assert!(!got[0].ignored);
+        assert!(!got[1].matched);
+        assert!(got[2].matched);
+        assert!(got[2].ignored);
+
+        let lines = (0..1001)
+            .map(|index| format!("/x/{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let got = module
+            .test_jail(&request(SOURCE_WEB, "/x/*", "", &lines))
+            .unwrap();
+        assert_eq!(got.len(), 1000);
+        assert!(module
+            .test_jail(&request(SOURCE_FILE, "", "", "from <HOST>"))
+            .is_err());
     }
 }

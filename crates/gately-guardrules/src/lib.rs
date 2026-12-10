@@ -383,6 +383,11 @@ impl WebMatcher {
         !match_path(&self.ignores, p)
     }
 
+    /// 只按路径规则判断，不检查监听、状态码与域名条件。
+    pub fn path_matches(&self, path: &str) -> bool {
+        self.path_matched(path)
+    }
+
     /// 判断一次请求是否计入规则。
     pub fn matches(&self, hit: &Hit) -> bool {
         if self
@@ -451,7 +456,12 @@ impl TLSMatcher {
         {
             return false;
         }
-        self.kinds.contains(fail.kind)
+        self.matches_kind(fail.kind)
+    }
+
+    /// 只按原因类别判断，不检查监听条件。
+    pub fn matches_kind(&self, kind: &'static str) -> bool {
+        self.kinds.contains(kind)
     }
 }
 
@@ -481,6 +491,11 @@ impl LogMatcher {
             filters: compile_filters(&j.filter, true)?,
             ignores: compile_filters(&j.ignore, false)?,
         })
+    }
+
+    /// 返回过滤规则条数。
+    pub fn filter_count(&self) -> usize {
+        self.filters.len()
     }
 
     /// 返回日志行中的来源地址；不匹配、被排除或地址无效时返回 `None`。
