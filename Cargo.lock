@@ -176,6 +176,15 @@ name = "gately-stunaddr"
 version = "0.1.0"
 
 [[package]]
+name = "gately-tlsfail"
+version = "0.1.0"
+dependencies = [
+ "gately-hostname",
+ "gately-iplist",
+ "gately-webprobe",
+]
+
+[[package]]
 name = "gately-trustsrc"
 version = "0.1.0"
 dependencies = [

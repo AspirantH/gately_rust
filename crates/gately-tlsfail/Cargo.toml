@@ -1,0 +1,10 @@
+[package]
+name = "gately-tlsfail"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-hostname = { path = "../gately-hostname" }
+gately-iplist = { path = "../gately-iplist" }
+gately-webprobe = { path = "../gately-webprobe" }
