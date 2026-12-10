@@ -247,6 +247,62 @@ pub fn tr_format_lines(lang: Lang, format: &str, msg: &str, arg_lens: &[usize]) 
     tr_format_in(catalog(lang), format, msg, arg_lens, true)
 }
 
+/// 最小 JSON 值表示，供输出边界递归翻译使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn parse(input: &str) -> Option<Self> {
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        skip_ws(bytes, &mut i);
+        let value = parse_json_value(input, &mut i)?;
+        skip_ws(bytes, &mut i);
+        (i == bytes.len()).then_some(value)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(entries) => entries
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        write_json_value(self, &mut out);
+        out
+    }
+}
+
+/// 递归翻译 JSON 值中的全部字符串，用于完全由程序生成的数据。
+pub fn tr_deep(lang: Lang, value: JsonValue) -> JsonValue {
+    tr_deep_in(catalog(lang), value)
+}
+
+/// 递归翻译说明字段与 `keys` 指定的字段；用户填写的名称、备注、命令等保持原样。
+pub fn tr_fields(lang: Lang, value: JsonValue, keys: &[&str]) -> JsonValue {
+    let extra: HashSet<&str> = keys.iter().copied().collect();
+    tr_fields_in(catalog(lang), value, &extra)
+}
+
 fn tr_format_in(
     cat: &Catalog,
     format: &str,
@@ -301,6 +357,73 @@ fn tr_lines_in(cat: &Catalog, source: &str) -> String {
         out.push_str(&line[body.len()..]);
     }
     out
+}
+
+const MESSAGE_KEYS: &[&str] = &[
+    "error",
+    "errors",
+    "lastError",
+    "ipError",
+    "errorDetail",
+    "detail",
+    "details",
+    "message",
+    "reason",
+    "warnings",
+    "mappingNote",
+    "hint",
+    "title",
+    "label",
+    "issues",
+];
+
+const STRING_MESSAGE_KEYS: &[&str] = &["mapping", "unsupported", "firewall"];
+
+fn tr_deep_in(cat: &Catalog, value: JsonValue) -> JsonValue {
+    match value {
+        JsonValue::String(source) => JsonValue::String(translate(cat, &source, 0)),
+        JsonValue::Array(values) => {
+            JsonValue::Array(values.into_iter().map(|v| tr_deep_in(cat, v)).collect())
+        }
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, tr_deep_in(cat, value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn tr_fields_in(cat: &Catalog, value: JsonValue, extra: &HashSet<&str>) -> JsonValue {
+    match value {
+        JsonValue::Array(values) => JsonValue::Array(
+            values
+                .into_iter()
+                .map(|v| tr_fields_in(cat, v, extra))
+                .collect(),
+        ),
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    if MESSAGE_KEYS.contains(&key.as_str()) || extra.contains(key.as_str()) {
+                        (key, tr_deep_in(cat, value))
+                    } else if STRING_MESSAGE_KEYS.contains(&key.as_str()) {
+                        match value {
+                            JsonValue::String(source) => {
+                                (key, JsonValue::String(translate(cat, &source, 0)))
+                            }
+                            other => (key, tr_fields_in(cat, other, extra)),
+                        }
+                    } else {
+                        (key, tr_fields_in(cat, value, extra))
+                    }
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 fn translate_exact(cat: &Catalog, source: &str) -> String {
@@ -1064,6 +1187,151 @@ fn parse_hex4(bytes: &[u8], i: &mut usize) -> Option<u32> {
     Some(value)
 }
 
+fn parse_json_value(data: &str, i: &mut usize) -> Option<JsonValue> {
+    let bytes = data.as_bytes();
+    match byte_at(bytes, *i)? {
+        b'n' if data[*i..].starts_with("null") => {
+            *i += 4;
+            Some(JsonValue::Null)
+        }
+        b't' if data[*i..].starts_with("true") => {
+            *i += 4;
+            Some(JsonValue::Bool(true))
+        }
+        b'f' if data[*i..].starts_with("false") => {
+            *i += 5;
+            Some(JsonValue::Bool(false))
+        }
+        b'"' => parse_json_string(data, i).map(JsonValue::String),
+        b'[' => {
+            *i += 1;
+            let mut values = Vec::new();
+            skip_ws(bytes, i);
+            if byte_at(bytes, *i) == Some(b']') {
+                *i += 1;
+                return Some(JsonValue::Array(values));
+            }
+            loop {
+                skip_ws(bytes, i);
+                values.push(parse_json_value(data, i)?);
+                skip_ws(bytes, i);
+                match byte_at(bytes, *i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(JsonValue::Array(values));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'{' => {
+            *i += 1;
+            let mut entries = Vec::new();
+            skip_ws(bytes, i);
+            if byte_at(bytes, *i) == Some(b'}') {
+                *i += 1;
+                return Some(JsonValue::Object(entries));
+            }
+            loop {
+                skip_ws(bytes, i);
+                let key = parse_json_string(data, i)?;
+                skip_ws(bytes, i);
+                if byte_at(bytes, *i) != Some(b':') {
+                    return None;
+                }
+                *i += 1;
+                skip_ws(bytes, i);
+                let value = parse_json_value(data, i)?;
+                entries.push((key, value));
+                skip_ws(bytes, i);
+                match byte_at(bytes, *i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(JsonValue::Object(entries));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            let start = *i;
+            while byte_at(bytes, *i).is_some_and(|b| {
+                b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
+            }) {
+                *i += 1;
+            }
+            if *i == start {
+                return None;
+            }
+            Some(JsonValue::Number(data[start..*i].to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn write_json_value(value: &JsonValue, out: &mut String) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Number(number) => out.push_str(number),
+        JsonValue::String(value) => write_json_string(value, out),
+        JsonValue::Array(values) => {
+            out.push('[');
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_value(value, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (i, (key, value)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_string(key, out);
+                out.push(':');
+                write_json_value(value, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_json_string(value: &str, out: &mut String) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' | '>' | '&' => {
+                out.push_str("\\u");
+                out.push_str(&format!("{:04x}", ch as u32));
+            }
+            '\u{2028}' | '\u{2029}' => {
+                out.push_str("\\u");
+                out.push_str(&format!("{:04x}", ch as u32));
+            }
+            c if (c as u32) < 0x20 => {
+                out.push_str("\\u");
+                out.push_str(&format!("{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1234,5 +1502,84 @@ mod tests {
     fn translates_log_source() {
         assert_eq!(tr_log_source(Lang::En, "Web 服务"), "Web service");
         assert_eq!(tr_log_source(Lang::En, "家里的NAS"), "家里的NAS");
+    }
+
+    #[test]
+    fn json_value_round_trips() {
+        let source = r#"{"a":"<中文>\n","b":[1,true,null,-2.5e3],"c":{"d":"x"}}"#;
+        let value = JsonValue::parse(source).expect("JSON 必须可解析");
+        let encoded = value.to_json_string();
+        assert_eq!(JsonValue::parse(&encoded), Some(value));
+    }
+
+    #[test]
+    fn tr_deep_translates_program_generated_data() {
+        let cat = test_catalog(&[
+            ("端口转发", "Port forwarding"),
+            ("监听失败", "listen failed"),
+            ("未找到程序", "program not found"),
+        ]);
+        let body = r#"{"remark":"由端口转发 SNI 分流送达","name":"端口转发","error":"监听失败","sites":[{"remark":"端口转发","details":["监听失败"]}],"frpc":{"error":"未找到程序","path":"端口转发"}}"#;
+        let value = JsonValue::parse(body).expect("JSON 必须可解析");
+        assert_eq!(
+            tr_deep_in(&cat, value).to_json_string(),
+            r#"{"remark":"由Port forwarding SNI 分流送达","name":"Port forwarding","error":"listen failed","sites":[{"remark":"Port forwarding","details":["listen failed"]}],"frpc":{"error":"program not found","path":"Port forwarding"}}"#
+        );
+    }
+
+    #[test]
+    fn tr_fields_keeps_user_content() {
+        let cat = test_catalog(&[
+            ("端口转发", "Port forwarding"),
+            ("监听失败", "listen failed"),
+            ("未找到程序", "program not found"),
+        ]);
+        let body = r#"{"remark":"由端口转发 SNI 分流送达","name":"端口转发","group":"端口转发","text":"端口转发","error":"监听失败","sites":[{"remark":"端口转发","details":["监听失败"],"state":{"lastError":"监听失败","value":"端口转发"}}],"frpc":{"error":"未找到程序","path":"端口转发"}}"#;
+        let value = JsonValue::parse(body).expect("JSON 必须可解析");
+        assert_eq!(
+            tr_fields_in(&cat, value, &HashSet::new()).to_json_string(),
+            r#"{"remark":"由端口转发 SNI 分流送达","name":"端口转发","group":"端口转发","text":"端口转发","error":"listen failed","sites":[{"remark":"端口转发","details":["listen failed"],"state":{"lastError":"listen failed","value":"端口转发"}}],"frpc":{"error":"program not found","path":"端口转发"}}"#
+        );
+    }
+
+    #[test]
+    fn tr_fields_translates_string_message_keys() {
+        let cat = test_catalog(&[
+            ("端口转发", "Port forwarding"),
+            ("失败", "failed"),
+            ("映射失败", "mapping failed"),
+        ]);
+        let body = r#"{"state":{"mapping":"UPnP 映射失败"},"unsupported":"失败","cert":{"mapping":{"dir":"端口转发","script":"echo 失败"}}}"#;
+        let value = JsonValue::parse(body).expect("JSON 必须可解析");
+        assert_eq!(
+            tr_fields_in(&cat, value, &HashSet::new()).to_json_string(),
+            r#"{"state":{"mapping":"UPnP mapping failed"},"unsupported":"failed","cert":{"mapping":{"dir":"端口转发","script":"echo 失败"}}}"#
+        );
+    }
+
+    #[test]
+    fn tr_fields_translates_extra_keys() {
+        let cat = test_catalog(&[
+            ("端口转发", "Port forwarding"),
+            (
+                "该监听已有默认站点",
+                "the listener already has a default site",
+            ),
+        ]);
+        let body = r#"{"name":"端口转发","remark":"端口转发","skipped":"该监听已有默认站点","warnings":["端口转发"]}"#;
+        let extra: HashSet<&str> = ["skipped"].into_iter().collect();
+        let value = JsonValue::parse(body).expect("JSON 必须可解析");
+        assert_eq!(
+            tr_fields_in(&cat, value, &extra).to_json_string(),
+            r#"{"name":"端口转发","remark":"端口转发","skipped":"the listener already has a default site","warnings":["Port forwarding"]}"#
+        );
+    }
+
+    #[test]
+    fn public_json_translation_uses_contracts() {
+        assert_eq!(
+            tr_deep(Lang::En, JsonValue::String("测试".to_string())),
+            JsonValue::String("Test".to_string())
+        );
     }
 }
