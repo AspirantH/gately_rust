@@ -15,6 +15,7 @@ members = [
     "crates/gately-geoip",
     "crates/gately-banlist",
     "crates/gately-stunaddr",
+    "crates/gately-hostname",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",

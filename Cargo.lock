@@ -91,6 +91,10 @@ name = "gately-geoip"
 version = "0.1.0"
 
 [[package]]
+name = "gately-hostname"
+version = "0.1.0"
+
+[[package]]
 name = "gately-http"
 version = "0.1.0"
 dependencies = [
