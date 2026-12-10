@@ -64,7 +64,7 @@ pub struct PortRange {
     pub hi: u16,
 }
 
-fn parse_port_ranges(value: &str) -> Result<Vec<PortRange>, String> {
+pub fn parse_port_ranges(value: &str) -> Result<Vec<PortRange>, String> {
     let mut out = Vec::new();
     for token in value
         .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
@@ -87,9 +87,14 @@ fn parse_port_ranges(value: &str) -> Result<Vec<PortRange>, String> {
         }
         out.push(PortRange { lo, hi });
     }
-    out.sort_by_key(|range| range.lo);
+    Ok(merge_port_ranges(out))
+}
+
+/// 排序并合并重叠或相邻的端口区间，与 Go 的 `mergePorts` 一致。
+pub fn merge_port_ranges(mut ranges: Vec<PortRange>) -> Vec<PortRange> {
+    ranges.sort_by_key(|range| range.lo);
     let mut merged: Vec<PortRange> = Vec::new();
-    for range in out {
+    for range in ranges {
         if let Some(last) = merged.last_mut() {
             if u32::from(range.lo) <= u32::from(last.hi) + 1 {
                 last.hi = last.hi.max(range.hi);
@@ -98,7 +103,7 @@ fn parse_port_ranges(value: &str) -> Result<Vec<PortRange>, String> {
         }
         merged.push(range);
     }
-    Ok(merged)
+    merged
 }
 
 fn format_port_ranges(ranges: &[PortRange]) -> String {

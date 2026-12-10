@@ -11,7 +11,7 @@ use crate::iptables::{
     create_sets, ipt_counters, ipt_element, ipt_nat_rules, ipt_rules, ipt_set, missing_own_chains,
     parse_save, plan_jump_fixes, plan_nat_jump_fix, render_restore, IptFamily, IptPlan, JumpFix,
     JumpInsert, IPT_CANDIDATES, IPT_CHAINS, IPT_DENY, IPT_JUMPS, IPT_LEGACY_CHAINS,
-    IPT_LEGACY_JUMP, IPT_LEGACY_SETS, IPT_MAX_ELEM, IPT_NAT_CHAINS, IPT_NAT_JUMP,
+    IPT_LEGACY_JUMP, IPT_LEGACY_SETS, IPT_MAX_ELEM, IPT_MISSING, IPT_NAT_CHAINS, IPT_NAT_JUMP,
 };
 use gately_banlist::{key_prefix, Entry};
 use gately_iplist::Prefix;
@@ -739,7 +739,7 @@ impl IptBackend {
         for out in saved.values() {
             let (chains, _) = parse_save(out);
             if !missing_own_chains(&chains, None).is_empty() {
-                return Err(RunError::new("iptables 规则已被清除"));
+                return Err(RunError::new(IPT_MISSING));
             }
         }
         let (mut dropped, mut hits) = (Counts::new(), Counts::new());
@@ -759,7 +759,7 @@ impl IptBackend {
             for out in nat_saved.values() {
                 let (chains, _) = parse_save(out);
                 if !missing_own_chains(&chains, Some(&declared)).is_empty() {
-                    return Err(RunError::new("iptables 规则已被清除"));
+                    return Err(RunError::new(IPT_MISSING));
                 }
             }
             self.fix_nat_jump_from(runner, &nat_saved)?;

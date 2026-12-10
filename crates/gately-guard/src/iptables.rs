@@ -23,6 +23,7 @@ pub const IPT_MULTIPORT: usize = 15;
 pub const IPT_MAX_TIMEOUT: u64 = 2_147_483;
 pub const IPT_REFRESH: Duration = Duration::from_secs(24 * 3600);
 pub const IPT_MAX_ELEM: usize = NFT_SET_SIZE;
+pub const IPT_MISSING: &str = "iptables 规则已被清除";
 
 pub const IPT_CHAINS: [&str; 2] = [IPT_PRE, IPT_DENY];
 pub const IPT_NAT_CHAINS: [&str; 3] = [IPT_NAT, IPT_SCAN, IPT_SUS];

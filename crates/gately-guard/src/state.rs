@@ -1,27 +1,36 @@
 //! Go 版 `firewall` 状态机的可手动驱动切片。
 //!
 //! 端口、白名单与确认握手端口由调用方显式传入；命令通过 `CommandRunner` 注入。
-//! 后台轮询、握手监听与模块路由留待后续切片。
+//! 轮询由调用方逐次驱动，握手监听、用户态诱饵与模块路由留待后续切片。
 
 use crate::firewall::{
     add_counts, build_script_with, classify, clone_counts, parse_nft_counters, plan_nft_flush,
     Counts, FirewallStatus, RedirPorts, BACKEND_IPT, BACKEND_NFT, REASON_DISABLED, REASON_ERROR,
     REASON_MISSING, REASON_UNSUPPORTED, TABLE_NAME,
 };
-use crate::iptables::{ipt_deny_prefixes, ipt_deny_text, plan_ipt_flush, IptPlan};
+use crate::iptables::{
+    ipt_deny_prefixes, ipt_deny_text, plan_ipt_flush, IptPlan, IPT_MISSING, IPT_REFRESH,
+};
 use crate::runtime::{
     find_ipt, find_nft, probe_kernel, CommandLookup, CommandRunner, IptBackend, IptMembers,
     RunError, SystemLookup,
 };
-use crate::{PortRange, Settings};
+use crate::{merge_port_ranges, parse_port_ranges, PortRange, Settings};
 use gately_banlist::Entry;
 use gately_iplist::Prefix;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub const STRICT_GRACE: Duration = Duration::from_secs(15);
+/// 端口停止监听后仍视为开放的时间，与 Go 的 `portGrace` 一致。
+pub const PORT_GRACE: Duration = Duration::from_secs(600);
+const PROC_NET_FILES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
+const TCP_LISTEN: &str = "0A";
 
-/// 一次应用所需的全部外部输入；端口集合由调用方从监听端口与模块登记中计算。
+/// 一次应用所需的全部外部输入；`registered` 与 `ports_ready` 对应 Go 的 `openports`。
 #[derive(Debug, Clone)]
 pub struct FirewallInput {
     pub settings: Settings,
@@ -31,7 +40,33 @@ pub struct FirewallInput {
     pub trap: Vec<PortRange>,
     pub redir: RedirPorts,
     pub skipped: Vec<u16>,
+    pub registered: Vec<PortRange>,
+    pub ports_ready: bool,
     pub now: SystemTime,
+}
+
+/// 单次轮询的输入；`listening` 为 `None` 时从 `/proc/net/tcp{,6}` 读取。
+#[derive(Debug, Clone)]
+pub struct PollInput {
+    pub now: SystemTime,
+    pub listening: Option<HashSet<u16>>,
+}
+
+/// 单次轮询产生且需要上层继续处理的状态变化。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PollResult {
+    pub checked: bool,
+    pub reapplied: bool,
+    pub ports_ok: bool,
+    pub kernel_trap_changed: bool,
+}
+
+/// `portSets` 的计算结果。
+#[derive(Debug, Clone, Default)]
+pub struct PortSets {
+    pub open: Vec<PortRange>,
+    pub trap: Vec<PortRange>,
+    pub skipped: Vec<u16>,
 }
 
 /// 把端口区间格式化为界面展示文本。
@@ -47,6 +82,137 @@ pub fn count_ports(list: &[PortRange]) -> usize {
     list.iter()
         .map(|range| (u32::from(range.hi) - u32::from(range.lo) + 1) as usize)
         .sum()
+}
+
+/// 从范围中去掉集合里的端口，返回剩余范围与实际去掉的端口。
+pub fn subtract_ports(list: &[PortRange], remove: &HashSet<u16>) -> (Vec<PortRange>, Vec<u16>) {
+    subtract_ports_func(list, |port| remove.contains(&port))
+}
+
+/// 从范围中去掉判定为真的端口，返回剩余范围与实际去掉的端口。
+pub fn subtract_ports_func<F>(list: &[PortRange], mut remove: F) -> (Vec<PortRange>, Vec<u16>)
+where
+    F: FnMut(u16) -> bool,
+{
+    let mut rest = Vec::new();
+    let mut removed = Vec::new();
+    for range in list {
+        let mut start = u32::from(range.lo);
+        let hi = u32::from(range.hi);
+        let mut port = start;
+        while port <= hi {
+            if remove(port as u16) {
+                removed.push(port as u16);
+                if port > start {
+                    rest.push(PortRange {
+                        lo: start as u16,
+                        hi: (port - 1) as u16,
+                    });
+                }
+                start = port + 1;
+            }
+            port += 1;
+        }
+        if start <= hi {
+            rest.push(PortRange {
+                lo: start as u16,
+                hi: hi as u16,
+            });
+        }
+    }
+    (rest, removed)
+}
+
+/// 解析一段 `/proc/net/tcp` 或 `/proc/net/tcp6` 文本，收集非回环地址上的监听端口。
+pub fn parse_proc_net(text: &str, ports: &mut HashSet<u16>) {
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[3] != TCP_LISTEN {
+            continue;
+        }
+        let Some((addr, port_hex)) = fields[1].split_once(':') else {
+            continue;
+        };
+        if is_loopback_hex(addr) {
+            continue;
+        }
+        if let Ok(port) = u16::from_str_radix(port_hex, 16) {
+            if port > 0 {
+                ports.insert(port);
+            }
+        }
+    }
+}
+
+/// 判断 `/proc/net/tcp{,6}` 中的十六进制地址是否为回环地址。
+pub fn is_loopback_hex(addr: &str) -> bool {
+    match addr.len() {
+        8 => addr.to_ascii_uppercase().ends_with("7F"),
+        32 => {
+            let upper = addr.to_ascii_uppercase();
+            if upper.starts_with("0000000000000000FFFF0000") {
+                upper.ends_with("7F")
+            } else {
+                upper == "00000000000000000000000001000000"
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 读取当前网络命名空间中的监听端口；任一文件可读即成功。
+pub fn listening_ports() -> Result<HashSet<u16>, String> {
+    let mut ports = HashSet::new();
+    let mut found = false;
+    for name in PROC_NET_FILES {
+        let Ok(text) = fs::read_to_string(name) else {
+            continue;
+        };
+        found = true;
+        parse_proc_net(&text, &mut ports);
+    }
+    if found {
+        Ok(ports)
+    } else {
+        Err("无法读取 /proc/net/tcp".to_owned())
+    }
+}
+
+/// 计算开放端口与生效诱饵端口；`extra` 对应 Go 的 `openports.All()`。
+pub fn port_sets(
+    settings: &Settings,
+    listening: &HashSet<u16>,
+    extra: &[PortRange],
+    ready: bool,
+) -> PortSets {
+    let mut open: Vec<PortRange> = listening
+        .iter()
+        .copied()
+        .map(|port| PortRange { lo: port, hi: port })
+        .collect();
+    if let Ok(excluded) = parse_port_ranges(&settings.scan.exclude_ports) {
+        open.extend(excluded);
+    }
+    open.extend_from_slice(extra);
+    let open = merge_port_ranges(open);
+
+    let traps = parse_port_ranges(&settings.trap.ports).unwrap_or_default();
+    let (_, skipped) = subtract_ports(&traps, listening);
+    let trap = subtract_ports_func(&traps, |port| {
+        listening.contains(&port)
+            || extra
+                .iter()
+                .any(|range| range.lo <= port && port <= range.hi)
+    })
+    .0;
+    PortSets {
+        open,
+        trap: if ready { trap } else { Vec::new() },
+        skipped,
+    }
 }
 
 /// guard 防火墙状态容器；所有写规则都通过注入的命令执行器完成。
@@ -70,6 +236,10 @@ pub struct Firewall {
     strict_ready: bool,
     strict_at: Option<SystemTime>,
     dirty: bool,
+    resync: bool,
+    config: Option<FirewallInput>,
+    own: HashSet<u16>,
+    seen: HashMap<u16, SystemTime>,
 }
 
 impl Firewall {
@@ -94,6 +264,10 @@ impl Firewall {
             strict_ready: false,
             strict_at: None,
             dirty: false,
+            resync: false,
+            config: None,
+            own: HashSet::new(),
+            seen: HashMap::new(),
         }
     }
 
@@ -140,6 +314,57 @@ impl Firewall {
         if self.status.active {
             self.dirty = true;
         }
+    }
+
+    /// 设置 Gately 自己监听的端口，计算监听集合时排除这些端口。
+    pub fn set_own_ports(&mut self, ports: &[u16]) {
+        self.own = ports.iter().copied().collect();
+    }
+
+    /// 更新模块端口登记是否已完成；未完成时不启用诱饵端口。
+    pub fn set_ports_ready(&mut self, ready: bool) {
+        if let Some(config) = self.config.as_mut() {
+            config.ports_ready = ready;
+        }
+    }
+
+    /// 更新模块登记的端口范围。
+    pub fn set_registered_ports(&mut self, ranges: &[PortRange]) {
+        if let Some(config) = self.config.as_mut() {
+            config.registered = ranges.to_vec();
+        }
+    }
+
+    fn listening_locked(
+        &mut self,
+        now: SystemTime,
+        supplied: Option<HashSet<u16>>,
+    ) -> Result<HashSet<u16>, String> {
+        let mut listening = match supplied {
+            Some(ports) => ports,
+            None => listening_ports()?,
+        };
+        listening.retain(|port| !self.own.contains(port));
+        if self.redir.trap > 0 {
+            listening.remove(&self.redir.trap);
+        }
+        if self.redir.scan > 0 {
+            listening.remove(&self.redir.scan);
+        }
+        for port in &listening {
+            self.seen.insert(*port, now);
+        }
+        let expired: Vec<u16> = self
+            .seen
+            .iter()
+            .filter_map(|(port, at)| {
+                (now.duration_since(*at).unwrap_or_default() > PORT_GRACE).then_some(*port)
+            })
+            .collect();
+        for port in expired {
+            self.seen.remove(&port);
+        }
+        Ok(self.seen.keys().copied().collect())
     }
 
     fn effective_settings(&self) -> Settings {
@@ -212,6 +437,7 @@ impl Firewall {
 
     fn apply_inner(&mut self, input: &FirewallInput, allow_fallback: bool) {
         self.settings = input.settings.clone();
+        self.config = Some(input.clone());
         self.redir_ok = false;
         let strict = input.settings.scan.enable && input.settings.scan.ipv6_strict;
         if !strict {
@@ -239,6 +465,7 @@ impl Firewall {
         self.trap = input.trap.clone();
         self.redir = input.redir;
         self.dirty = false;
+        self.resync = false;
 
         if !input.settings.firewall {
             if was_active {
@@ -364,6 +591,218 @@ impl Firewall {
         self.status.trap_skipped = input.skipped.clone();
     }
 
+    fn update_config_ports(&mut self, now: SystemTime, sets: &PortSets) {
+        if let Some(config) = self.config.as_mut() {
+            config.now = now;
+            config.open = sets.open.clone();
+            config.trap = sets.trap.clone();
+            config.skipped = sets.skipped.clone();
+        }
+    }
+
+    /// 按当前监听端口刷新开放端口与诱饵端口；集合未变化时返回 true 且不写规则。
+    fn refresh_ports(&mut self, now: SystemTime, supplied: Option<HashSet<u16>>) -> bool {
+        let Ok(listening) = self.listening_locked(now, supplied) else {
+            return false;
+        };
+        let Some(config) = self.config.clone() else {
+            return false;
+        };
+        let sets = port_sets(
+            &config.settings,
+            &listening,
+            &config.registered,
+            config.ports_ready,
+        );
+        let open_text = format_ports(&sets.open);
+        let trap_text = format_ports(&sets.trap);
+        self.status.open_ports = count_ports(&sets.open);
+        self.status.trap_ports = trap_text.clone();
+        self.status.trap_skipped = sets.skipped.clone();
+        if open_text == format_ports(&self.open) && trap_text == format_ports(&self.trap) {
+            self.update_config_ports(now, &sets);
+            return true;
+        }
+
+        let write = if let Some(backend) = self.ipt.clone() {
+            if self.redir_ok {
+                let plan = IptPlan {
+                    allow: config.allow.clone(),
+                    open: sets.open.clone(),
+                    trap: sets.trap.clone(),
+                    redir: config.redir,
+                    ..IptPlan::default()
+                };
+                backend.restore_nat(&*self.runner, &self.effective_settings(), &plan)
+            } else {
+                Ok(())
+            }
+        } else if let Some(nft) = self.nft.clone() {
+            let mut text =
+                format!("flush set inet {TABLE_NAME} open\nflush set inet {TABLE_NAME} trap\n");
+            if !sets.open.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "add element inet {TABLE_NAME} open {{ {} }}",
+                    open_text.replace(',', ", ")
+                );
+            }
+            if !sets.trap.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "add element inet {TABLE_NAME} trap {{ {} }}",
+                    trap_text.replace(',', ", ")
+                );
+            }
+            self.runner.run(&text, &nft, &["-f", "-"]).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if write.is_err() {
+            return false;
+        }
+
+        self.open = sets.open.clone();
+        self.trap = sets.trap.clone();
+        self.update_config_ports(now, &sets);
+        true
+    }
+
+    fn reapply(&mut self, now: SystemTime, supplied: Option<HashSet<u16>>) {
+        let Some(mut config) = self.config.clone() else {
+            return;
+        };
+        let listening = self
+            .listening_locked(now, supplied)
+            .unwrap_or_else(|_| HashSet::new());
+        let sets = port_sets(
+            &config.settings,
+            &listening,
+            &config.registered,
+            config.ports_ready,
+        );
+        config.open = sets.open;
+        config.trap = sets.trap;
+        config.skipped = sets.skipped;
+        config.now = now;
+        self.apply_inner(&config, false);
+    }
+
+    /// 仅在写入失败或 nft 缺失时重试；内核不支持、权限不足与非 Linux 不重试。
+    pub fn retry_once(&mut self, now: SystemTime, listening: Option<HashSet<u16>>) -> bool {
+        if self.status.active
+            || !self.status.enabled
+            || (self.status.reason != REASON_ERROR && self.status.reason != REASON_MISSING)
+        {
+            return false;
+        }
+        self.reapply(now, listening);
+        self.status.active
+    }
+
+    fn strict_due(&self, now: SystemTime, ports_ok: bool) -> bool {
+        ports_ok
+            && !self.strict_ready
+            && self.config.as_ref().is_some_and(|config| {
+                config.settings.scan.enable && config.settings.scan.ipv6_strict
+            })
+            && self
+                .strict_at
+                .is_some_and(|at| now.duration_since(at).is_ok())
+    }
+
+    fn with_trap_change(&self, mut result: PollResult, before: bool) -> PollResult {
+        result.kernel_trap_changed = before != self.kernel_trap();
+        result
+    }
+
+    fn poll_ipt_once(&mut self, poll: &PollInput, result: &mut PollResult) {
+        let Some(backend) = self.ipt.clone() else {
+            return;
+        };
+        match backend.check(&*self.runner, self.redir_ok) {
+            Ok((dropped, hits, _fixed)) => {
+                if self.resync {
+                    self.resync = false;
+                    self.status.active = false;
+                    self.reapply(poll.now, poll.listening.clone());
+                    result.reapplied = true;
+                    return;
+                }
+                self.status.error.clear();
+                self.status.dropped = add_counts(&self.base_dropped, &dropped);
+                self.status.hits = add_counts(&self.base_hits, &hits);
+                self.status.checked_at = Some(poll.now);
+                result.checked = true;
+                if self.capped.values().any(|expires| {
+                    expires.duration_since(poll.now).unwrap_or_default() <= IPT_REFRESH
+                }) {
+                    self.dirty = true;
+                }
+            }
+            Err(err) if err.message == IPT_MISSING => {
+                self.resync = false;
+                self.status.active = false;
+                self.reapply(poll.now, poll.listening.clone());
+                result.reapplied = true;
+            }
+            Err(err) => {
+                self.status.error = err.message;
+            }
+        }
+    }
+
+    /// 手动驱动一次轮询：读取计数、确认规则、刷新端口并处理严格模式到期。
+    pub fn poll_once(&mut self, poll: &PollInput) -> PollResult {
+        let mut result = PollResult::default();
+        if !self.status.active {
+            return result;
+        }
+        let before = self.kernel_trap();
+        if self.ipt.is_some() {
+            self.poll_ipt_once(poll, &mut result);
+        } else {
+            let nft = self.nft.clone().unwrap_or_else(|| "nft".to_owned());
+            match self
+                .runner
+                .run("", &nft, &["-j", "list", "table", "inet", TABLE_NAME])
+            {
+                Ok(out) => match parse_nft_counters(&out) {
+                    Ok((dropped, hits)) => {
+                        self.status.error.clear();
+                        self.status.dropped = add_counts(&self.base_dropped, &dropped);
+                        self.status.hits = add_counts(&self.base_hits, &hits);
+                        self.status.checked_at = Some(poll.now);
+                        result.checked = true;
+                    }
+                    Err(err) => {
+                        self.status.error = format!("无法解析 nft 的 JSON 输出: {err}");
+                        return self.with_trap_change(result, before);
+                    }
+                },
+                Err(err) if err.message.contains("No such file") => {
+                    self.status.active = false;
+                    self.reapply(poll.now, poll.listening.clone());
+                    result.reapplied = true;
+                    return self.with_trap_change(result, before);
+                }
+                Err(err) => {
+                    self.status.error = err.message;
+                    return self.with_trap_change(result, before);
+                }
+            }
+        }
+
+        let ports_ok = self.refresh_ports(poll.now, poll.listening.clone());
+        result.ports_ok = ports_ok;
+        if self.strict_due(poll.now, ports_ok) {
+            self.strict_ready = true;
+            self.reapply(poll.now, poll.listening.clone());
+            result.reapplied = true;
+        }
+        self.with_trap_change(result, before)
+    }
+
     /// 按封禁表当前内容对账已写入的规则。
     pub fn flush(&mut self, entries: &[Entry], now: SystemTime) -> Result<(), RunError> {
         if !self.status.active || !self.dirty {
@@ -379,16 +818,22 @@ impl Firewall {
                 backend.has_v6(),
                 now,
             );
-            backend.apply_ipset(&*self.runner, &plan.statements)?;
+            if let Err(err) = backend.apply_ipset(&*self.runner, &plan.statements) {
+                self.resync = true;
+                return Err(err);
+            }
             self.members = plan.members;
             self.capped = plan.capped;
             if plan.deny_changed {
                 let deny = ipt_deny_prefixes(entries);
                 let backend = self.ipt.clone().unwrap();
                 let runner = Arc::clone(&self.runner);
-                self.rewrite_chains(&[crate::iptables::IPT_DENY], || {
+                if let Err(err) = self.rewrite_chains(&[crate::iptables::IPT_DENY], || {
                     backend.write_deny(&*runner, &deny)
-                })?;
+                }) {
+                    self.resync = true;
+                    return Err(err);
+                }
                 self.deny_text = plan.deny_text;
             }
             return Ok(());
@@ -449,6 +894,9 @@ mod tests {
     struct FakeRunner {
         calls: Arc<Mutex<Vec<String>>>,
         fail_nat: bool,
+        nft_json: Arc<Mutex<String>>,
+        list_error: Arc<Mutex<Option<String>>>,
+        save_text: Arc<Mutex<String>>,
     }
 
     impl FakeRunner {
@@ -456,11 +904,22 @@ mod tests {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail_nat,
+                nft_json: Arc::new(Mutex::new(r#"{"nftables":[]}"#.to_owned())),
+                list_error: Arc::new(Mutex::new(None)),
+                save_text: Arc::new(Mutex::new(String::new())),
             }
         }
 
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn set_nft_json(&self, text: impl Into<String>) {
+            *self.nft_json.lock().unwrap() = text.into();
+        }
+
+        fn set_list_error(&self, message: impl Into<String>) {
+            *self.list_error.lock().unwrap() = Some(message.into());
         }
     }
 
@@ -472,7 +931,13 @@ mod tests {
                 stdin.trim()
             ));
             if bin == "nft" && args.contains(&"-j") {
-                return Ok(r#"{"nftables":[]}"#.to_owned());
+                if let Some(message) = self.list_error.lock().unwrap().clone() {
+                    return Err(RunError::new(message));
+                }
+                return Ok(self.nft_json.lock().unwrap().clone());
+            }
+            if bin.ends_with("save") && args.contains(&"-t") {
+                return Ok(self.save_text.lock().unwrap().clone());
             }
             if self.fail_nat && stdin.contains("*nat") {
                 return Err(RunError::new("nat unavailable"));
@@ -521,6 +986,8 @@ mod tests {
                 scan: 40002,
             },
             skipped: Vec::new(),
+            registered: Vec::new(),
+            ports_ready: true,
             now,
         }
     }
@@ -606,5 +1073,195 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.contains("iptables-restore") && call.contains("*nat")));
+    }
+
+    #[test]
+    fn parse_proc_net_matches_go_filtering() {
+        let text = concat!(
+            "sl  local_address                         remote_address                        st\n",
+            "  0: 00000000:0016 00000000:0000 0A 00000000:00000000\n",
+            "  1: 0512A8C0:1F90 00000000:0000 0A 00000000:00000000\n",
+            "  2: 0100007F:0CEA 00000000:0000 0A 00000000:00000000\n",
+            "  3: 00000000000000000000000001000000:1538 00000000000000000000000000000000:0000 0A 0\n",
+            "  4: 0000000000000000FFFF00000100007F:1F91 00000000000000000000000000000000:0000 0A 0\n",
+            "  5: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0\n",
+            "  6: 00000000:1F92 00000000:0000 01 00000000:00000000\n",
+        );
+        let mut ports = HashSet::new();
+        parse_proc_net(text, &mut ports);
+        assert_eq!(ports, HashSet::from([22, 443, 8080]));
+    }
+
+    #[test]
+    fn port_sets_exclude_listening_and_registered_ports() {
+        let mut config = settings();
+        config.trap.ports = "11000-11020".to_owned();
+        config.scan.exclude_ports = "80".to_owned();
+        let listening = HashSet::from([11005]);
+        let extra = vec![
+            PortRange {
+                lo: 11010,
+                hi: 11010,
+            },
+            PortRange {
+                lo: 11015,
+                hi: 11017,
+            },
+        ];
+
+        let sets = port_sets(&config, &listening, &extra, true);
+        assert_eq!(format_ports(&sets.open), "80,11005,11010,11015-11017");
+        assert_eq!(
+            format_ports(&sets.trap),
+            "11000-11004,11006-11009,11011-11014,11018-11020"
+        );
+        assert_eq!(sets.skipped, vec![11005]);
+
+        let not_ready = port_sets(&config, &listening, &extra, false);
+        assert!(not_ready.trap.is_empty());
+        assert_eq!(not_ready.skipped, vec![11005]);
+    }
+
+    #[test]
+    fn poll_once_reads_counts_and_rewrites_changed_ports() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let counters = concat!(
+            r#"{"nftables":[{"rule":{"comment":"ban","expr":[{"counter":{"packets":7}}]}},"#,
+            r#"{"rule":{"comment":"trap-hit","expr":[{"counter":{"packets":3}}]}}]}"#,
+        );
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        firewall.apply(&input(now, Vec::new()));
+        runner.set_nft_json(counters);
+
+        let at = now + Duration::from_secs(1);
+        let result = firewall.poll_once(&PollInput {
+            now: at,
+            listening: Some(HashSet::from([443])),
+        });
+        assert_eq!(
+            result,
+            PollResult {
+                checked: true,
+                reapplied: false,
+                ports_ok: true,
+                kernel_trap_changed: false,
+            }
+        );
+
+        let status = firewall.snapshot();
+        assert_eq!(status.dropped["ban"], 7);
+        assert_eq!(status.hits["trap"], 3);
+        assert_eq!(status.checked_at, Some(at));
+        assert_eq!(status.open_ports, 1);
+        assert_eq!(status.trap_ports, "23");
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("add element inet gately open { 443 }")));
+    }
+
+    #[test]
+    fn poll_once_reapplies_when_nft_table_was_removed() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        firewall.apply(&input(now, Vec::new()));
+        runner.set_list_error("No such file or directory");
+
+        let result = firewall.poll_once(&PollInput {
+            now: now + Duration::from_secs(1),
+            listening: Some(HashSet::from([443])),
+        });
+        assert!(result.reapplied);
+        assert!(firewall.active());
+        let calls = runner.calls();
+        let writes: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.contains("nft -f - :: table inet gately"))
+            .collect();
+        assert!(writes.len() >= 2);
+        assert!(writes[writes.len() - 1].contains("443"));
+    }
+
+    #[test]
+    fn poll_once_enables_ipv6_strict_after_grace() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        let mut config = input(now, Vec::new());
+        config.settings.scan.ipv6_strict = true;
+        firewall.apply(&config);
+        runner.set_nft_json(r#"{"nftables":[]}"#);
+
+        let early = firewall.poll_once(&PollInput {
+            now: now + Duration::from_secs(10),
+            listening: Some(HashSet::from([443])),
+        });
+        assert!(!early.reapplied);
+        let late = firewall.poll_once(&PollInput {
+            now: now + Duration::from_secs(16),
+            listening: Some(HashSet::from([443])),
+        });
+        assert!(late.reapplied);
+        let calls = runner.calls();
+        let last_write = calls
+            .iter()
+            .rfind(|call| call.contains("nft -f - :: table inet gately"))
+            .unwrap();
+        assert!(last_write.contains("add @sus6"));
+    }
+
+    #[test]
+    fn retry_once_only_retries_recoverable_reasons() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let mut firewall = Firewall::with_nft(Arc::new(runner.clone()), "nft");
+        firewall.apply(&input(now, Vec::new()));
+
+        firewall.status.active = false;
+        firewall.status.reason = REASON_UNSUPPORTED.to_owned();
+        assert!(!firewall.retry_once(now, Some(HashSet::from([443]))));
+        assert!(!firewall.active());
+
+        firewall.status.reason = REASON_ERROR.to_owned();
+        assert!(firewall.retry_once(now, Some(HashSet::from([443]))));
+        assert!(firewall.active());
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("elements = { 443 }")));
+    }
+
+    #[test]
+    fn poll_once_reapplies_when_iptables_chains_were_removed() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let runner = FakeRunner::new(false);
+        let backend = IptBackend {
+            families: vec![IptFamily {
+                bin: "iptables-legacy".to_owned(),
+                save: "iptables-save".to_owned(),
+                restore: "iptables-restore".to_owned(),
+                v6: false,
+                wait: false,
+            }],
+            ipset: "ipset".to_owned(),
+            version: String::new(),
+            redir_err: None,
+        };
+        let mut firewall = Firewall::with_ipt(Arc::new(runner.clone()), backend);
+        firewall.apply(&input(now, Vec::new()));
+
+        let result = firewall.poll_once(&PollInput {
+            now: now + Duration::from_secs(1),
+            listening: Some(HashSet::from([443])),
+        });
+        assert!(result.reapplied);
+        assert!(firewall.active());
+        assert_eq!(firewall.snapshot().backend, BACKEND_IPT);
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("iptables-restore") && call.contains("443")));
     }
 }
