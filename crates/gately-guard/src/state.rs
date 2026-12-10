@@ -17,7 +17,7 @@ use crate::runtime::{
     RunError, SystemLookup,
 };
 use crate::{merge_port_ranges, parse_port_ranges, PortRange, Settings};
-use gately_banlist::{key_for, Entry, SOURCE_SCAN, SOURCE_TRAP};
+use gately_banlist::{key_for, Entry, Store, SOURCE_SCAN, SOURCE_TRAP};
 use gately_iplist::{unmap, Prefix};
 use gately_trustsrc::Source;
 use std::collections::{HashMap, HashSet};
@@ -252,6 +252,51 @@ pub struct BanBatch {
     pub source: &'static str,
     pub addrs: Vec<IpAddr>,
     pub ports: PortHits,
+}
+
+/// 封禁原因中最多列出的端口数，与 Go 的 `portBanReasonMaxPorts` 一致。
+pub const PORT_REASON_MAX_PORTS: usize = 8;
+
+/// 生成诱饵端口与扫描检测的封禁原因，与 Go 的 `portBanReason` 逐字一致。
+pub fn port_ban_reason(source: &str, ports: &[u16]) -> String {
+    let shown = &ports[..ports.len().min(PORT_REASON_MAX_PORTS)];
+    let list = shown
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if source == SOURCE_SCAN {
+        return match ports.len() {
+            0 => "端口扫描".to_owned(),
+            len if len > shown.len() => format!("端口扫描（端口 {list} 等 {len} 个）"),
+            _ => format!("端口扫描（端口 {list}）"),
+        };
+    }
+    if ports.is_empty() {
+        "连接诱饵端口".to_owned()
+    } else {
+        format!("连接诱饵端口 {list}")
+    }
+}
+
+/// 把一个握手批次写入封禁表，返回真正新增的条目；重复或白名单地址由 `Store::ban` 过滤。
+pub fn import_ban_batch(store: &Store, settings: &Settings, batch: &BanBatch) -> Vec<Entry> {
+    let seconds = if batch.source == SOURCE_SCAN {
+        settings.scan.ban_seconds
+    } else {
+        settings.trap.ban_seconds
+    };
+    let mut added = Vec::new();
+    for addr in &batch.addrs {
+        let key = key_for(*addr);
+        let ports = batch.ports.get(&key).unwrap_or_default();
+        let reason = port_ban_reason(batch.source, ports);
+        let options = settings.ban_options(seconds, reason, batch.source);
+        if let Ok((entry, true)) = store.ban(&key, options) {
+            added.push(entry);
+        }
+    }
+    added
 }
 
 /// `portSets` 的计算结果。
@@ -2209,6 +2254,61 @@ mod tests {
             .calls()
             .iter()
             .any(|call| call.contains("nft -j list table inet gately")));
+    }
+
+    #[test]
+    fn port_ban_reason_matches_go() {
+        assert_eq!(port_ban_reason(SOURCE_SCAN, &[]), "端口扫描");
+        assert_eq!(
+            port_ban_reason(SOURCE_SCAN, &[22, 3306]),
+            "端口扫描（端口 22, 3306）"
+        );
+        assert_eq!(
+            port_ban_reason(SOURCE_SCAN, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            "端口扫描（端口 1, 2, 3, 4, 5, 6, 7, 8 等 10 个）"
+        );
+        assert_eq!(port_ban_reason(SOURCE_TRAP, &[]), "连接诱饵端口");
+        assert_eq!(
+            port_ban_reason(SOURCE_TRAP, &[23, 3389]),
+            "连接诱饵端口 23, 3389"
+        );
+    }
+
+    #[test]
+    fn import_ban_batch_writes_handshake_bans() {
+        let store = Store::new();
+        let mut config = settings();
+        config.trap.ban_seconds = 600;
+        config.scan.ban_seconds = 300;
+
+        let trap_addr = ip("203.0.113.5");
+        let mut ports = PortHits::new();
+        ports.add(trap_addr, 23);
+        let batch = BanBatch {
+            source: SOURCE_TRAP,
+            addrs: vec![trap_addr],
+            ports,
+        };
+        assert_eq!(import_ban_batch(&store, &config, &batch).len(), 1);
+        let entry = store.get("203.0.113.5").unwrap();
+        assert_eq!(entry.reason, "连接诱饵端口 23");
+        assert_eq!(entry.source, SOURCE_TRAP);
+        assert!(import_ban_batch(&store, &config, &batch).is_empty());
+
+        let scan_addr = ip("198.51.100.7");
+        let mut ports = PortHits::new();
+        for port in [1001, 1002, 1003, 1004] {
+            ports.add(scan_addr, port);
+        }
+        let batch = BanBatch {
+            source: SOURCE_SCAN,
+            addrs: vec![scan_addr],
+            ports,
+        };
+        assert_eq!(import_ban_batch(&store, &config, &batch).len(), 1);
+        let entry = store.get("198.51.100.7").unwrap();
+        assert_eq!(entry.reason, "端口扫描（端口 1001, 1002, 1003, 1004）");
+        assert_eq!(entry.source, SOURCE_SCAN);
     }
 
     fn ip(value: &str) -> IpAddr {
