@@ -1064,6 +1064,22 @@ impl Module {
         }
     }
 
+    /// 从全局 openports 同步已登记端口与启动状态。
+    fn sync_openports(&self) {
+        let (ranges, _) = gately_openports::all();
+        let ranges = ranges
+            .into_iter()
+            .map(|range| PortRange {
+                lo: range.lo,
+                hi: range.hi,
+            })
+            .collect();
+        *self.registered.write().unwrap() = merge_port_ranges(ranges);
+        self.ports_ready
+            .store(gately_openports::ready(), Ordering::Release);
+        self.ports_dirty.store(true, Ordering::Release);
+    }
+
     fn start_handshake(&self, runtime: &FirewallRuntime) -> Option<HandshakeListener> {
         let settings = self.settings();
         if !settings.trap.enable && !settings.scan.enable {
@@ -1187,6 +1203,10 @@ impl Module {
             let now = SystemTime::now();
             let kick = runtime.kick.swap(false, Ordering::AcqRel);
             let trust_changed = gately_trustsrc::take_notice();
+            let openports_changed = gately_openports::take_notice();
+            if openports_changed {
+                self.sync_openports();
+            }
             let ports_changed = self.ports_dirty.swap(false, Ordering::AcqRel);
             let poll = PollInput {
                 now,
@@ -1232,6 +1252,7 @@ impl Module {
             kick: Arc::new(AtomicBool::new(false)),
         });
         self.state.lock().unwrap().firewall = Some(Arc::clone(&runtime));
+        self.sync_openports();
         self.apply_firewall();
         let module = self.clone();
         let thread = thread::spawn(move || module.firewall_loop(runtime));

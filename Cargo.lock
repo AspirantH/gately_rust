@@ -17,6 +17,7 @@ version = "0.7.6-dev"
 dependencies = [
  "gately-app",
  "gately-knockgate",
+ "gately-module",
  "gately-registry",
 ]
 
@@ -34,6 +35,7 @@ dependencies = [
  "gately-core",
  "gately-logbuf",
  "gately-module",
+ "gately-openports",
 ]
 
 [[package]]
@@ -110,6 +112,7 @@ dependencies = [
  "gately-guardrules",
  "gately-iplist",
  "gately-module",
+ "gately-openports",
  "gately-trustsrc",
  "gately-webprobe",
  "libc",

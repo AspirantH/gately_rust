@@ -51,5 +51,6 @@ path = "src/main.rs"
 
 [dependencies]
 gately-app = { path = "crates/gately-app" }
+gately-module = { path = "crates/gately-module" }
 gately-knockgate = { path = "crates/gately-knockgate" }
 gately-registry = { path = "crates/gately-registry" }

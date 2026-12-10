@@ -1,4 +1,5 @@
 use gately_app::Options;
+use gately_module::Runtime;
 use gately_registry::{catalog, requires, Registry};
 use std::env;
 
@@ -76,14 +77,25 @@ fn main() {
             opts.safe_path = cli.safe_path;
             opts.modules = registry.build();
             match gately_app::App::new(opts) {
-                Ok(app) => {
+                Ok(mut app) => {
                     if cli.api_docs {
                         println!("gately-rust api docs generation not implemented yet");
                     }
+                    app.init_all();
+                    let runtime = Runtime::new();
+                    app.start_all(&runtime);
+                    let running = app
+                        .modules()
+                        .iter()
+                        .filter(|module| module.running())
+                        .count();
                     println!(
-                        "gately-rust skeleton: {} modules registered, HTTP server not implemented yet",
-                        app.modules().len()
+                        "gately-rust skeleton: {} modules registered, {} running, HTTP server not implemented yet",
+                        app.modules().len(),
+                        running
                     );
+                    app.stop_all();
+                    runtime.cancel();
                 }
                 Err(err) => eprintln!("configuration error: {err}"),
             }

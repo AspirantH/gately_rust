@@ -8,3 +8,4 @@ license = "Apache-2.0"
 gately-core = { path = "../gately-core" }
 gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
+gately-openports = { path = "../gately-openports" }

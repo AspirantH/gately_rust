@@ -201,6 +201,10 @@ impl App {
     }
 
     pub fn start_all(&mut self, runtime: &Runtime) {
+        let admin =
+            gately_openports::admin_ports(&self.settings.listen, &self.settings.https_listen);
+        gately_openports::set_ports("admin", &admin);
+        gately_openports::begin_startup();
         for entry in &mut self.entries {
             if !entry.enabled {
                 continue;
@@ -214,6 +218,7 @@ impl App {
                 ),
             }
         }
+        gately_openports::end_startup();
     }
 
     pub fn stop_all(&mut self) {
@@ -230,6 +235,7 @@ impl App {
             }
             entry.running = false;
         }
+        gately_openports::clear("admin");
     }
 
     pub fn route_status(&self, id: &str) -> RouteStatus {
@@ -510,6 +516,63 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.0.contains("HTTPS"));
+    }
+
+    struct ReadyProbe {
+        ready: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Module for ReadyProbe {
+        fn id(&self) -> &'static str {
+            "ready-probe"
+        }
+
+        fn title(&self) -> &'static str {
+            "ready-probe"
+        }
+
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            self.ready.lock().unwrap().push(gately_openports::ready());
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn start_all_marks_openports_startup_window() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let ready = Arc::new(Mutex::new(Vec::new()));
+        let mut opts = Options::new("data");
+        opts.settings = Some(gately_core::Settings {
+            listen: ":16680".into(),
+            https_listen: ":16443".into(),
+            ..gately_core::Settings::default()
+        });
+        opts.modules = vec![Box::new(ReadyProbe {
+            ready: Arc::clone(&ready),
+        })];
+        let mut app = App::new(opts).unwrap();
+
+        app.init_all();
+        app.start_all(&Runtime::new());
+        assert_eq!(*ready.lock().unwrap(), vec![false]);
+        assert!(gately_openports::ready());
+        let ports = gately_openports::ports();
+        assert!(ports.contains(&16680));
+        assert!(ports.contains(&16443));
+
+        app.stop_all();
+        let ports = gately_openports::ports();
+        assert!(!ports.contains(&16680));
+        assert!(!ports.contains(&16443));
     }
 
     #[test]
