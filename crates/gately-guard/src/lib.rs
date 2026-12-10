@@ -5,7 +5,8 @@
 //! 诱饵端口与扫描检测留给后续切片。
 
 use gately_banlist::{
-    default_store, key_for, key_prefix, prefixes_overlap, Options, Store, SOURCE_JAIL_PREFIX,
+    default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Entry, Options,
+    Store, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
 };
 use gately_guardrules::{new_matcher, Jail, Matcher, SOURCE_EVENT, SOURCE_TLS, SOURCE_WEB};
 use gately_iplist::{unmap, Prefix};
@@ -320,6 +321,80 @@ impl IgnoreSet {
         let key = key_for(addr);
         key_prefix(&key).is_some_and(|prefix| self.overlaps(prefix))
     }
+}
+
+/// 手动封禁的校验失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualBanError {
+    InvalidKey(BanError),
+    RequesterAddress,
+    LoopbackOrUnspecified,
+    InvalidDuration,
+    Ban(BanError),
+}
+
+impl std::fmt::Display for ManualBanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidKey(err) => err.fmt(f),
+            Self::RequesterAddress => f.write_str("不能封禁你当前使用的地址"),
+            Self::LoopbackOrUnspecified => f.write_str(
+                "不能封禁回环地址或未指定地址：经本机转发进来的连接都显示为回环地址，封禁会拦截全部这类访客",
+            ),
+            Self::InvalidDuration => f.write_str("封禁时长应在 1 分钟到 365 天之间"),
+            Self::Ban(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ManualBanError {}
+
+/// 封禁列表中的一项，`jail` 为触发封禁的规则名称。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BanView {
+    pub entry: Entry,
+    pub jail: String,
+}
+
+/// 校验并执行一次手动封禁；手动封禁不受白名单限制，也不按累计次数递增时长。
+pub fn manual_ban(
+    store: &Store,
+    input: &str,
+    seconds: i32,
+    reason: &str,
+    requester: &str,
+    settings: &Settings,
+) -> Result<Entry, ManualBanError> {
+    let key = parse_key(input).map_err(ManualBanError::InvalidKey)?;
+    if let Some(prefix) = key_prefix(&key) {
+        if let Ok(addr) = requester.trim().parse::<IpAddr>() {
+            if prefix.contains(unmap(addr)) {
+                return Err(ManualBanError::RequesterAddress);
+            }
+        }
+        let loopback4 = Prefix::parse("127.0.0.0/8").expect("内置网段应可解析");
+        let loopback6 = Prefix::parse("::1/128").expect("内置网段应可解析");
+        if prefixes_overlap(prefix, loopback4)
+            || prefixes_overlap(prefix, loopback6)
+            || prefix.addr().is_unspecified()
+        {
+            return Err(ManualBanError::LoopbackOrUnspecified);
+        }
+    }
+    if seconds != -1 && seconds != 0 && !(60..=MAX_BAN_SECONDS).contains(&seconds) {
+        return Err(ManualBanError::InvalidDuration);
+    }
+    let reason = reason.trim();
+    let reason = if reason.is_empty() {
+        "手动封禁"
+    } else {
+        reason
+    };
+    let mut options = settings.ban_options(seconds, reason, SOURCE_MANUAL);
+    options.force = true;
+    options.increment = false;
+    let (entry, _) = store.ban(&key, options).map_err(ManualBanError::Ban)?;
+    Ok(entry)
 }
 
 /// 交给事件规则的最小事件表示。
@@ -712,6 +787,55 @@ impl Module {
 
     pub fn tls_jail_count(&self) -> usize {
         self.tls_jails.read().unwrap().len()
+    }
+
+    /// 使用模块当前设置执行手动封禁。
+    pub fn manual_ban(
+        &self,
+        input: &str,
+        seconds: i32,
+        reason: &str,
+        requester: &str,
+    ) -> Result<Entry, ManualBanError> {
+        let settings = self.settings.read().unwrap().clone();
+        manual_ban(&self.store, input, seconds, reason, requester, &settings)
+    }
+
+    /// 解除封禁；同时接受未规范化的输入，例如 IPv6 单个地址。
+    pub fn remove_ban(&self, input: &str) -> bool {
+        let key = input.trim();
+        if self.store.unban(key) {
+            return true;
+        }
+        match parse_key(key) {
+            Ok(key) => self.store.unban(&key),
+            Err(_) => false,
+        }
+    }
+
+    /// 返回当前封禁及其触发规则名称。
+    pub fn ban_views(&self) -> Vec<BanView> {
+        let names: HashMap<String, String> = self
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .iter()
+            .map(|jail| {
+                (
+                    format!("{SOURCE_JAIL_PREFIX}{}", jail.key),
+                    jail.name.clone(),
+                )
+            })
+            .collect();
+        self.store
+            .list()
+            .into_iter()
+            .map(|entry| BanView {
+                jail: names.get(&entry.source).cloned().unwrap_or_default(),
+                entry,
+            })
+            .collect()
     }
 
     pub fn jail_views(&self) -> Vec<JailView> {
@@ -1313,5 +1437,100 @@ mod tests {
                 .count(),
             13
         );
+    }
+
+    #[test]
+    fn manual_ban_validates_like_go() {
+        let store = Store::new();
+        let settings = Settings::default();
+        let entry =
+            manual_ban(&store, "198.51.100.0/24", -1, "", "203.0.113.1", &settings).unwrap();
+        assert!(entry.permanent());
+        assert_eq!(entry.reason, "手动封禁");
+        assert_eq!(entry.source, SOURCE_MANUAL);
+        assert!(store.banned(addr("198.51.100.77")));
+
+        assert_eq!(
+            manual_ban(&store, "203.0.113.1", 0, "", "203.0.113.1", &settings),
+            Err(ManualBanError::RequesterAddress)
+        );
+        let private = manual_ban(&store, "10.0.0.1", 60, "", "203.0.113.1", &settings).unwrap();
+        assert_eq!(private.key, "10.0.0.1");
+        for key in ["127.0.0.1", "::1", "0.0.0.0/8"] {
+            assert_eq!(
+                manual_ban(&store, key, 60, "", "203.0.113.1", &settings),
+                Err(ManualBanError::LoopbackOrUnspecified),
+                "{key} 应被拒绝"
+            );
+        }
+        for seconds in [-2, 59, MAX_BAN_SECONDS + 1] {
+            assert_eq!(
+                manual_ban(
+                    &store,
+                    "198.51.100.1",
+                    seconds,
+                    "",
+                    "203.0.113.1",
+                    &settings
+                ),
+                Err(ManualBanError::InvalidDuration)
+            );
+        }
+        assert_eq!(
+            manual_ban(&store, "x", 60, "", "203.0.113.1", &settings),
+            Err(ManualBanError::InvalidKey(BanError::InvalidKey))
+        );
+
+        let entry = manual_ban(
+            &store,
+            "198.51.100.5",
+            60,
+            "  x  ",
+            "203.0.113.1",
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(entry.reason, "x");
+        store.unban("198.51.100.5");
+        let again = manual_ban(&store, "198.51.100.5", 60, "", "203.0.113.1", &settings).unwrap();
+        assert_eq!(
+            again.until.unwrap().duration_since(again.created).unwrap(),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn ban_views_and_remove_ban() {
+        let store = Arc::new(Store::new());
+        let module = Module::new(Arc::clone(&store));
+        module.upsert_jail(Jail {
+            key: "j1".to_owned(),
+            name: "admin".to_owned(),
+            source: SOURCE_EVENT.to_owned(),
+            target: AUTH_FAILED.to_owned(),
+            ..Jail::default()
+        });
+        store
+            .ban(
+                "203.0.113.9",
+                Options {
+                    duration: Duration::from_secs(3600),
+                    source: format!("{SOURCE_JAIL_PREFIX}j1"),
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        let views = module.ban_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].entry.key, "203.0.113.9");
+        assert_eq!(views[0].jail, "admin");
+
+        let entry = module
+            .manual_ban("2001:db8::1", 60, "", "203.0.113.1")
+            .unwrap();
+        assert_eq!(entry.key, "2001:db8::/64");
+        assert!(module.remove_ban("2001:db8::1"));
+        assert!(!store.banned(addr("2001:db8::1")));
+        assert!(!module.remove_ban("2001:db8::1"));
     }
 }
