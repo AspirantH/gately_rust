@@ -1,12 +1,12 @@
 //! Go 版 `internal/modules/guard` 的运行时规则层与模块契约。
 //!
 //! 这里实现全局设置、白名单、规则计数、Web/TLS 探测 handler 生命周期与模块路由描述符，
-//! 封禁写入注入的 `gately_banlist::Store`。防火墙同步、持久化、真实 HTTP 处理器、
-//! 诱饵端口与扫描检测留给后续切片。
+//! 封禁写入注入的 `gately_banlist::Store`，以及 guard.json / bans.json 持久化。
+//! 防火墙同步、真实 HTTP 处理器、诱饵端口与扫描检测留给后续切片。
 
 use gately_banlist::{
-    default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Entry, Options,
-    Store, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
+    default_store, key_for, key_prefix, parse_key, prefixes_overlap, BanError, Change, Entry,
+    Offense, Options, Store, Subscription, SOURCE_JAIL_PREFIX, SOURCE_MANUAL,
 };
 use gately_config::Store as ConfigStore;
 use gately_guardrules::{
@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 pub const ID: &str = "guard";
@@ -35,6 +36,11 @@ pub const DEFAULT_MAX_BAN_SECONDS: i32 = 7 * 24 * 3600;
 pub const MAX_BAN_SECONDS: i32 = 365 * 24 * 3600;
 pub const DEFAULT_SCAN_THRESHOLD: i32 = 12;
 pub const DEFAULT_TRAP_PORTS: &str = "23,135,1433,1521,3389,5900,6379,11211";
+
+#[cfg(test)]
+const SAVE_DELAY: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const SAVE_DELAY: Duration = Duration::from_secs(2);
 
 pub const AUTH_FAILED: &str = "auth.failed";
 pub const WAF_BLOCKED: &str = "waf.blocked";
@@ -313,6 +319,14 @@ impl Settings {
 pub struct FileConfig {
     pub settings: Settings,
     pub jails: Vec<Jail>,
+}
+
+/// bans.json 的文件结构。
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BansFile {
+    bans: Vec<Entry>,
+    offenses: HashMap<String, Offense>,
 }
 
 /// 编译后的白名单。
@@ -755,10 +769,79 @@ struct RunnerEntry {
 }
 
 #[derive(Default)]
+struct SaveSignal {
+    dirty: bool,
+    generation: u64,
+    stopped: bool,
+}
+
+/// 合并短时间内的多次封禁变化，2 秒内没有新变化才写文件。
+struct SaveScheduler {
+    signal: Mutex<SaveSignal>,
+    wake: Condvar,
+    delay: Duration,
+}
+
+impl SaveScheduler {
+    fn new(delay: Duration) -> Self {
+        Self {
+            signal: Mutex::new(SaveSignal::default()),
+            wake: Condvar::new(),
+            delay,
+        }
+    }
+
+    fn schedule(&self) {
+        let mut signal = self.signal.lock().unwrap();
+        signal.dirty = true;
+        signal.generation += 1;
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut signal = self.signal.lock().unwrap();
+        signal.stopped = true;
+        self.wake.notify_all();
+    }
+
+    fn run<F: Fn()>(&self, save: F) {
+        loop {
+            let mut signal = self.signal.lock().unwrap();
+            while !signal.dirty && !signal.stopped {
+                signal = self.wake.wait(signal).unwrap();
+            }
+            if signal.stopped {
+                return;
+            }
+            let mut target = signal.generation;
+            loop {
+                let (next, timeout) = self.wake.wait_timeout(signal, self.delay).unwrap();
+                signal = next;
+                if signal.stopped {
+                    return;
+                }
+                if signal.generation != target {
+                    target = signal.generation;
+                    continue;
+                }
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            signal.dirty = false;
+            drop(signal);
+            save();
+        }
+    }
+}
+
+#[derive(Default)]
 struct State {
     started: bool,
     config: Vec<Jail>,
     runners: HashMap<String, RunnerEntry>,
+    subscription: Option<Subscription>,
+    save_thread: Option<JoinHandle<()>>,
 }
 
 /// guard 规则运行时。可克隆实例共享同一状态与封禁表。
@@ -766,6 +849,8 @@ struct State {
 pub struct Module {
     store: Arc<Store>,
     config_store: Arc<RwLock<Option<ConfigStore>>>,
+    bans_store: Arc<RwLock<Option<ConfigStore>>>,
+    saver: Arc<SaveScheduler>,
     settings: Arc<RwLock<Settings>>,
     local: Arc<RwLock<Vec<Prefix>>>,
     state: Arc<Mutex<State>>,
@@ -778,6 +863,8 @@ impl Module {
         Self {
             store,
             config_store: Arc::new(RwLock::new(None)),
+            bans_store: Arc::new(RwLock::new(None)),
+            saver: Arc::new(SaveScheduler::new(SAVE_DELAY)),
             settings: Arc::new(RwLock::new(Settings::default())),
             local: Arc::new(RwLock::new(Vec::new())),
             state: Arc::new(Mutex::new(State::default())),
@@ -824,7 +911,9 @@ impl Module {
         for jail in &mut config.jails {
             jail.fill_defaults();
         }
+        let bans = ConfigStore::open(store.dir().join(ID)).map_err(|err| err.to_string())?;
         *self.config_store.write().unwrap() = Some(store.clone());
+        *self.bans_store.write().unwrap() = Some(bans);
         self.apply_config(config);
         Ok(())
     }
@@ -845,6 +934,39 @@ impl Module {
             .clone()
             .ok_or_else(|| "配置 store 尚未初始化".to_owned())?;
         self.save_config_to(&store)
+    }
+
+    /// 加载 bans.json；缺失或损坏时保持当前封禁表不变。
+    pub fn load_bans(&self) {
+        let Some(store) = self.bans_store.read().unwrap().clone() else {
+            return;
+        };
+        let Ok(Some(raw)) = store.load_raw("bans") else {
+            return;
+        };
+        let Ok(file) = serde_json::from_slice::<BansFile>(&raw) else {
+            return;
+        };
+        self.store.import(file.bans, file.offenses);
+    }
+
+    /// 以紧凑 JSON 原子保存当前封禁表。
+    pub fn save_bans(&self) {
+        let Some(store) = self.bans_store.read().unwrap().clone() else {
+            return;
+        };
+        let (bans, offenses) = self.store.export();
+        let Ok(bytes) = serde_json::to_vec(&BansFile { bans, offenses }) else {
+            return;
+        };
+        let _ = store.write_raw("bans", &bytes);
+    }
+
+    fn on_ban_change(&self, change: Change) {
+        if change.expired && change.added.is_empty() {
+            return;
+        }
+        self.saver.schedule();
     }
 
     /// 校验、应用并保存设置。
@@ -902,25 +1024,49 @@ impl Module {
                 );
             }
         }
+        self.load_bans();
+        let change_module = self.clone();
+        let subscription = self
+            .store
+            .subscribe(move |change| change_module.on_ban_change(change));
+        let save_module = self.clone();
+        let scheduler = Arc::clone(&self.saver);
+        let save_thread = std::thread::spawn(move || {
+            scheduler.run(move || save_module.save_bans());
+        });
+        {
+            let mut state = self.state.lock().unwrap();
+            state.subscription = Some(subscription);
+            state.save_thread = Some(save_thread);
+        }
         self.refresh_snapshots();
         set_handler(Some(Arc::new(move |hit| module.on_web_hit(hit))));
     }
 
-    /// 停止模块：清空运行中的规则并注销两个 handler。
+    /// 停止模块：清空运行中的规则、注销 handler 并写入最新封禁表。
     pub fn stop(&self) {
-        {
+        let (subscription, save_thread) = {
             let mut state = self.state.lock().unwrap();
             if !state.started {
                 return;
             }
             state.started = false;
             state.runners.clear();
-        }
+            (state.subscription.take(), state.save_thread.take())
+        };
         set_handler(None);
         set_tls_handler(None);
         self.store.set_ignore(None);
         *self.web_jails.write().unwrap() = Vec::new();
         *self.tls_jails.write().unwrap() = Vec::new();
+        if let Some(subscription) = subscription {
+            subscription.unsubscribe();
+        }
+        self.saver.stop();
+        self.save_bans();
+        if let Some(save_thread) = save_thread {
+            let _ = save_thread.join();
+        }
     }
 
     /// 新增或更新规则；已存在 key 时保留统计。
@@ -1292,6 +1438,7 @@ mod tests {
     use gately_webprobe::{
         report, report_tls, tls_enabled, TLS_ALERT, TLS_EOF, TLS_NO_CERT, TLS_PROTOCOL, TLS_RESET,
     };
+    use std::sync::atomic::AtomicUsize;
     use std::sync::MutexGuard;
 
     fn addr(value: &str) -> IpAddr {
@@ -1867,6 +2014,28 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn save_scheduler_debounces() {
+        let scheduler = Arc::new(SaveScheduler::new(SAVE_DELAY));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&calls);
+        let runner = Arc::clone(&scheduler);
+        let handle = std::thread::spawn(move || {
+            runner.run(move || {
+                sink.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        scheduler.schedule();
+        std::thread::sleep(SAVE_DELAY * 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        scheduler.schedule();
+        scheduler.schedule();
+        std::thread::sleep(SAVE_DELAY * 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        scheduler.stop();
+        handle.join().unwrap();
+    }
+
     fn temp_config_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1875,6 +2044,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gately-guard-{label}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn wait_for_bans(path: &Path, predicate: impl Fn(&[String]) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let keys = bans_json_keys(&text);
+            if predicate(&keys) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等待封禁表写入超时: {text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn bans_json_keys(text: &str) -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        value
+            .get("bans")
+            .and_then(serde_json::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get("key").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[test]
@@ -1953,6 +2150,96 @@ mod tests {
         };
         assert!(module.update_settings(settings).is_err());
         assert_eq!(module.settings(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bans_json_round_trip() {
+        let dir = temp_config_dir("bans");
+        let store = ConfigStore::open(dir.clone()).unwrap();
+        let module = Module::new(Arc::new(Store::new()));
+        module.load_config(&store).unwrap();
+        module
+            .store
+            .ban(
+                "198.51.100.77",
+                Options {
+                    duration: Duration::from_secs(3600),
+                    reason: "r".to_owned(),
+                    source: "trap".to_owned(),
+                    force: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        module.save_bans();
+
+        let path = dir.join(ID).join("bans.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains('\n'));
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["bans"][0]["key"], "198.51.100.77");
+        assert!(value["bans"][0]["until"].is_string());
+        assert!(value.get("offenses").is_some());
+
+        let restored = Module::new(Arc::new(Store::new()));
+        restored.load_config(&store).unwrap();
+        restored.load_bans();
+        assert!(restored.store.banned("198.51.100.77".parse().unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bans_save_debounce_and_expiry() {
+        let dir = temp_config_dir("bans-delay");
+        let store = ConfigStore::open(dir.clone()).unwrap();
+        let module = Module::new(Arc::new(Store::new()));
+        module.load_config(&store).unwrap();
+        module.start();
+        let path = dir.join(ID).join("bans.json");
+        let ban = |key: &str, duration: Duration| {
+            module
+                .store
+                .ban(
+                    key,
+                    Options {
+                        duration,
+                        source: "trap".to_owned(),
+                        force: true,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+        };
+
+        ban("198.51.100.9", Duration::from_millis(50));
+        ban("203.0.113.50", Duration::from_secs(3600));
+        assert_eq!(module.store.export().0.len(), 2);
+        wait_for_bans(&path, |keys| {
+            keys.iter().any(|key| key == "198.51.100.9")
+                && keys.iter().any(|key| key == "203.0.113.50")
+        });
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(!first.contains('\n'));
+
+        std::thread::sleep(Duration::from_millis(80));
+        let expired = module.store.prune();
+        assert!(expired.iter().any(|entry| entry.key == "198.51.100.9"));
+        std::thread::sleep(SAVE_DELAY * 4);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        module.store.unban("203.0.113.50");
+        wait_for_bans(&path, |keys| !keys.iter().any(|key| key == "203.0.113.50"));
+        let keys = bans_json_keys(&std::fs::read_to_string(&path).unwrap());
+        assert!(!keys.iter().any(|key| key == "198.51.100.9"));
+
+        ban("198.51.100.10", Duration::from_millis(50));
+        wait_for_bans(&path, |keys| keys.iter().any(|key| key == "198.51.100.10"));
+        std::thread::sleep(Duration::from_millis(80));
+        module.store.prune();
+        module.stop();
+        let keys = bans_json_keys(&std::fs::read_to_string(&path).unwrap());
+        assert!(!keys.iter().any(|key| key == "198.51.100.10"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -52,6 +52,8 @@ name = "gately-banlist"
 version = "0.1.0"
 dependencies = [
  "gately-iplist",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

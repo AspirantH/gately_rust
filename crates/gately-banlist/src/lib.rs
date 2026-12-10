@@ -4,6 +4,7 @@
 //! 依赖 socket 的 `Listener` 包装延后到网络层迁移时实现。
 
 use gately_iplist::{unmap, Prefix};
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
@@ -47,14 +48,25 @@ impl fmt::Display for BanError {
 
 impl std::error::Error for BanError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Entry {
+    #[serde(default)]
     pub key: String,
     /// `None` 表示永久封禁。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_rfc3339_time"
+    )]
     pub until: Option<SystemTime>,
+    #[serde(default = "unix_epoch", with = "rfc3339_time")]
     pub created: SystemTime,
+    #[serde(default)]
     pub reason: String,
+    #[serde(default)]
     pub source: String,
+    #[serde(default)]
     pub count: i32,
 }
 
@@ -68,9 +80,11 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Offense {
     pub count: i32,
+    #[serde(with = "rfc3339_time")]
     pub last: SystemTime,
 }
 
@@ -80,6 +94,226 @@ impl Default for Offense {
             count: 0,
             last: UNIX_EPOCH,
         }
+    }
+}
+
+fn unix_epoch() -> SystemTime {
+    UNIX_EPOCH
+}
+
+fn split_system_time(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
+        Err(error) => {
+            let duration = error.duration();
+            let secs = duration.as_secs() as i64;
+            let nanos = duration.subsec_nanos();
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (-(secs + 1), 1_000_000_000 - nanos)
+            }
+        }
+    }
+}
+
+fn system_time_from_parts(secs: i64, nanos: u32) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, nanos)
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(nanos as u64)
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (
+        year + if month <= 2 { 1 } else { 0 },
+        month as u32,
+        day as u32,
+    )
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn format_rfc3339(time: SystemTime) -> Result<String, String> {
+    let (secs, nanos) = split_system_time(time);
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return Err(format!("时间超出 RFC3339 范围: {time:?}"));
+    }
+    let hour = seconds_of_day / 3600;
+    let minute = seconds_of_day % 3600 / 60;
+    let second = seconds_of_day % 60;
+    let mut out = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if nanos != 0 {
+        let fraction = format!("{nanos:09}");
+        out.push('.');
+        out.push_str(fraction.trim_end_matches('0'));
+    }
+    out.push('Z');
+    Ok(out)
+}
+
+fn parse_rfc3339(value: &str) -> Result<SystemTime, String> {
+    if is_go_zero_rfc3339(value) {
+        return Ok(UNIX_EPOCH);
+    }
+    let bytes = value.as_bytes();
+    let invalid = || format!("无效 RFC3339 时间: {value}");
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(invalid());
+    }
+    let digits = |range: std::ops::Range<usize>| -> Result<u32, String> {
+        value
+            .get(range)
+            .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|part| part.parse::<u32>().ok())
+            .ok_or_else(&invalid)
+    };
+    let year = i64::from(digits(0..4)?);
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(invalid());
+    }
+    let mut index = 19;
+    let mut nanos = 0u32;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+            index += 1;
+        }
+        if index == start {
+            return Err(invalid());
+        }
+        let fraction = &value[start..index];
+        let taken = fraction.len().min(9);
+        nanos = fraction[..taken].parse::<u32>().map_err(|_| invalid())?;
+        for _ in taken..9 {
+            nanos *= 10;
+        }
+    }
+    let offset = match bytes.get(index) {
+        Some(b'Z') => {
+            index += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            if index + 6 > bytes.len() || bytes[index + 3] != b':' {
+                return Err(invalid());
+            }
+            let hours = i64::from(digits(index + 1..index + 3)?);
+            let minutes = i64::from(digits(index + 4..index + 6)?);
+            index += 6;
+            let offset = hours * 3600 + minutes * 60;
+            if *sign == b'-' {
+                -offset
+            } else {
+                offset
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    if index != bytes.len() {
+        return Err(invalid());
+    }
+    let local = days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3600
+        + i64::from(minute) * 60
+        + i64::from(second);
+    Ok(system_time_from_parts(local - offset, nanos))
+}
+
+fn is_go_zero_rfc3339(value: &str) -> bool {
+    if !value.starts_with("0001-01-01T00:00:00") {
+        return false;
+    }
+    let mut rest = &value[19..];
+    if let Some(stripped) = rest.strip_prefix('.') {
+        let digits = stripped
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0 || !stripped[..digits].bytes().all(|byte| byte == b'0') {
+            return false;
+        }
+        rest = &stripped[digits..];
+    }
+    matches!(rest, "Z" | "+00:00" | "-00:00")
+}
+
+mod rfc3339_time {
+    use super::{format_rfc3339, parse_rfc3339, SystemTime};
+    use serde::{de, ser, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(time: &SystemTime, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format_rfc3339(*time).map_err(ser::Error::custom)?)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SystemTime, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        parse_rfc3339(&value).map_err(de::Error::custom)
+    }
+}
+
+mod optional_rfc3339_time {
+    use super::{is_go_zero_rfc3339, parse_rfc3339, rfc3339_time, SystemTime};
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        time: &Option<SystemTime>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match time {
+            Some(time) => rfc3339_time::serialize(time, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SystemTime>, D::Error> {
+        let Some(value) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        if is_go_zero_rfc3339(&value) {
+            return Ok(None);
+        }
+        parse_rfc3339(&value).map(Some).map_err(de::Error::custom)
     }
 }
 
@@ -1225,5 +1459,43 @@ mod tests {
         assert!(!is_single("10.0.0.0/8"));
         assert!(key_prefix("bad").is_none());
         let _ = Ipv6Addr::LOCALHOST;
+    }
+
+    #[test]
+    fn entry_json_matches_go_time_format() {
+        let created = UNIX_EPOCH + Duration::new(1_735_689_600, 123_456_000);
+        let entry = Entry {
+            key: "198.51.100.1".to_owned(),
+            until: Some(created + Duration::from_secs(60)),
+            created,
+            reason: "r".to_owned(),
+            source: SOURCE_TRAP.to_owned(),
+            count: 2,
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["created"], "2025-01-01T00:00:00.123456Z");
+        assert_eq!(value["until"], "2025-01-01T00:01:00.123456Z");
+        let decoded: Entry = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn entry_json_handles_permanent_and_offsets() {
+        let permanent: Entry = serde_json::from_str(
+            r#"{"key":"198.51.100.1","until":"0001-01-01T00:00:00Z","created":"2025-01-01T00:00:00Z","reason":"r","source":"manual","count":1}"#,
+        )
+        .unwrap();
+        assert!(permanent.until.is_none());
+        let value = serde_json::to_value(&permanent).unwrap();
+        assert!(value.get("until").is_none());
+
+        let offset: Entry = serde_json::from_str(
+            r#"{"key":"198.51.100.2","until":"2025-01-01T08:00:00+08:00","created":"2025-01-01T00:00:00Z","reason":"r","source":"trap","count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            offset.until,
+            Some(UNIX_EPOCH + Duration::from_secs(1_735_689_600))
+        );
     }
 }
