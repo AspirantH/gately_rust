@@ -1,0 +1,1188 @@
+//! Go 版 `internal/modules/guard` 的运行时规则层。
+//!
+//! 这里实现全局设置、白名单、规则计数与 Web/TLS 探测 handler 生命周期，封禁写入注入的
+//! `gately_banlist::Store`。防火墙同步、持久化、HTTP 路由、诱饵端口与扫描检测留给后续切片。
+
+use gately_banlist::{
+    default_store, key_for, key_prefix, prefixes_overlap, Options, Store, SOURCE_JAIL_PREFIX,
+};
+use gately_guardrules::{new_matcher, Jail, Matcher, SOURCE_EVENT, SOURCE_TLS, SOURCE_WEB};
+use gately_iplist::{unmap, Prefix};
+use gately_webprobe::{set_handler, set_tls_handler, Hit, TLSFail};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
+
+pub const ID: &str = "guard";
+
+pub const DEFAULT_BAN_SECONDS: i32 = 3600;
+pub const DEFAULT_MAX_BAN_SECONDS: i32 = 7 * 24 * 3600;
+pub const MAX_BAN_SECONDS: i32 = 365 * 24 * 3600;
+pub const DEFAULT_SCAN_THRESHOLD: i32 = 12;
+pub const DEFAULT_TRAP_PORTS: &str = "23,135,1433,1521,3389,5900,6379,11211";
+
+pub const AUTH_FAILED: &str = "auth.failed";
+pub const WAF_BLOCKED: &str = "waf.blocked";
+pub const KNOCK_FAILED: &str = "knock.failed";
+pub const FILE_AUTH_FAILED: &str = "fileauth.failed";
+pub const LOGIN_SUCCESSFUL: &str = "login.successful";
+
+const MAX_TRACKED: usize = 50_000;
+const CLIP_LIMIT: usize = 200;
+
+/// 闭区间端口范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub lo: u16,
+    pub hi: u16,
+}
+
+fn parse_port_ranges(value: &str) -> Result<Vec<PortRange>, String> {
+    let mut out = Vec::new();
+    for token in value
+        .split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+    {
+        let (lo, hi) = match token.split_once('-') {
+            Some((lo, hi)) => (lo, hi),
+            None => (token, token),
+        };
+        let lo: u16 = lo
+            .trim()
+            .parse()
+            .map_err(|_| format!("端口 {token:?} 无效"))?;
+        let hi: u16 = hi
+            .trim()
+            .parse()
+            .map_err(|_| format!("端口 {token:?} 无效"))?;
+        if lo == 0 || hi == 0 || lo > hi {
+            return Err(format!("端口 {token:?} 无效"));
+        }
+        out.push(PortRange { lo, hi });
+    }
+    out.sort_by_key(|range| range.lo);
+    let mut merged: Vec<PortRange> = Vec::new();
+    for range in out {
+        if let Some(last) = merged.last_mut() {
+            if u32::from(range.lo) <= u32::from(last.hi) + 1 {
+                last.hi = last.hi.max(range.hi);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    Ok(merged)
+}
+
+fn format_port_ranges(ranges: &[PortRange]) -> String {
+    ranges
+        .iter()
+        .map(|range| {
+            if range.lo == range.hi {
+                range.lo.to_string()
+            } else {
+                format!("{}-{}", range.lo, range.hi)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 诱饵端口设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrapSettings {
+    pub enable: bool,
+    pub ports: String,
+    /// `0` 沿用默认时长，`-1` 永久封禁。
+    pub ban_seconds: i32,
+}
+
+impl Default for TrapSettings {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            ports: DEFAULT_TRAP_PORTS.to_owned(),
+            ban_seconds: 0,
+        }
+    }
+}
+
+/// 端口扫描检测设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanSettings {
+    pub enable: bool,
+    pub threshold: i32,
+    pub exclude_ports: String,
+    /// `0` 沿用默认时长，`-1` 永久封禁。
+    pub ban_seconds: i32,
+    pub ipv6_strict: bool,
+}
+
+impl Default for ScanSettings {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            threshold: DEFAULT_SCAN_THRESHOLD,
+            exclude_ports: String::new(),
+            ban_seconds: 0,
+            ipv6_strict: false,
+        }
+    }
+}
+
+/// guard 模块全局设置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub firewall: bool,
+    pub ban_seconds: i32,
+    pub increment: bool,
+    pub max_ban_seconds: i32,
+    pub ignore_private: bool,
+    pub ignore_list: Vec<String>,
+    pub trap: TrapSettings,
+    pub scan: ScanSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            firewall: true,
+            ban_seconds: DEFAULT_BAN_SECONDS,
+            increment: true,
+            max_ban_seconds: DEFAULT_MAX_BAN_SECONDS,
+            ignore_private: true,
+            ignore_list: Vec::new(),
+            trap: TrapSettings::default(),
+            scan: ScanSettings::default(),
+        }
+    }
+}
+
+/// 把 IP 或 CIDR 规范化为网段，IPv4 映射形式按 IPv4 处理。
+fn parse_prefix(value: &str) -> Result<Prefix, String> {
+    let value = value.trim();
+    if let Ok(addr) = value.parse::<IpAddr>() {
+        return Ok(Prefix::from_addr(unmap(addr)));
+    }
+    let prefix = Prefix::parse(value).map_err(|_| "需为 IP 地址或 CIDR 网段".to_owned())?;
+    let addr = prefix.addr();
+    if let IpAddr::V6(v6) = addr {
+        let Some(mapped) = v6.to_ipv4_mapped() else {
+            return Ok(prefix.masked());
+        };
+        if prefix.bits() < 96 {
+            return Err("需为 IP 地址或 CIDR 网段".to_owned());
+        }
+        return Ok(Prefix::from_parts(IpAddr::V4(mapped), prefix.bits() - 96).masked());
+    }
+    Ok(prefix.masked())
+}
+
+fn private_prefixes() -> Vec<Prefix> {
+    [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ]
+    .iter()
+    .map(|value| Prefix::parse(value).expect("内置网段应可解析"))
+    .collect()
+}
+
+impl Settings {
+    /// 校验并规范化设置。
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.ban_seconds == 0 {
+            self.ban_seconds = DEFAULT_BAN_SECONDS;
+        }
+        if !(60..=MAX_BAN_SECONDS).contains(&self.ban_seconds) {
+            return Err("默认封禁时长应在 1 分钟到 365 天之间".to_owned());
+        }
+        if self.max_ban_seconds == 0 {
+            self.max_ban_seconds = DEFAULT_MAX_BAN_SECONDS;
+        }
+        if self.max_ban_seconds < self.ban_seconds || self.max_ban_seconds > MAX_BAN_SECONDS {
+            return Err("最长封禁时长应不小于默认时长，且不超过 365 天".to_owned());
+        }
+
+        let mut list = Vec::new();
+        for value in &self.ignore_list {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            parse_prefix(value).map_err(|err| format!("白名单 {value:?} 无效: {err}"))?;
+            list.push(value.to_owned());
+        }
+        self.ignore_list = list;
+
+        for seconds in [self.trap.ban_seconds, self.scan.ban_seconds] {
+            if seconds != 0 && seconds != -1 && !(60..=MAX_BAN_SECONDS).contains(&seconds) {
+                return Err("封禁时长应在 1 分钟到 365 天之间".to_owned());
+            }
+        }
+        let trap_ports =
+            parse_port_ranges(&self.trap.ports).map_err(|err| format!("诱饵端口: {err}"))?;
+        if self.trap.enable && trap_ports.is_empty() {
+            return Err("启用诱饵端口时至少填写一个端口".to_owned());
+        }
+        self.trap.ports = format_port_ranges(&trap_ports);
+        let excluded = parse_port_ranges(&self.scan.exclude_ports)
+            .map_err(|err| format!("排除端口: {err}"))?;
+        self.scan.exclude_ports = format_port_ranges(&excluded);
+        if self.scan.threshold == 0 {
+            self.scan.threshold = DEFAULT_SCAN_THRESHOLD;
+        }
+        if !(3..=1000).contains(&self.scan.threshold) {
+            return Err("扫描检测阈值应为每分钟 3~1000 次".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 返回一次自动封禁的参数：`seconds` 为 `0` 时沿用默认时长，负数表示永久。
+    pub fn ban_options(
+        &self,
+        seconds: i32,
+        reason: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Options {
+        let seconds = if seconds == 0 {
+            self.ban_seconds
+        } else {
+            seconds
+        };
+        let mut options = Options {
+            reason: reason.into(),
+            source: source.into(),
+            increment: self.increment,
+            max_duration: Duration::from_secs(self.max_ban_seconds.max(0) as u64),
+            ..Options::default()
+        };
+        if seconds < 0 {
+            options.permanent = true;
+        } else {
+            options.duration = Duration::from_secs(seconds as u64);
+        }
+        options
+    }
+
+    /// 编译白名单；`local` 是本机网卡所在的 IPv6 网段。
+    pub fn ignore_set(&self, local: &[Prefix]) -> IgnoreSet {
+        let mut prefixes = Vec::new();
+        if self.ignore_private {
+            prefixes.extend(private_prefixes());
+            prefixes.extend(local.iter().copied());
+        }
+        for value in &self.ignore_list {
+            if let Ok(prefix) = parse_prefix(value) {
+                prefixes.push(prefix);
+            }
+        }
+        IgnoreSet { prefixes }
+    }
+}
+
+/// 编译后的白名单。
+#[derive(Debug, Clone, Default)]
+pub struct IgnoreSet {
+    prefixes: Vec<Prefix>,
+}
+
+impl IgnoreSet {
+    /// 判断封禁网段是否与白名单重叠。
+    pub fn overlaps(&self, prefix: Prefix) -> bool {
+        let addr = prefix.addr();
+        if addr.is_loopback() || addr.is_unspecified() {
+            return true;
+        }
+        self.prefixes
+            .iter()
+            .any(|other| prefixes_overlap(*other, prefix))
+    }
+
+    /// 按封禁粒度判断地址是否在白名单中。
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        let key = key_for(addr);
+        key_prefix(&key).is_some_and(|prefix| self.overlaps(prefix))
+    }
+}
+
+/// 交给事件规则的最小事件表示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Event {
+    pub event_type: String,
+    pub message: String,
+    pub fields: HashMap<String, String>,
+}
+
+impl Event {
+    pub fn new(event_type: impl Into<String>, ip: impl Into<String>) -> Self {
+        let mut fields = HashMap::new();
+        fields.insert("ip".to_owned(), ip.into());
+        Self {
+            event_type: event_type.into(),
+            fields,
+            ..Self::default()
+        }
+    }
+}
+
+fn parse_addr(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    if let Ok(addr) = value.parse::<IpAddr>() {
+        return Some(unmap(addr));
+    }
+    value
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|peer| unmap(peer.ip()))
+}
+
+#[derive(Debug, Default)]
+struct AttemptState {
+    attempts: HashMap<String, Vec<Instant>>,
+    last_seen: Option<SystemTime>,
+}
+
+/// 一条规则的原子运行统计。
+#[derive(Debug)]
+pub struct JailStats {
+    matches: AtomicI64,
+    bans: AtomicI64,
+}
+
+impl Default for JailStats {
+    fn default() -> Self {
+        Self {
+            matches: AtomicI64::new(0),
+            bans: AtomicI64::new(0),
+        }
+    }
+}
+
+impl JailStats {
+    pub fn matches(&self) -> i64 {
+        self.matches.load(Ordering::Relaxed)
+    }
+
+    pub fn bans(&self) -> i64 {
+        self.bans.load(Ordering::Relaxed)
+    }
+}
+
+fn clip_text(value: &str, limit: usize) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_none() {
+        value.to_owned()
+    } else {
+        format!("{head}\u{2026}")
+    }
+}
+
+/// 一条运行中的规则。
+pub struct JailRunner {
+    jail: Jail,
+    matcher: Option<Matcher>,
+    active: bool,
+    error: Option<String>,
+    stats: Arc<JailStats>,
+    state: Mutex<AttemptState>,
+    store: Arc<Store>,
+    settings: Arc<RwLock<Settings>>,
+}
+
+impl JailRunner {
+    fn new(
+        jail: Jail,
+        store: Arc<Store>,
+        settings: Arc<RwLock<Settings>>,
+        compile: bool,
+        stats: Arc<JailStats>,
+    ) -> Self {
+        let (matcher, error) = if compile {
+            match new_matcher(&jail) {
+                Ok(matcher) => (Some(matcher), None),
+                Err(err) => (None, Some(err)),
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            active: matcher.is_some(),
+            jail,
+            matcher,
+            error,
+            stats,
+            state: Mutex::new(AttemptState::default()),
+            store,
+            settings,
+        }
+    }
+
+    /// 规则是否处于可计数状态。
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn stats(&self) -> &Arc<JailStats> {
+        &self.stats
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn last_seen(&self) -> Option<SystemTime> {
+        self.state.lock().unwrap().last_seen
+    }
+
+    pub fn is_web(&self) -> bool {
+        matches!(&self.matcher, Some(Matcher::Web(_)))
+    }
+
+    pub fn is_tls(&self) -> bool {
+        matches!(&self.matcher, Some(Matcher::Tls(_)))
+    }
+
+    pub fn matches_web(&self, hit: &Hit) -> bool {
+        matches!(&self.matcher, Some(Matcher::Web(matcher)) if matcher.matches(hit))
+    }
+
+    pub fn matches_tls(&self, fail: &TLSFail) -> bool {
+        matches!(&self.matcher, Some(Matcher::Tls(matcher)) if matcher.matches(fail))
+    }
+
+    pub fn matches_line(&self, line: &str) -> Option<IpAddr> {
+        match &self.matcher {
+            Some(Matcher::Log(matcher)) => matcher.match_line(line),
+            _ => None,
+        }
+    }
+
+    /// 记录一次命中；`line` 只在触发封禁时调用。
+    pub fn record(&self, addr: IpAddr, line: &dyn Fn() -> String) {
+        self.stats.matches.fetch_add(1, Ordering::Relaxed);
+        if self.store.ignored(addr) {
+            return;
+        }
+        let key = key_for(addr);
+        if self.store.get(&key).is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let window = Duration::from_secs(self.jail.find_time.max(0) as u64);
+        let mut state = self.state.lock().unwrap();
+        state.last_seen = Some(SystemTime::now());
+        let count = {
+            let attempts = state.attempts.entry(key.clone()).or_default();
+            let keep_from = attempts
+                .iter()
+                .position(|time| now.duration_since(*time) <= window)
+                .unwrap_or(attempts.len());
+            attempts.drain(0..keep_from);
+            attempts.push(now);
+            attempts.len()
+        };
+        if count < self.jail.max_retry.max(0) as usize {
+            if state.attempts.len() >= MAX_TRACKED {
+                Self::prune_locked(&mut state, now, window);
+            }
+            return;
+        }
+        state.attempts.remove(&key);
+        drop(state);
+        self.stats.bans.fetch_add(1, Ordering::Relaxed);
+
+        let reason = match self.jail.source.as_str() {
+            SOURCE_TLS => format!(
+                "{} 秒内 TLS 握手失败 {} 次，最近一次：{}",
+                self.jail.find_time,
+                count,
+                clip_text(&line(), CLIP_LIMIT)
+            ),
+            SOURCE_WEB => format!(
+                "{} 秒内路径探测 {} 次，最近一次：{}",
+                self.jail.find_time,
+                count,
+                clip_text(&line(), CLIP_LIMIT)
+            ),
+            _ => format!("{} 秒内失败 {} 次", self.jail.find_time, count),
+        };
+        self.ban(addr, &reason);
+    }
+
+    fn prune_locked(state: &mut AttemptState, now: Instant, window: Duration) {
+        state.attempts.retain(|_, attempts| {
+            attempts
+                .last()
+                .is_some_and(|last| now.duration_since(*last) <= window)
+        });
+        if state.attempts.len() >= MAX_TRACKED {
+            state.attempts.clear();
+        }
+    }
+
+    fn ban(&self, addr: IpAddr, reason: &str) {
+        let source = format!("{SOURCE_JAIL_PREFIX}{}", self.jail.key);
+        let options = self
+            .settings
+            .read()
+            .unwrap()
+            .ban_options(self.jail.ban_time, reason, source);
+        let _ = self.store.ban(&key_for(addr), options);
+    }
+}
+
+/// 带运行状态的规则。
+#[derive(Debug, Clone, Default)]
+pub struct JailView {
+    pub jail: Jail,
+    pub running: bool,
+    pub matches: i64,
+    pub bans: i64,
+    pub active: usize,
+    pub error: Option<String>,
+    pub last_seen: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct RunnerEntry {
+    jail: Jail,
+    runner: Arc<JailRunner>,
+}
+
+#[derive(Default)]
+struct State {
+    started: bool,
+    config: Vec<Jail>,
+    runners: HashMap<String, RunnerEntry>,
+}
+
+/// guard 规则运行时。可克隆实例共享同一状态与封禁表。
+#[derive(Clone)]
+pub struct Module {
+    store: Arc<Store>,
+    settings: Arc<RwLock<Settings>>,
+    local: Arc<RwLock<Vec<Prefix>>>,
+    state: Arc<Mutex<State>>,
+    web_jails: Arc<RwLock<Vec<Arc<JailRunner>>>>,
+    tls_jails: Arc<RwLock<Vec<Arc<JailRunner>>>>,
+}
+
+impl Module {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            settings: Arc::new(RwLock::new(Settings::default())),
+            local: Arc::new(RwLock::new(Vec::new())),
+            state: Arc::new(Mutex::new(State::default())),
+            web_jails: Arc::new(RwLock::new(Vec::new())),
+            tls_jails: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    pub fn with_default_store() -> Self {
+        Self::new(default_store())
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+
+    pub fn set_settings(&self, settings: Settings) {
+        *self.settings.write().unwrap() = settings;
+        if self.is_started() {
+            self.apply_ignore();
+        }
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.state.lock().unwrap().started
+    }
+
+    /// 启动模块：安装白名单、重建规则并注册 Web handler。
+    pub fn start(&self) {
+        let module = self.clone();
+        let store = Arc::clone(&self.store);
+        let settings = Arc::clone(&self.settings);
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.started {
+                return;
+            }
+            state.started = true;
+            let local = self.local.read().unwrap().clone();
+            let ignore = self.settings.read().unwrap().ignore_set(&local);
+            self.store
+                .set_ignore(Some(Arc::new(move |prefix| ignore.overlaps(prefix))));
+            for jail in state.config.clone() {
+                let compile = jail.enable;
+                state.runners.insert(
+                    jail.key.clone(),
+                    RunnerEntry {
+                        jail: jail.clone(),
+                        runner: Arc::new(JailRunner::new(
+                            jail,
+                            Arc::clone(&store),
+                            Arc::clone(&settings),
+                            compile,
+                            Arc::new(JailStats::default()),
+                        )),
+                    },
+                );
+            }
+        }
+        self.refresh_snapshots();
+        set_handler(Some(Arc::new(move |hit| module.on_web_hit(hit))));
+    }
+
+    /// 停止模块：清空运行中的规则并注销两个 handler。
+    pub fn stop(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.started {
+                return;
+            }
+            state.started = false;
+            state.runners.clear();
+        }
+        set_handler(None);
+        set_tls_handler(None);
+        self.store.set_ignore(None);
+        *self.web_jails.write().unwrap() = Vec::new();
+        *self.tls_jails.write().unwrap() = Vec::new();
+    }
+
+    /// 新增或更新规则；已存在 key 时保留统计。
+    pub fn upsert_jail(&self, jail: Jail) {
+        let store = Arc::clone(&self.store);
+        let settings = Arc::clone(&self.settings);
+        let mut state = self.state.lock().unwrap();
+        let stats = state
+            .runners
+            .get(&jail.key)
+            .map(|entry| Arc::clone(entry.runner.stats()))
+            .unwrap_or_default();
+        if let Some(old) = state.config.iter_mut().find(|old| old.key == jail.key) {
+            *old = jail.clone();
+        } else {
+            state.config.push(jail.clone());
+        }
+        let compile = state.started && jail.enable;
+        state.runners.insert(
+            jail.key.clone(),
+            RunnerEntry {
+                jail: jail.clone(),
+                runner: Arc::new(JailRunner::new(jail, store, settings, compile, stats)),
+            },
+        );
+        drop(state);
+        self.refresh_snapshots();
+    }
+
+    /// 删除规则；已产生的封禁保留到期满。
+    pub fn remove_jail(&self, key: &str) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.config.retain(|jail| jail.key != key);
+            state.runners.remove(key);
+        }
+        self.refresh_snapshots();
+    }
+
+    pub fn web_jail_count(&self) -> usize {
+        self.web_jails.read().unwrap().len()
+    }
+
+    pub fn tls_jail_count(&self) -> usize {
+        self.tls_jails.read().unwrap().len()
+    }
+
+    pub fn jail_views(&self) -> Vec<JailView> {
+        let config = self.state.lock().unwrap().config.clone();
+        config.iter().map(|jail| self.jail_view(jail)).collect()
+    }
+
+    pub fn jail_view(&self, jail: &Jail) -> JailView {
+        let entry = self.state.lock().unwrap().runners.get(&jail.key).cloned();
+        let source = format!("{SOURCE_JAIL_PREFIX}{}", jail.key);
+        let active = self
+            .store
+            .list()
+            .iter()
+            .filter(|ban| ban.source == source)
+            .count();
+        let Some(entry) = entry else {
+            return JailView {
+                jail: jail.clone(),
+                active,
+                ..JailView::default()
+            };
+        };
+        JailView {
+            jail: entry.jail,
+            running: entry.runner.active(),
+            matches: entry.runner.stats().matches(),
+            bans: entry.runner.stats().bans(),
+            active,
+            error: entry.runner.error().map(str::to_owned),
+            last_seen: entry.runner.last_seen(),
+        }
+    }
+
+    /// 按当前设置重新安装白名单。
+    pub fn apply_ignore(&self) {
+        if !self.is_started() {
+            return;
+        }
+        let local = self.local.read().unwrap().clone();
+        let ignore = self.settings.read().unwrap().ignore_set(&local);
+        self.store
+            .set_ignore(Some(Arc::new(move |prefix| ignore.overlaps(prefix))));
+    }
+
+    fn refresh_snapshots(&self) {
+        let mut web = Vec::new();
+        let mut tls = Vec::new();
+        let started = {
+            let state = self.state.lock().unwrap();
+            if state.started {
+                for jail in &state.config {
+                    let Some(entry) = state.runners.get(&jail.key) else {
+                        continue;
+                    };
+                    if !jail.enable || !entry.runner.active() {
+                        continue;
+                    }
+                    if entry.runner.is_web() {
+                        web.push(Arc::clone(&entry.runner));
+                    }
+                    if entry.runner.is_tls() {
+                        tls.push(Arc::clone(&entry.runner));
+                    }
+                }
+            }
+            state.started
+        };
+        *self.web_jails.write().unwrap() = web;
+        *self.tls_jails.write().unwrap() = tls.clone();
+        if started && !tls.is_empty() {
+            let module = self.clone();
+            set_tls_handler(Some(Arc::new(move |fail| module.on_tls_fail(fail))));
+        } else {
+            set_tls_handler(None);
+        }
+    }
+
+    /// 处理内部事件中的来源地址。
+    pub fn on_event(&self, event: Event) {
+        let Some(ip) = event.fields.get("ip").and_then(|value| parse_addr(value)) else {
+            return;
+        };
+        if event.event_type == LOGIN_SUCCESSFUL {
+            return;
+        }
+        let runners: Vec<Arc<JailRunner>> = {
+            let state = self.state.lock().unwrap();
+            state
+                .config
+                .iter()
+                .filter(|jail| jail.source == SOURCE_EVENT && jail.target == event.event_type)
+                .filter_map(|jail| state.runners.get(&jail.key))
+                .filter(|entry| entry.runner.active())
+                .map(|entry| Arc::clone(&entry.runner))
+                .collect()
+        };
+        let line = || event.message.clone();
+        for runner in runners {
+            runner.record(ip, &line);
+        }
+    }
+
+    /// 处理一次 Web 请求结果。
+    pub fn on_web_hit(&self, hit: Hit) {
+        let runners = self.web_jails.read().unwrap().clone();
+        let Some(addr) = hit.addr else {
+            return;
+        };
+        let addr = unmap(addr);
+        let line = || {
+            format!(
+                "{} {:?} {}",
+                hit.method,
+                format!("{}{}", hit.host, hit.path),
+                hit.status
+            )
+        };
+        for runner in runners {
+            if runner.matches_web(&hit) {
+                runner.record(addr, &line);
+            }
+        }
+    }
+
+    /// 处理一次 TLS 握手失败。
+    pub fn on_tls_fail(&self, fail: TLSFail) {
+        let runners = self.tls_jails.read().unwrap().clone();
+        let Some(addr) = fail.addr else {
+            return;
+        };
+        let addr = unmap(addr);
+        let line = || format!("{} {:?}", fail.kind, fail.reason);
+        for runner in runners {
+            if runner.matches_tls(&fail) {
+                runner.record(addr, &line);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gately_webprobe::{
+        report, report_tls, tls_enabled, TLS_ALERT, TLS_EOF, TLS_NO_CERT, TLS_PROTOCOL, TLS_RESET,
+    };
+    use std::sync::MutexGuard;
+
+    fn addr(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    fn test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    struct ResetHandlers;
+
+    impl Drop for ResetHandlers {
+        fn drop(&mut self) {
+            set_handler(None);
+            set_tls_handler(None);
+        }
+    }
+
+    #[test]
+    fn parse_port_ranges_normalize() {
+        let ranges = parse_port_ranges("3389, 23，5900-5902\n5901-5905 24").unwrap();
+        assert_eq!(format_port_ranges(&ranges), "23-24,3389,5900-5905");
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| usize::from(range.hi) - usize::from(range.lo) + 1)
+                .sum::<usize>(),
+            9
+        );
+        for bad in ["0", "70000", "10-5", "a", "1-"] {
+            assert!(parse_port_ranges(bad).is_err(), "{bad} 应校验失败");
+        }
+    }
+
+    #[test]
+    fn settings_validate() {
+        let mut settings = Settings::default();
+        settings.validate().unwrap();
+        assert_eq!(settings.trap.ports, DEFAULT_TRAP_PORTS);
+        settings.ignore_list = vec![
+            " 203.0.113.0/24 ".to_owned(),
+            String::new(),
+            "2001:db8::1".to_owned(),
+        ];
+        settings.trap.ports = "3389 23".to_owned();
+        settings.validate().unwrap();
+        assert_eq!(settings.ignore_list, vec!["203.0.113.0/24", "2001:db8::1"]);
+        assert_eq!(settings.trap.ports, "23,3389");
+
+        let local = [Prefix::parse("2001:db8:aa:bb::/64").unwrap()];
+        let ignore = settings.ignore_set(&local);
+        for (value, want) in [
+            ("192.168.1.1", true),
+            ("100.100.1.1", true),
+            ("203.0.113.9", true),
+            ("2001:db8::1", true),
+            ("2001:db8::77", true),
+            ("2001:db8:0:1::1", false),
+            ("2001:db8:aa:bb::9", true),
+            ("8.8.8.8", false),
+            ("127.0.0.1", true),
+        ] {
+            assert_eq!(ignore.contains(addr(value)), want, "白名单判断 {value}");
+        }
+
+        for seconds in [-1, 0, 60, MAX_BAN_SECONDS] {
+            let mut ok = Settings::default();
+            ok.trap.ban_seconds = seconds;
+            ok.scan.ban_seconds = seconds;
+            assert!(ok.validate().is_ok(), "封禁时长 {seconds} 应合法");
+        }
+        for seconds in [-2, 59, MAX_BAN_SECONDS + 1] {
+            let mut bad = Settings::default();
+            bad.trap.ban_seconds = seconds;
+            assert!(bad.validate().is_err(), "诱饵封禁时长 {seconds} 应报错");
+            let mut bad = Settings::default();
+            bad.scan.ban_seconds = seconds;
+            assert!(bad.validate().is_err(), "扫描封禁时长 {seconds} 应报错");
+        }
+
+        let mut bad = Settings {
+            ignore_list: vec!["x".to_owned()],
+            ..Settings::default()
+        };
+        assert!(bad.validate().is_err());
+        let mut bad = Settings {
+            max_ban_seconds: 100,
+            ..Settings::default()
+        };
+        assert!(bad.validate().is_err());
+        let mut bad = Settings {
+            trap: TrapSettings {
+                enable: true,
+                ports: String::new(),
+                ..TrapSettings::default()
+            },
+            ..Settings::default()
+        };
+        assert!(bad.validate().is_err());
+
+        let permanent = settings.ban_options(-1, "reason", "source");
+        assert!(permanent.permanent);
+        assert_eq!(permanent.reason, "reason");
+        let default = settings.ban_options(0, "reason", "source");
+        assert_eq!(
+            default.duration,
+            Duration::from_secs(settings.ban_seconds as u64)
+        );
+        assert!(default.increment);
+        assert_eq!(
+            default.max_duration,
+            Duration::from_secs(settings.max_ban_seconds as u64)
+        );
+    }
+
+    #[test]
+    fn event_jail_bans() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let store = Arc::new(Store::new());
+        let module = Module::new(Arc::clone(&store));
+        module.start();
+
+        let mut jail = Jail {
+            key: "j1".to_owned(),
+            name: "admin".to_owned(),
+            enable: true,
+            source: SOURCE_EVENT.to_owned(),
+            target: AUTH_FAILED.to_owned(),
+            max_retry: 3,
+            find_time: 60,
+            ..Jail::default()
+        };
+        jail.validate().unwrap();
+        module.upsert_jail(jail.clone());
+
+        let event = |kind: &str, ip: &str| module.on_event(Event::new(kind, ip));
+        for _ in 0..5 {
+            event(AUTH_FAILED, "192.168.1.9");
+        }
+        event(AUTH_FAILED, "203.0.113.7:5555");
+        event(AUTH_FAILED, "203.0.113.7");
+        assert!(!store.banned(addr("203.0.113.7")));
+        event(AUTH_FAILED, "203.0.113.7");
+
+        let ban = store.get("203.0.113.7").unwrap();
+        assert_eq!(ban.source, format!("{SOURCE_JAIL_PREFIX}j1"));
+        assert!(!ban.permanent());
+        assert!(!store.banned(addr("192.168.1.9")));
+        for _ in 0..5 {
+            event(WAF_BLOCKED, "198.51.100.1:443");
+        }
+        assert!(!store.banned(addr("198.51.100.1")));
+
+        let view = module.jail_view(&jail);
+        assert_eq!(view.matches, 8);
+        assert_eq!(view.bans, 1);
+        assert_eq!(view.active, 1);
+        assert!(view.running);
+        module.stop();
+    }
+
+    #[test]
+    fn web_jail_bans() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let store = Arc::new(Store::new());
+        let module = Module::new(Arc::clone(&store));
+        module.start();
+
+        let mut jail = Jail {
+            key: "w1".to_owned(),
+            name: "probe".to_owned(),
+            enable: true,
+            source: SOURCE_WEB.to_owned(),
+            target: "l1".to_owned(),
+            filter: "/x/*".to_owned(),
+            max_retry: 3,
+            find_time: 60,
+            ..Jail::default()
+        };
+        jail.validate().unwrap();
+        module.upsert_jail(jail.clone());
+
+        let hit = |ip: &str, listener: &str, path: &str, status: i32| {
+            report(Hit {
+                addr: Some(addr(ip)),
+                listener: listener.to_owned(),
+                method: "GET".to_owned(),
+                host: "a.example.com".to_owned(),
+                path: path.to_owned(),
+                status,
+                ..Hit::default()
+            });
+        };
+        for _ in 0..5 {
+            hit("203.0.113.9", "l2", "/x/1", 404);
+            hit("203.0.113.9", "l1", "/y", 404);
+            hit("203.0.113.9", "l1", "/x/1", 200);
+        }
+        assert!(!store.banned(addr("203.0.113.9")));
+        hit("203.0.113.9", "l1", "/x/1", 404);
+        hit("203.0.113.9", "l1", "/x/2", 444);
+        assert!(!store.banned(addr("203.0.113.9")));
+        hit("::ffff:203.0.113.9", "l1", "/x/3", 404);
+        let ban = store.get("203.0.113.9").unwrap();
+        assert_eq!(ban.source, format!("{SOURCE_JAIL_PREFIX}w1"));
+        assert!(ban.reason.contains("/x/3"));
+
+        for _ in 0..5 {
+            hit("192.168.1.5", "l1", "/x/1", 404);
+        }
+        assert!(!store.banned(addr("192.168.1.5")));
+
+        jail.enable = false;
+        module.upsert_jail(jail);
+        for _ in 0..5 {
+            hit("198.51.100.3", "l1", "/x/1", 404);
+        }
+        assert!(!store.banned(addr("198.51.100.3")));
+        module.remove_jail("w1");
+        assert_eq!(module.web_jail_count(), 0);
+
+        let mut decoy = Jail {
+            key: "w2".to_owned(),
+            name: "decoy".to_owned(),
+            enable: true,
+            source: SOURCE_WEB.to_owned(),
+            filter: "*/.env".to_owned(),
+            max_retry: 1,
+            find_time: 60,
+            any_status: true,
+            ..Jail::default()
+        };
+        decoy.validate().unwrap();
+        module.upsert_jail(decoy);
+        hit("198.51.100.4", "any", "//.env", 200);
+        assert!(store.banned(addr("198.51.100.4")));
+
+        module.stop();
+        hit("198.51.100.5", "any", "/.env", 200);
+        assert!(!store.banned(addr("198.51.100.5")));
+        assert_eq!(module.web_jail_count(), 0);
+    }
+
+    #[test]
+    fn tls_jail_bans() {
+        let _guard = test_lock();
+        let _reset = ResetHandlers;
+        let store = Arc::new(Store::new());
+        let module = Module::new(Arc::clone(&store));
+        module.start();
+        assert!(!tls_enabled());
+
+        let mut jail = Jail {
+            key: "t1".to_owned(),
+            name: "tls".to_owned(),
+            enable: true,
+            source: SOURCE_TLS.to_owned(),
+            target: "l1".to_owned(),
+            filter: "eof\nreset".to_owned(),
+            max_retry: 3,
+            find_time: 60,
+            ..Jail::default()
+        };
+        jail.validate().unwrap();
+        module.upsert_jail(jail.clone());
+        assert!(tls_enabled());
+
+        let fail = |ip: &str, listener: &str, kind: &'static str| {
+            report_tls(TLSFail {
+                addr: Some(addr(ip)),
+                listener: listener.to_owned(),
+                kind,
+                reason: format!("reason {kind}"),
+            });
+        };
+        for _ in 0..6 {
+            fail("203.0.113.20", "l2", TLS_EOF);
+            fail("203.0.113.20", "l1", TLS_PROTOCOL);
+            fail("203.0.113.20", "l1", TLS_ALERT);
+        }
+        assert!(!store.banned(addr("203.0.113.20")));
+        fail("203.0.113.20", "l1", TLS_EOF);
+        fail("::ffff:203.0.113.20", "l1", TLS_RESET);
+        assert!(!store.banned(addr("203.0.113.20")));
+        fail("203.0.113.20", "l1", TLS_EOF);
+        let ban = store.get("203.0.113.20").unwrap();
+        assert_eq!(ban.source, format!("{SOURCE_JAIL_PREFIX}t1"));
+        assert!(ban.reason.contains("TLS 握手失败"));
+
+        for _ in 0..5 {
+            fail("192.168.1.9", "l1", TLS_EOF);
+        }
+        assert!(!store.banned(addr("192.168.1.9")));
+
+        let mut nocert = Jail {
+            key: "t2".to_owned(),
+            name: "tls2".to_owned(),
+            enable: true,
+            source: SOURCE_TLS.to_owned(),
+            filter: "nocert".to_owned(),
+            max_retry: 1,
+            find_time: 60,
+            ..Jail::default()
+        };
+        nocert.validate().unwrap();
+        module.upsert_jail(nocert);
+        report_tls(TLSFail {
+            addr: Some(addr("198.51.100.8")),
+            kind: TLS_NO_CERT,
+            reason: "x\nfake".to_owned(),
+            ..TLSFail::default()
+        });
+        let ban = store.get("198.51.100.8").unwrap();
+        assert!(!ban.reason.contains('\n'));
+
+        jail.enable = false;
+        module.upsert_jail(jail);
+        for _ in 0..5 {
+            fail("198.51.100.3", "l1", TLS_EOF);
+        }
+        assert!(!store.banned(addr("198.51.100.3")));
+        module.remove_jail("t1");
+        module.remove_jail("t2");
+        assert_eq!(module.tls_jail_count(), 0);
+        assert!(!tls_enabled());
+
+        module.stop();
+        assert!(!tls_enabled());
+    }
+}

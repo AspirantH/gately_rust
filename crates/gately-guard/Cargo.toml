@@ -1,0 +1,11 @@
+[package]
+name = "gately-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-banlist = { path = "../gately-banlist" }
+gately-guardrules = { path = "../gately-guardrules" }
+gately-iplist = { path = "../gately-iplist" }
+gately-webprobe = { path = "../gately-webprobe" }

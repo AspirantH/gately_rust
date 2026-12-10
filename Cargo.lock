@@ -100,6 +100,16 @@ name = "gately-geoip"
 version = "0.1.0"
 
 [[package]]
+name = "gately-guard"
+version = "0.1.0"
+dependencies = [
+ "gately-banlist",
+ "gately-guardrules",
+ "gately-iplist",
+ "gately-webprobe",
+]
+
+[[package]]
 name = "gately-guardrules"
 version = "0.1.0"
 dependencies = [

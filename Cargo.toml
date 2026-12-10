@@ -21,6 +21,7 @@ members = [
     "crates/gately-webprobe",
     "crates/gately-tlsfail",
     "crates/gately-guardrules",
+    "crates/gately-guard",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
