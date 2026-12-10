@@ -32,6 +32,7 @@ pub const IPT_LEGACY_JUMP: (&str, &str) = ("INPUT", "GATELY_IN");
 pub const IPT_LEGACY_SETS: [&str; 3] = ["trap", "scan", "port"];
 pub const IPT_JUMPS: [(&str, &str); 1] = [("PREROUTING", IPT_PRE)];
 pub const IPT_NAT_JUMP: (&str, &str) = ("PREROUTING", IPT_NAT);
+pub const IPT_CANDIDATES: [&str; 4] = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 /// 一个地址族使用的 iptables 命令；`wait` 表示 restore 支持 `-w`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
