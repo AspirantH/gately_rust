@@ -39,6 +39,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-banlist"
+version = "0.1.0"
+dependencies = [
+ "gately-iplist",
+]
+
+[[package]]
 name = "gately-binstall"
 version = "0.1.0"
 
