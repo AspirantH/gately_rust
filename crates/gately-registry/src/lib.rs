@@ -10,6 +10,8 @@ use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 use gately_nettools::Module as NettoolsModule;
 #[cfg(not(feature = "no_notify"))]
 use gately_notify::Module as NotifyModule;
+#[cfg(not(feature = "no_webterminal"))]
+use gately_webterminal::Module as WebTerminalModule;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -201,7 +203,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_wol"))]
     parts.push(part!("wol"));
     #[cfg(not(feature = "no_webterminal"))]
-    parts.push(part!("webterminal"));
+    parts.push(Part::new("webterminal", webterminal_module));
     #[cfg(not(feature = "no_cron"))]
     parts.push(Part::new("cron", cron_module));
     #[cfg(not(feature = "no_docker"))]
@@ -361,6 +363,11 @@ fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
     Box::new(PlaceholderModule::new(id, wiring.config_dir.clone()))
 }
 
+#[cfg(not(feature = "no_webterminal"))]
+fn webterminal_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(WebTerminalModule::new())
+}
+
 #[cfg(not(feature = "no_cron"))]
 fn cron_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(CronModule::new())
@@ -431,6 +438,31 @@ mod tests {
         #[cfg(feature = "no_waf")]
         assert!(registry.absent().iter().any(|info| info.id == "waf"));
         assert!(is_built("portforward"));
+    }
+
+    #[cfg(not(feature = "no_webterminal"))]
+    #[test]
+    fn webterminal_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "webterminal")
+            .expect("webterminal 应已注册");
+        assert_eq!(module.title(), "Web 终端");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 60);
+        for route in [
+            gately_module::Route::new("GET", "connections"),
+            gately_module::Route::new("GET", "connections/{key}/secrets"),
+            gately_module::Route::new("POST", "connections/test"),
+            gately_module::Route::new("GET", "credentials/{key}/secrets"),
+            gately_module::Route::new("GET", "sessions"),
+            gately_module::Route::new("POST", "security/verify2fa"),
+            gately_module::Route::new("GET", "sftp/{key}/preview-archive"),
+            gately_module::Route::new("DELETE", "splitlayout"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
     }
 
     #[cfg(not(feature = "no_nettools"))]

@@ -123,4 +123,12 @@ dependencies = [
  "gately-module",
  "gately-nettools",
  "gately-notify",
+ "gately-webterminal",
+]
+
+[[package]]
+name = "gately-webterminal"
+version = "0.1.0"
+dependencies = [
+ "gately-module",
 ]

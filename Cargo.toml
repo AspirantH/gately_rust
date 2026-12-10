@@ -19,6 +19,7 @@ members = [
     "crates/gately-cron",
     "crates/gately-notify",
     "crates/gately-nettools",
+    "crates/gately-webterminal",
     "crates/gately-registry",
     "crates/gately-app",
 ]
