@@ -103,6 +103,7 @@ version = "0.1.0"
 name = "gately-guardrules"
 version = "0.1.0"
 dependencies = [
+ "gately-iplist",
  "gately-webprobe",
  "regex",
 ]
