@@ -4,19 +4,29 @@
 //! 便于用假命令与假文件系统验证探测行为。
 
 use crate::firewall::{
-    classify, kernel_unsupported, REASON_ERROR, REASON_MISSING, REASON_OS, REASON_PERMISSION,
-    REASON_UNSUPPORTED,
+    add_counts, classify, kernel_unsupported, Counts, REASON_ERROR, REASON_MISSING, REASON_OS,
+    REASON_PERMISSION, REASON_UNSUPPORTED,
 };
-use crate::iptables::{IptFamily, IPT_CANDIDATES};
+use crate::iptables::{
+    create_sets, ipt_counters, ipt_element, ipt_nat_rules, ipt_rules, ipt_set, missing_own_chains,
+    parse_save, plan_jump_fixes, plan_nat_jump_fix, render_restore, IptFamily, IptPlan, JumpFix,
+    JumpInsert, IPT_CANDIDATES, IPT_CHAINS, IPT_DENY, IPT_JUMPS, IPT_LEGACY_CHAINS,
+    IPT_LEGACY_JUMP, IPT_LEGACY_SETS, IPT_MAX_ELEM, IPT_NAT_CHAINS, IPT_NAT_JUMP,
+};
+use gately_banlist::{key_prefix, Entry};
+use gately_iplist::Prefix;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const NFT_CANDIDATES: [&str; 3] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"];
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -236,12 +246,17 @@ pub fn probe_kernel(runner: &dyn CommandRunner, nft: &str) -> &'static str {
     }
 }
 
+/// 已写入 ipset 的来源及其解封/内核到期时间。
+pub type IptMembers = HashMap<String, SystemTime>;
+
 /// iptables（legacy）+ ipset 后端的命令与版本信息。
 #[derive(Debug, Clone, Default)]
 pub struct IptBackend {
     pub families: Vec<IptFamily>,
     pub ipset: String,
     pub version: String,
+    /// 最近一次 nat 重定向写入失败的原因；为空表示正常或未启用。
+    pub redir_err: Option<RunError>,
 }
 
 impl IptBackend {
@@ -253,6 +268,503 @@ impl IptBackend {
     pub fn drop_unusable_v6(&mut self, runner: &dyn CommandRunner) {
         self.families
             .retain(|family| !family.v6 || runner.run("", &family.save, &["-t", "mangle"]).is_ok());
+    }
+
+    /// 需要清理或重建的 ipset 集合名，包含旧版本留下的集合。
+    pub fn set_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for family in &self.families {
+            for kind in ["ban", "sus"].into_iter().chain(IPT_LEGACY_SETS) {
+                names.push(ipt_set(kind, family.v6));
+            }
+        }
+        names
+    }
+
+    fn chain_list(chains: &[&str]) -> Vec<String> {
+        chains.iter().map(|chain| (*chain).to_owned()).collect()
+    }
+
+    /// 用 restore 重写各地址族 mangle 表中声明的链。
+    pub fn restore_chains(
+        &self,
+        runner: &dyn CommandRunner,
+        plan: &IptPlan,
+        chains: &[&str],
+    ) -> Result<(), RunError> {
+        let chains = Self::chain_list(chains);
+        for family in &self.families {
+            let rules = ipt_rules(family.v6, &plan.deny);
+            let text = render_restore("mangle", &chains, &rules);
+            runner.run(&text, &family.restore, &family.restore_args())?;
+        }
+        Ok(())
+    }
+
+    /// 用 restore 重写各地址族 nat 表中的自有链。
+    pub fn restore_nat(
+        &self,
+        runner: &dyn CommandRunner,
+        settings: &crate::Settings,
+        plan: &IptPlan,
+    ) -> Result<(), RunError> {
+        let chains = Self::chain_list(&IPT_NAT_CHAINS);
+        for family in &self.families {
+            let rules = ipt_nat_rules(
+                settings,
+                family.v6,
+                &plan.allow,
+                &plan.open,
+                &plan.trap,
+                plan.redir,
+            );
+            let text = render_restore("nat", &chains, &rules);
+            runner.run(&text, &family.restore, &family.restore_args())?;
+        }
+        Ok(())
+    }
+
+    /// 读取各地址族指定表的 iptables-save 输出（带计数）。
+    pub fn save_table(
+        &self,
+        runner: &dyn CommandRunner,
+        table: &str,
+    ) -> Result<HashMap<bool, String>, RunError> {
+        let mut saved = HashMap::new();
+        for family in &self.families {
+            saved.insert(
+                family.v6,
+                runner.run("", &family.save, &["-c", "-t", table])?,
+            );
+        }
+        Ok(saved)
+    }
+
+    pub fn apply_ipset(
+        &self,
+        runner: &dyn CommandRunner,
+        statements: &[String],
+    ) -> Result<(), RunError> {
+        if statements.is_empty() {
+            return Ok(());
+        }
+        let text = format!("{}\n", statements.join("\n"));
+        runner.run(&text, &self.ipset, &["restore", "-exist"])?;
+        Ok(())
+    }
+
+    pub fn write_deny(&self, runner: &dyn CommandRunner, deny: &[Prefix]) -> Result<(), RunError> {
+        let plan = IptPlan {
+            deny: deny.to_vec(),
+            ..IptPlan::default()
+        };
+        self.restore_chains(runner, &plan, &[IPT_DENY])
+    }
+
+    fn run_jump_fix(
+        &self,
+        runner: &dyn CommandRunner,
+        family: &IptFamily,
+        fix: &JumpFix,
+    ) -> Result<(), RunError> {
+        for _ in 0..fix.delete_count {
+            runner.run(
+                "",
+                &family.bin,
+                &["-w", "-t", fix.table, "-D", &fix.builtin, "-j", &fix.own],
+            )?;
+        }
+        match fix.insert {
+            JumpInsert::First => {
+                runner.run(
+                    "",
+                    &family.bin,
+                    &[
+                        "-w",
+                        "-t",
+                        fix.table,
+                        "-I",
+                        &fix.builtin,
+                        "1",
+                        "-j",
+                        &fix.own,
+                    ],
+                )?;
+            }
+            JumpInsert::Append => {
+                runner.run(
+                    "",
+                    &family.bin,
+                    &["-w", "-t", fix.table, "-A", &fix.builtin, "-j", &fix.own],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_jumps_from(
+        &self,
+        runner: &dyn CommandRunner,
+        saved: &HashMap<bool, String>,
+    ) -> Result<Vec<String>, RunError> {
+        let mut fixed = Vec::new();
+        for family in &self.families {
+            let text = saved.get(&family.v6).map(String::as_str).unwrap_or("");
+            let (_, lines) = parse_save(text);
+            for fix in plan_jump_fixes(&lines) {
+                if fix.table != "mangle" {
+                    continue;
+                }
+                let builtin = fix.builtin.clone();
+                self.run_jump_fix(runner, family, &fix)?;
+                if fix.report {
+                    fixed.push(builtin);
+                }
+            }
+        }
+        Ok(fixed)
+    }
+
+    pub fn ensure_jumps(&self, runner: &dyn CommandRunner) -> Result<Vec<String>, RunError> {
+        let saved = self.save_table(runner, "mangle")?;
+        self.ensure_jumps_from(runner, &saved)
+    }
+
+    fn fix_nat_jump_from(
+        &self,
+        runner: &dyn CommandRunner,
+        saved: &HashMap<bool, String>,
+    ) -> Result<(), RunError> {
+        for family in &self.families {
+            let text = saved.get(&family.v6).map(String::as_str).unwrap_or("");
+            let (_, lines) = parse_save(text);
+            if let Some(fix) = plan_nat_jump_fix(&lines) {
+                self.run_jump_fix(runner, family, &fix)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fix_nat_jump(&self, runner: &dyn CommandRunner) -> Result<(), RunError> {
+        let saved = self.save_table(runner, "nat")?;
+        self.fix_nat_jump_from(runner, &saved)
+    }
+
+    /// 重写 nat 链并确保 PREROUTING 中有跳转。
+    pub fn write_nat(
+        &self,
+        runner: &dyn CommandRunner,
+        settings: &crate::Settings,
+        plan: &IptPlan,
+    ) -> Result<(), RunError> {
+        self.restore_nat(runner, settings, plan)?;
+        self.fix_nat_jump(runner)
+    }
+
+    /// 尽力删除 nat 表的跳转与自有链；表不存在或链不存在都忽略。
+    pub fn remove_nat(&self, runner: &dyn CommandRunner) -> Vec<RunError> {
+        let saved = match self.save_table(runner, "nat") {
+            Ok(saved) => saved,
+            Err(err) => return vec![err],
+        };
+        let mut errors = Vec::new();
+        let jump = format!("-j {}", IPT_NAT_JUMP.1);
+        for family in &self.families {
+            let Some(out) = saved.get(&family.v6) else {
+                continue;
+            };
+            let (chains, lines) = parse_save(out);
+            for line in lines {
+                if line.chain == IPT_NAT_JUMP.0 && line.rule == jump {
+                    if let Err(err) = runner.run(
+                        "",
+                        &family.bin,
+                        &[
+                            "-w",
+                            "-t",
+                            "nat",
+                            "-D",
+                            IPT_NAT_JUMP.0,
+                            "-j",
+                            IPT_NAT_JUMP.1,
+                        ],
+                    ) {
+                        errors.push(err);
+                    }
+                }
+            }
+            let mut present = Vec::new();
+            for chain in IPT_NAT_CHAINS {
+                if chains.contains(chain) {
+                    present.push(chain);
+                }
+            }
+            for chain in &present {
+                if let Err(err) = runner.run("", &family.bin, &["-w", "-t", "nat", "-F", chain]) {
+                    errors.push(err);
+                }
+            }
+            for chain in &present {
+                if let Err(err) = runner.run("", &family.bin, &["-w", "-t", "nat", "-X", chain]) {
+                    errors.push(err);
+                }
+            }
+        }
+        errors
+    }
+
+    /// 尽力删除旧版本在 mangle 表 INPUT 中的跳转与链。
+    pub fn remove_legacy(&self, runner: &dyn CommandRunner) -> Vec<RunError> {
+        let saved = match self.save_table(runner, "mangle") {
+            Ok(saved) => saved,
+            Err(err) => return vec![err],
+        };
+        let mut errors = Vec::new();
+        let jump = format!("-j {}", IPT_LEGACY_JUMP.1);
+        for family in &self.families {
+            let Some(out) = saved.get(&family.v6) else {
+                continue;
+            };
+            let (chains, lines) = parse_save(out);
+            for line in lines {
+                if line.chain == IPT_LEGACY_JUMP.0 && line.rule == jump {
+                    if let Err(err) = runner.run(
+                        "",
+                        &family.bin,
+                        &[
+                            "-w",
+                            "-t",
+                            "mangle",
+                            "-D",
+                            IPT_LEGACY_JUMP.0,
+                            "-j",
+                            IPT_LEGACY_JUMP.1,
+                        ],
+                    ) {
+                        errors.push(err);
+                    }
+                }
+            }
+            let mut present = Vec::new();
+            for chain in IPT_LEGACY_CHAINS {
+                if chains.contains(chain) {
+                    present.push(chain);
+                }
+            }
+            for chain in &present {
+                if let Err(err) = runner.run("", &family.bin, &["-w", "-t", "mangle", "-F", chain])
+                {
+                    errors.push(err);
+                }
+            }
+            for chain in &present {
+                if let Err(err) = runner.run("", &family.bin, &["-w", "-t", "mangle", "-X", chain])
+                {
+                    errors.push(err);
+                }
+            }
+        }
+        errors
+    }
+
+    /// 重建全部链与集合并写入当前封禁，返回写入集合的来源及按上限写入的内核到期时间。
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild(
+        &mut self,
+        runner: &dyn CommandRunner,
+        settings: &crate::Settings,
+        plan: &IptPlan,
+        entries: &[Entry],
+        now: SystemTime,
+    ) -> Result<(IptMembers, IptMembers), RunError> {
+        self.redir_err = None;
+        let nat = plan.redir.ok() && (settings.trap.enable || settings.scan.enable);
+        for family in &self.families {
+            let text = render_restore("mangle", &Self::chain_list(&IPT_CHAINS), &HashMap::new());
+            runner.run(&text, &family.restore, &family.restore_args())?;
+        }
+        self.remove_nat(runner);
+        self.remove_legacy(runner);
+
+        let mut flush = String::new();
+        for name in self.set_names() {
+            match runner.run("", &self.ipset, &["destroy", &name]) {
+                Ok(_) => {}
+                Err(err) if err.message.contains("does not exist") => {}
+                Err(err) if err.message.contains("in use") => {
+                    if name.starts_with("gately_ban") || name.starts_with("gately_sus") {
+                        let _ = writeln!(flush, "flush {name}");
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let mut statements = create_sets(&self.families, nat && settings.scan.enable);
+        statements.push_str(&flush);
+        let mut members = HashMap::new();
+        let mut capped = HashMap::new();
+        let mut v4 = 0usize;
+        let mut v6 = 0usize;
+        for entry in entries {
+            let Some(element) = ipt_element(entry, now) else {
+                continue;
+            };
+            let Some(prefix) = key_prefix(&entry.key) else {
+                continue;
+            };
+            let is_v6 = matches!(prefix.addr(), IpAddr::V6(_));
+            if is_v6 && !self.has_v6() {
+                continue;
+            }
+            if (!is_v6 && v4 >= IPT_MAX_ELEM) || (is_v6 && v6 >= IPT_MAX_ELEM) {
+                continue;
+            }
+            if is_v6 {
+                v6 += 1;
+            } else {
+                v4 += 1;
+            }
+            if let Some(until) = entry.until {
+                members.insert(entry.key.clone(), until);
+            }
+            if element.capped {
+                capped.insert(entry.key.clone(), element.expires);
+            }
+            let _ = writeln!(statements, "{}", element.statement);
+        }
+        runner.run(&statements, &self.ipset, &["restore", "-exist"])?;
+        self.restore_chains(runner, plan, &IPT_CHAINS)?;
+        self.ensure_jumps(runner)?;
+        if nat {
+            if let Err(err) = self.write_nat(runner, settings, plan) {
+                self.redir_err = Some(err);
+                self.remove_nat(runner);
+            }
+        }
+        Ok((members, capped))
+    }
+
+    /// 删除跳转、自有链与集合（含旧版本留下的）。
+    pub fn remove(&self, runner: &dyn CommandRunner) -> Vec<RunError> {
+        let mut errors = self.remove_nat(runner);
+        errors.extend(self.remove_legacy(runner));
+        let saved = match self.save_table(runner, "mangle") {
+            Ok(saved) => saved,
+            Err(err) => {
+                errors.push(err);
+                return errors;
+            }
+        };
+        for family in &self.families {
+            let Some(out) = saved.get(&family.v6) else {
+                continue;
+            };
+            let (_, lines) = parse_save(out);
+            for line in lines {
+                for (builtin, own) in IPT_JUMPS {
+                    if line.chain == builtin && line.rule == format!("-j {own}") {
+                        if let Err(err) = runner.run(
+                            "",
+                            &family.bin,
+                            &["-w", "-t", "mangle", "-D", builtin, "-j", own],
+                        ) {
+                            errors.push(err);
+                        }
+                    }
+                }
+            }
+            let text = render_restore("mangle", &Self::chain_list(&IPT_CHAINS), &HashMap::new());
+            if let Err(err) = runner.run(&text, &family.restore, &family.restore_args()) {
+                errors.push(err);
+                continue;
+            }
+            for chain in IPT_CHAINS {
+                if let Err(err) = runner.run("", &family.bin, &["-w", "-t", "mangle", "-X", chain])
+                {
+                    errors.push(err);
+                }
+            }
+        }
+        for name in self.set_names() {
+            if let Err(err) = runner.run("", &self.ipset, &["destroy", &name]) {
+                if !err.message.contains("does not exist") {
+                    errors.push(err);
+                }
+            }
+        }
+        errors
+    }
+
+    fn counts_from(
+        &self,
+        runner: &dyn CommandRunner,
+        table: &str,
+        only: &[&str],
+    ) -> Result<(Counts, Counts), RunError> {
+        let saved = self.save_table(runner, table)?;
+        let mut dropped = Counts::new();
+        let mut hits = Counts::new();
+        for out in saved.values() {
+            let (_, mut lines) = parse_save(out);
+            if !only.is_empty() {
+                lines.retain(|line| only.contains(&line.chain.as_str()));
+            }
+            let (dropped_part, hits_part) = ipt_counters(&lines);
+            dropped = add_counts(&dropped, &dropped_part);
+            hits = add_counts(&hits, &hits_part);
+        }
+        Ok((dropped, hits))
+    }
+
+    pub fn counters(&self, runner: &dyn CommandRunner) -> Result<(Counts, Counts), RunError> {
+        self.counts_from(runner, "mangle", &[])
+    }
+
+    pub fn chain_counters(
+        &self,
+        runner: &dyn CommandRunner,
+        chains: &[&str],
+    ) -> Result<(Counts, Counts), RunError> {
+        self.counts_from(runner, "mangle", chains)
+    }
+
+    /// 读取计数并确认自有链仍存在；跳转不在首位时修复，nat 为 true 时同样检查 nat 表。
+    pub fn check(
+        &self,
+        runner: &dyn CommandRunner,
+        nat: bool,
+    ) -> Result<(Counts, Counts, Vec<String>), RunError> {
+        let saved = self.save_table(runner, "mangle")?;
+        for out in saved.values() {
+            let (chains, _) = parse_save(out);
+            if !missing_own_chains(&chains, None).is_empty() {
+                return Err(RunError::new("iptables 规则已被清除"));
+            }
+        }
+        let (mut dropped, mut hits) = (Counts::new(), Counts::new());
+        for out in saved.values() {
+            let (_, lines) = parse_save(out);
+            let (dropped_part, hits_part) = ipt_counters(&lines);
+            dropped = add_counts(&dropped, &dropped_part);
+            hits = add_counts(&hits, &hits_part);
+        }
+        let fixed = self.ensure_jumps_from(runner, &saved)?;
+        if nat {
+            let nat_saved = self.save_table(runner, "nat")?;
+            let declared: HashSet<String> = IPT_NAT_CHAINS
+                .iter()
+                .map(|chain| (*chain).to_owned())
+                .collect();
+            for out in nat_saved.values() {
+                let (chains, _) = parse_save(out);
+                if !missing_own_chains(&chains, Some(&declared)).is_empty() {
+                    return Err(RunError::new("iptables 规则已被清除"));
+                }
+            }
+            self.fix_nat_jump_from(runner, &nat_saved)?;
+        }
+        Ok((dropped, hits, fixed))
     }
 }
 
@@ -342,6 +854,7 @@ pub fn find_ipt(lookup: &dyn CommandLookup, runner: &dyn CommandRunner) -> Optio
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct FakeLookup {
@@ -480,5 +993,152 @@ mod tests {
         let family = legacy_family_for(&lookup, &legacy, "iptables", false).unwrap();
         assert_eq!(family.bin, "/usr/sbin/iptables");
         assert!(!family.wait);
+    }
+
+    #[derive(Clone)]
+    struct RecordingRunner {
+        calls: Arc<Mutex<Vec<String>>>,
+        save_text: String,
+    }
+
+    impl RecordingRunner {
+        fn new(save_text: impl Into<String>) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                save_text: save_text.into(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, stdin: &str, bin: &str, args: &[&str]) -> Result<String, RunError> {
+            self.calls.lock().unwrap().push(format!(
+                "{bin} {} :: {}",
+                args.join(" "),
+                stdin.trim()
+            ));
+            if bin.ends_with("save") && args.contains(&"-t") {
+                Ok(self.save_text.clone())
+            } else {
+                Ok(String::new())
+            }
+        }
+    }
+
+    fn backend_for_test() -> IptBackend {
+        IptBackend {
+            families: vec![IptFamily {
+                bin: "iptables-legacy".to_owned(),
+                save: "iptables-save".to_owned(),
+                restore: "iptables-restore".to_owned(),
+                v6: false,
+                wait: false,
+            }],
+            ipset: "ipset".to_owned(),
+            version: String::new(),
+            redir_err: None,
+        }
+    }
+
+    fn entry(key: &str, until: Option<SystemTime>) -> Entry {
+        Entry {
+            key: key.to_owned(),
+            until,
+            created: SystemTime::UNIX_EPOCH,
+            reason: String::new(),
+            source: String::new(),
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn rebuild_writes_expected_commands() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let entries = vec![
+            entry("1.2.3.4", Some(now + Duration::from_secs(3600))),
+            entry("9.9.9.9", None),
+        ];
+        let plan = IptPlan {
+            deny: vec![Prefix::parse("9.9.9.9/32").unwrap()],
+            ..IptPlan::default()
+        };
+        let runner = RecordingRunner::new("");
+        let mut backend = backend_for_test();
+        let (members, capped) = backend
+            .rebuild(&runner, &crate::Settings::default(), &plan, &entries, now)
+            .unwrap();
+        assert_eq!(members["1.2.3.4"], now + Duration::from_secs(3600));
+        assert!(capped.is_empty());
+
+        let calls = runner.calls();
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("iptables-restore --noflush :: *mangle")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("ipset destroy gately_ban4")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("ipset restore -exist :: create gately_ban4")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("add gately_ban4 1.2.3.4 timeout 3601")));
+        assert!(calls.iter().any(|call| {
+            call.contains("iptables-restore --noflush")
+                && call.contains("--match-set gately_ban4 src -j DROP")
+        }));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("iptables-save -c -t mangle")));
+        assert!(calls
+            .iter()
+            .any(|call| call.contains("-I PREROUTING 1 -j GATELY_PRE")));
+    }
+
+    #[test]
+    fn counters_check_and_remove_match_go() {
+        let save = concat!(
+            "*mangle\n",
+            ":PREROUTING ACCEPT [0:0]\n",
+            ":GATELY_PRE - [0:0]\n",
+            ":GATELY_DENY - [0:0]\n",
+            "[0:0] -A PREROUTING -j GATELY_PRE\n",
+            "[7:420] -A GATELY_PRE -m set --match-set gately_ban4 src -j DROP\n",
+            "[3:180] -A GATELY_DENY -s 198.51.100.0/24 -j DROP\n",
+            "COMMIT\n",
+        );
+        let backend = backend_for_test();
+        let runner = RecordingRunner::new(save);
+        let (dropped, hits) = backend.counters(&runner).unwrap();
+        assert_eq!(dropped["ban"], 7);
+        assert_eq!(dropped["deny"], 3);
+        assert!(hits.is_empty());
+        assert!(backend.check(&runner, false).unwrap().2.is_empty());
+        assert!(backend.remove(&runner).is_empty());
+        assert!(runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("ipset destroy gately_ban4")));
+
+        let reordered = RecordingRunner::new(concat!(
+            "*mangle\n",
+            ":PREROUTING ACCEPT [0:0]\n",
+            ":GATELY_PRE - [0:0]\n",
+            ":GATELY_DENY - [0:0]\n",
+            "[0:0] -A PREROUTING -j OTHER\n",
+            "[0:0] -A PREROUTING -j GATELY_PRE\n",
+            "COMMIT\n",
+        ));
+        assert_eq!(backend.check(&reordered, false).unwrap().2, ["PREROUTING"]);
+
+        let missing = RecordingRunner::new("*mangle\nCOMMIT\n");
+        assert_eq!(
+            backend.check(&missing, false).unwrap_err().message,
+            "iptables 规则已被清除"
+        );
     }
 }

@@ -54,6 +54,16 @@ impl IptFamily {
     }
 }
 
+/// 一次完整写入所需的内容；`redir` 为确认握手监听端口，零值表示不写 nat 重定向。
+#[derive(Debug, Clone, Default)]
+pub struct IptPlan {
+    pub allow: Vec<Prefix>,
+    pub deny: Vec<Prefix>,
+    pub open: Vec<PortRange>,
+    pub trap: Vec<PortRange>,
+    pub redir: RedirPorts,
+}
+
 pub fn ipt_set(kind: &str, v6: bool) -> String {
     if v6 {
         format!("gately_{kind}6")
