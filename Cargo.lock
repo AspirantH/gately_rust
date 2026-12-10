@@ -13,6 +13,9 @@ dependencies = [
 [[package]]
 name = "gately-apitoken"
 version = "0.1.0"
+dependencies = [
+ "gately-core",
+]
 
 [[package]]
 name = "gately-app"
@@ -30,6 +33,9 @@ version = "0.1.0"
 [[package]]
 name = "gately-auth"
 version = "0.1.0"
+dependencies = [
+ "gately-core",
+]
 
 [[package]]
 name = "gately-binstall"
