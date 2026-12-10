@@ -303,6 +303,91 @@ pub fn tr_fields(lang: Lang, value: JsonValue, keys: &[&str]) -> JsonValue {
     tr_fields_in(catalog(lang), value, &extra)
 }
 
+/// 完全由程序生成、需要翻译全部字符串的接口。
+pub fn full_translate_path(path: &str) -> bool {
+    path == "/api/status"
+        || path == "/api/logs"
+        || path == "/api/openapi.json"
+        || path.ends_with("/logs")
+        || path.ends_with("/logs/sources")
+        || path.starts_with("/api/events")
+        || path.starts_with("/api/nettools/tasks")
+        || path.starts_with("/api/docker/tasks")
+        || path == "/api/guard/presets"
+        || path == "/api/notify/event-types"
+        || path.starts_with("/api/tokens/scopes")
+        || path.ends_with("/providers")
+}
+
+/// 内容来自用户文件或外部程序、不能整体翻译的接口。
+pub fn skip_translate_path(path: &str) -> bool {
+    if path.ends_with("/logs/export") {
+        return true;
+    }
+    [
+        "/files",
+        "/content",
+        "/download",
+        "/backup",
+        "/terminal",
+        "/sftp",
+        "/stats/",
+        "/containers/",
+    ]
+    .iter()
+    .any(|part| path.contains(part) && !path.ends_with("/logs"))
+}
+
+/// 判断是否缓存响应并在结束时翻译，规则与 Go 版 `transWriter.decide` 一致。
+pub fn should_capture(
+    status: u16,
+    content_type: &str,
+    path: &str,
+    is_get: bool,
+    skip: bool,
+) -> bool {
+    let is_json = content_type.contains("json");
+    let is_text = content_type.starts_with("text/plain");
+    if status >= 400 && (is_json || is_text) {
+        return true;
+    }
+    status == 200 && is_json && is_get && !skip && !skip_translate_path(path)
+}
+
+/// 翻译缓存的响应体；返回 `None` 表示不需要改写或 JSON 无效。
+pub fn translate_response_body(
+    lang: Lang,
+    path: &str,
+    content_type: &str,
+    status: u16,
+    body: &str,
+    is_get: bool,
+    skip: bool,
+) -> Option<String> {
+    if lang == Lang::ZhCN
+        || !path.starts_with("/api/")
+        || !should_capture(status, content_type, path, is_get, skip)
+    {
+        return None;
+    }
+    if content_type.contains("json") {
+        if !may_have_han_json(body) {
+            return None;
+        }
+        let deep = status >= 400 || full_translate_path(path);
+        rewrite_json(lang, body, deep)
+    } else if has_han(body) {
+        Some(format!("{}\n", tr(lang, body.trim_end_matches('\n'))))
+    } else {
+        None
+    }
+}
+
+/// 逐字节改写 JSON 中的字符串值；未改动部分（字段顺序、数字写法、空白）保持原样。
+pub fn rewrite_json(lang: Lang, source: &str, deep: bool) -> Option<String> {
+    rewrite_json_in(catalog(lang), source, deep)
+}
+
 fn tr_format_in(
     cat: &Catalog,
     format: &str,
@@ -1126,6 +1211,9 @@ fn parse_json_string(data: &str, i: &mut usize) -> Option<String> {
     let mut out = String::new();
     loop {
         let b = byte_at(bytes, *i)?;
+        if b < 0x20 {
+            return None;
+        }
         match b {
             b'"' => {
                 *i += 1;
@@ -1185,6 +1273,44 @@ fn parse_hex4(bytes: &[u8], i: &mut usize) -> Option<u32> {
         *i += 1;
     }
     Some(value)
+}
+
+fn scan_number(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if byte_at(bytes, pos) == Some(b'-') {
+        pos += 1;
+    }
+    match byte_at(bytes, pos)? {
+        b'0' => pos += 1,
+        b'1'..=b'9' => {
+            pos += 1;
+            while byte_at(bytes, pos).is_some_and(|b| b.is_ascii_digit()) {
+                pos += 1;
+            }
+        }
+        _ => return None,
+    }
+    if byte_at(bytes, pos) == Some(b'.') {
+        pos += 1;
+        if !byte_at(bytes, pos).is_some_and(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        while byte_at(bytes, pos).is_some_and(|b| b.is_ascii_digit()) {
+            pos += 1;
+        }
+    }
+    if byte_at(bytes, pos).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        pos += 1;
+        if byte_at(bytes, pos).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            pos += 1;
+        }
+        if !byte_at(bytes, pos).is_some_and(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        while byte_at(bytes, pos).is_some_and(|b| b.is_ascii_digit()) {
+            pos += 1;
+        }
+    }
+    Some(pos)
 }
 
 fn parse_json_value(data: &str, i: &mut usize) -> Option<JsonValue> {
@@ -1257,14 +1383,7 @@ fn parse_json_value(data: &str, i: &mut usize) -> Option<JsonValue> {
         }
         b'-' | b'0'..=b'9' => {
             let start = *i;
-            while byte_at(bytes, *i).is_some_and(|b| {
-                b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
-            }) {
-                *i += 1;
-            }
-            if *i == start {
-                return None;
-            }
+            *i = scan_number(bytes, start)?;
             Some(JsonValue::Number(data[start..*i].to_string()))
         }
         _ => None,
@@ -1330,6 +1449,188 @@ fn write_json_string(value: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+fn may_have_han_json(source: &str) -> bool {
+    if has_han(source) {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'u' && (b'4'..=b'9').contains(&bytes[i + 2]) {
+            return true;
+        }
+    }
+    false
+}
+
+const JSON_MAX_DEPTH: usize = 1000;
+
+fn rewrite_json_in(cat: &Catalog, source: &str, deep: bool) -> Option<String> {
+    let mut rewriter = JsonRewriter {
+        cat,
+        source,
+        bytes: source.as_bytes(),
+        pos: 0,
+        out: None,
+        copied: 0,
+    };
+    if !rewriter.value(deep, false, 0) {
+        return None;
+    }
+    rewriter.space();
+    if rewriter.pos != rewriter.bytes.len() {
+        return None;
+    }
+    let mut out = rewriter.out?;
+    out.push_str(&source[rewriter.copied..]);
+    Some(out)
+}
+
+struct JsonRewriter<'a> {
+    cat: &'a Catalog,
+    source: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    out: Option<String>,
+    copied: usize,
+}
+
+impl JsonRewriter<'_> {
+    fn space(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn string(&mut self) -> Option<(String, usize)> {
+        let start = self.pos;
+        let mut end = start;
+        let value = parse_json_string(self.source, &mut end)?;
+        Some((value, end))
+    }
+
+    fn value(&mut self, deep: bool, text: bool, depth: usize) -> bool {
+        self.space();
+        if self.pos >= self.bytes.len() || depth > JSON_MAX_DEPTH {
+            return false;
+        }
+        match self.bytes[self.pos] {
+            b'{' => self.object(deep, depth),
+            b'[' => self.array(deep, depth),
+            b'"' => {
+                let start = self.pos;
+                let Some((value, end)) = self.string() else {
+                    return false;
+                };
+                if (deep || text) && has_han(&value) && !self.translate(start, end, &value) {
+                    return false;
+                }
+                self.pos = end;
+                true
+            }
+            b't' => self.literal("true"),
+            b'f' => self.literal("false"),
+            b'n' => self.literal("null"),
+            b'-' | b'0'..=b'9' => match scan_number(self.bytes, self.pos) {
+                Some(end) => {
+                    self.pos = end;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> bool {
+        if !self.source[self.pos..].starts_with(word) {
+            return false;
+        }
+        self.pos += word.len();
+        true
+    }
+
+    fn translate(&mut self, start: usize, end: usize, source: &str) -> bool {
+        let translated = translate(self.cat, source, 0);
+        if translated == source {
+            return true;
+        }
+        let mut encoded = String::new();
+        write_json_string(&translated, &mut encoded);
+        let out = self
+            .out
+            .get_or_insert_with(|| String::with_capacity(self.bytes.len() + 64));
+        out.push_str(&self.source[self.copied..start]);
+        out.push_str(&encoded);
+        self.copied = end;
+        true
+    }
+
+    fn object(&mut self, deep: bool, depth: usize) -> bool {
+        self.pos += 1;
+        self.space();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return true;
+        }
+        loop {
+            self.space();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return false;
+            }
+            let Some((key, end)) = self.string() else {
+                return false;
+            };
+            self.pos = end;
+            let child_deep = deep || MESSAGE_KEYS.contains(&key.as_str());
+            let child_text = !deep && !child_deep && STRING_MESSAGE_KEYS.contains(&key.as_str());
+            self.space();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return false;
+            }
+            self.pos += 1;
+            if !self.value(child_deep, child_text, depth + 1) {
+                return false;
+            }
+            self.space();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn array(&mut self, deep: bool, depth: usize) -> bool {
+        self.pos += 1;
+        self.space();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return true;
+        }
+        loop {
+            if !self.value(deep, false, depth + 1) {
+                return false;
+            }
+            self.space();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1580,6 +1881,145 @@ mod tests {
         assert_eq!(
             tr_deep(Lang::En, JsonValue::String("测试".to_string())),
             JsonValue::String("Test".to_string())
+        );
+    }
+
+    #[test]
+    fn response_path_rules_match_go() {
+        assert!(full_translate_path("/api/status"));
+        assert!(full_translate_path("/api/ddns/providers"));
+        assert!(full_translate_path("/api/docker/tasks/t1/logs"));
+        assert!(!full_translate_path("/api/webservice/listeners"));
+
+        assert!(skip_translate_path("/api/logs/export"));
+        assert!(skip_translate_path("/api/storage/files/abc/content"));
+        assert!(!skip_translate_path("/api/modules/docker/logs"));
+
+        let json = "application/json; charset=utf-8";
+        assert!(should_capture(200, json, "/api/x", true, false));
+        assert!(!should_capture(200, json, "/api/x", false, false));
+        assert!(should_capture(
+            400,
+            "text/plain; charset=utf-8",
+            "/api/x",
+            false,
+            false
+        ));
+        assert!(!should_capture(
+            200,
+            json,
+            "/api/storage/files/x/content",
+            true,
+            false
+        ));
+        assert!(!should_capture(200, json, "/api/x", true, true));
+    }
+
+    #[test]
+    fn rewrite_preserves_bytes_without_han() {
+        let cat = test_catalog(&[("监听失败", "listen failed")]);
+        let body = r#"{"zeta":1,"alpha":{"b":2,"a":1},"id":9007199254740993,"big":18446744073709551615,"f":1.50,"e":1e3,"s":"<a&b>","u":"caf\u00e9"}"#;
+        assert!(!may_have_han_json(body));
+        assert_eq!(rewrite_json_in(&cat, body, false), None);
+    }
+
+    #[test]
+    fn rewrite_translates_only_message_fields() {
+        let cat = test_catalog(&[
+            ("端口转发", "Port forwarding"),
+            ("监听失败", "listen failed"),
+            ("映射失败", "mapping failed"),
+        ]);
+        let body = r#"{"zeta":"端口转发","id":9007199254740993,"error":"监听失败","sites":[{"name":"端口转发","details":["监听失败"]}],"mapping":"UPnP 映射失败","title":"a\u7aef\u53e3\u8f6c\u53d1","bad":1.0}"#;
+        assert_eq!(
+            rewrite_json_in(&cat, body, false).as_deref(),
+            Some(
+                r#"{"zeta":"端口转发","id":9007199254740993,"error":"listen failed","sites":[{"name":"端口转发","details":["listen failed"]}],"mapping":"UPnP mapping failed","title":"aPort forwarding","bad":1.0}"#
+            )
+        );
+        assert_eq!(
+            rewrite_json_in(&cat, body, true).as_deref(),
+            Some(
+                r#"{"zeta":"Port forwarding","id":9007199254740993,"error":"listen failed","sites":[{"name":"Port forwarding","details":["listen failed"]}],"mapping":"UPnP mapping failed","title":"aPort forwarding","bad":1.0}"#
+            )
+        );
+    }
+
+    #[test]
+    fn rewrite_leaves_invalid_json_alone() {
+        let cat = test_catalog(&[("监听失败", "listen failed")]);
+        let deep = format!("{}\"监听失败\"{}", "[".repeat(20000), "]".repeat(20000));
+        for body in [
+            r#"{"error":"监听失败""#,
+            r#"{"error":"监听失败"} trailing"#,
+            r#"{"error":"监听失败","bad":"\x"}"#,
+            r#"{"error":"监听失败","bad":tru}"#,
+            r#"{"error":"监听失败","n":01}"#,
+            r#"{"error":"监听失败","n":1.}"#,
+            deep.as_str(),
+        ] {
+            assert_eq!(rewrite_json_in(&cat, body, true), None, "输入 {body:.80}");
+        }
+    }
+
+    #[test]
+    fn translates_response_body_by_path_and_status() {
+        let json = "application/json; charset=utf-8";
+        assert!(should_capture(200, json, "/api/status", true, false));
+        assert!(may_have_han_json(r#"{"title":"测试"}"#));
+        assert_eq!(
+            rewrite_json(Lang::En, r#"{"title":"测试"}"#, true).as_deref(),
+            Some(r#"{"title":"Test"}"#)
+        );
+        assert_eq!(
+            translate_response_body(
+                Lang::En,
+                "/api/status",
+                json,
+                200,
+                r#"{"title":"测试"}"#,
+                true,
+                false
+            )
+            .as_deref(),
+            Some(r#"{"title":"Test"}"#)
+        );
+        assert_eq!(
+            translate_response_body(
+                Lang::En,
+                "/api/webservice/listeners",
+                json,
+                400,
+                r#"{"error":"请求体为空"}"#,
+                false,
+                false
+            )
+            .as_deref(),
+            Some(r#"{"error":"Request body is empty"}"#)
+        );
+        assert_eq!(
+            translate_response_body(
+                Lang::ZhCN,
+                "/api/status",
+                json,
+                200,
+                r#"{"title":"测试"}"#,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            translate_response_body(
+                Lang::En,
+                "/api/storage/files/x/content",
+                json,
+                200,
+                r#"{"title":"测试"}"#,
+                true,
+                false
+            ),
+            None
         );
     }
 }
