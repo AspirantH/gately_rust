@@ -123,6 +123,10 @@ pub struct Prefix {
 }
 
 impl Prefix {
+    pub fn from_parts(addr: IpAddr, bits: u8) -> Self {
+        Self { addr, bits }
+    }
+
     pub fn parse(value: &str) -> Result<Self, IplistError> {
         let (addr, bits) = value.split_once('/').ok_or_else(|| invalid_prefix(value))?;
         if bits.is_empty() || !bits.bytes().all(|byte| byte.is_ascii_digit()) {

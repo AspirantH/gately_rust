@@ -11,6 +11,7 @@ members = [
     "crates/gately-apitoken",
     "crates/gately-auth",
     "crates/gately-iplist",
+    "crates/gately-knockgate",
     "crates/gately-crud",
     "crates/gately-core",
     "crates/gately-module",
@@ -40,4 +41,5 @@ path = "src/main.rs"
 
 [dependencies]
 gately-app = { path = "crates/gately-app" }
+gately-knockgate = { path = "crates/gately-knockgate" }
 gately-registry = { path = "crates/gately-registry" }

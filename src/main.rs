@@ -50,6 +50,7 @@ fn parse_args(args: &[String]) -> Cli {
 }
 
 fn main() {
+    gately_knockgate::install();
     let args: Vec<String> = env::args().skip(1).collect();
     let cli = parse_args(&args);
     if cli.demo {
