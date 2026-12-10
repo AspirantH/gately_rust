@@ -3,12 +3,12 @@
 //! 这里只生成 ipset / iptables-restore 文本；命令执行、探测与状态机留给运行时切片。
 
 use crate::firewall::{
-    merge_prefixes, prefix_strings, RedirPorts, NFT_SET_SIZE, SUSPECT_SECONDS, V6_MASK,
+    merge_prefixes, prefix_strings, Counts, RedirPorts, NFT_SET_SIZE, SUSPECT_SECONDS, V6_MASK,
 };
 use crate::{PortRange, Settings};
 use gately_banlist::{is_single, key_prefix, Entry};
 use gately_iplist::Prefix;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
@@ -315,6 +315,72 @@ pub fn render_restore(
     out
 }
 
+/// iptables-save 输出中的一条规则：计数前缀已剥离。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IptLine {
+    pub chain: String,
+    pub rule: String,
+    pub packets: u64,
+}
+
+/// 解析 `iptables-save -c` 的输出，返回声明过的链与按顺序排列的规则。
+pub fn parse_save(out: &str) -> (HashSet<String>, Vec<IptLine>) {
+    let mut chains = HashSet::new();
+    let mut lines = Vec::new();
+    for raw in out.lines() {
+        let mut line = raw.trim();
+        if let Some(name) = line.strip_prefix(':') {
+            if let Some(chain) = name.split_whitespace().next() {
+                chains.insert(chain.to_owned());
+            }
+            continue;
+        }
+        let mut packets = 0u64;
+        if line.starts_with('[') {
+            let Some((count, rest)) = line[1..].split_once(']') else {
+                continue;
+            };
+            let raw_packets = match count.split_once(':') {
+                Some((pkts, _)) => pkts.trim(),
+                None => count.trim(),
+            };
+            packets = raw_packets.parse().unwrap_or(0);
+            line = rest.trim();
+        }
+        let Some(rest) = line.strip_prefix("-A ") else {
+            continue;
+        };
+        let (chain, rule) = rest.split_once(' ').unwrap_or((rest, ""));
+        lines.push(IptLine {
+            chain: chain.to_owned(),
+            rule: rule.to_owned(),
+            packets,
+        });
+    }
+    (chains, lines)
+}
+
+/// 汇总 mangle 表中各类规则丢弃的数据包数；诱饵与扫描触发次数由握手时累计，不来自内核。
+pub fn ipt_counters(lines: &[IptLine]) -> (Counts, Counts) {
+    let mut dropped = Counts::new();
+    let hits = Counts::new();
+    for line in lines {
+        if line.chain == IPT_PRE && line.rule.starts_with("-m set --match-set ") {
+            if let Some(name) = line.rule.split_whitespace().nth(3) {
+                let trimmed = name.strip_prefix("gately_").unwrap_or(name);
+                let trimmed = trimmed.strip_suffix("4").unwrap_or(trimmed);
+                let kind = trimmed.strip_suffix("6").unwrap_or(trimmed);
+                let entry = dropped.entry(kind.to_owned()).or_insert(0);
+                *entry = (*entry).wrapping_add(line.packets);
+            }
+        } else if line.chain == IPT_DENY {
+            let entry = dropped.entry("deny".to_owned()).or_insert(0);
+            *entry = (*entry).wrapping_add(line.packets);
+        }
+    }
+    (dropped, hits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +605,41 @@ mod tests {
             ..IptFamily::default()
         };
         assert_eq!(family.restore_args(), ["-w", "--noflush"]);
+    }
+
+    #[test]
+    fn parse_save_and_counters_match_go() {
+        let save = concat!(
+            "*mangle\n",
+            ":PREROUTING ACCEPT [0:0]\n",
+            ":INPUT ACCEPT [0:0]\n",
+            ":GATELY_PRE - [0:0]\n",
+            ":GATELY_DENY - [0:0]\n",
+            "[1:60] -A PREROUTING -j GATELY_PRE\n",
+            "[7:420] -A GATELY_PRE -m set --match-set gately_ban4 src -j DROP\n",
+            "[5:300] -A GATELY_PRE -m set --match-set gately_ban6 src -j DROP\n",
+            "[3:180] -A GATELY_DENY -s 198.51.100.0/24 -j DROP\n",
+            "COMMIT\n",
+        );
+        let (chains, lines) = parse_save(save);
+        assert!(chains.contains(IPT_DENY));
+        assert!(chains.contains("PREROUTING"));
+        assert!(chains.contains("INPUT"));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1].packets, 7);
+        assert_eq!(lines[1].rule, "-m set --match-set gately_ban4 src -j DROP");
+
+        let (_, padded) =
+            parse_save("[      5:       292] -A GATELY_DENY -s 192.168.18.8/32 -j DROP\n");
+        assert_eq!(padded.len(), 1);
+        assert_eq!(padded[0].packets, 5);
+        assert_eq!(padded[0].chain, IPT_DENY);
+        let (_, plain) = parse_save("-A GATELY_DENY -s 203.0.113.9 -j DROP\n");
+        assert_eq!(plain[0].packets, 0);
+
+        let (dropped, hits) = ipt_counters(&lines);
+        assert_eq!(dropped["ban"], 12);
+        assert_eq!(dropped["deny"], 3);
+        assert!(hits.is_empty());
     }
 }

@@ -3,8 +3,10 @@
 //! 这里只渲染脚本文本，不执行命令、不读取系统状态；命令执行与状态机留给运行时切片。
 
 use crate::{PortRange, Settings};
-use gately_banlist::{is_single, key_prefix, Entry};
+use gately_banlist::{is_single, key_for, key_prefix, Entry};
 use gately_iplist::Prefix;
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -378,6 +380,149 @@ pub fn delete_stmt(key: &str) -> Option<String> {
     ))
 }
 
+/// 按规则注释或封禁类别汇总的数据包数；键与 Go 的 `map[string]uint64` 一致。
+pub type Counts = HashMap<String, u64>;
+
+pub fn clone_counts(counts: &Counts) -> Counts {
+    counts.clone()
+}
+
+/// 两组计数逐项相加，保留两组中都出现的键。
+pub fn add_counts(a: &Counts, b: &Counts) -> Counts {
+    let mut out = clone_counts(a);
+    for (key, value) in b {
+        let entry = out.entry(key.clone()).or_insert(0);
+        *entry = (*entry).wrapping_add(*value);
+    }
+    out
+}
+
+/// `nft -j list table` 输出中用到的字段；其他对象按未知字段忽略。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NftDoc {
+    #[serde(default)]
+    pub nftables: Vec<NftItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NftSet {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub elem: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NftItem {
+    #[serde(default)]
+    pub set: Option<NftSet>,
+    #[serde(default)]
+    pub rule: Option<NftRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NftRule {
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub expr: Vec<Value>,
+}
+
+impl NftDoc {
+    pub fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    /// 汇总带注释规则的计数：注释以 `-hit` 结尾的是触发次数，其余是丢弃的数据包数。
+    pub fn counters(&self) -> (Counts, Counts) {
+        let mut dropped = Counts::new();
+        let mut hits = Counts::new();
+        for item in &self.nftables {
+            let Some(rule) = &item.rule else {
+                continue;
+            };
+            if rule.comment.is_empty() {
+                continue;
+            }
+            let Some(packets) = rule_counter(&rule.expr) else {
+                continue;
+            };
+            if let Some(name) = rule.comment.strip_suffix("-hit") {
+                let entry = hits.entry(name.to_owned()).or_insert(0);
+                *entry = (*entry).wrapping_add(packets);
+            } else {
+                let entry = dropped.entry(rule.comment.clone()).or_insert(0);
+                *entry = (*entry).wrapping_add(packets);
+            }
+        }
+        (dropped, hits)
+    }
+}
+
+pub fn parse_nft_counters(text: &str) -> Result<(Counts, Counts), serde_json::Error> {
+    Ok(NftDoc::parse(text)?.counters())
+}
+
+/// 返回规则表达式中第一个计数器的包数；计数器存在但没有 `packets` 时按零计。
+pub fn rule_counter(expr: &[Value]) -> Option<u64> {
+    for item in expr {
+        let Some(counter) = item.get("counter") else {
+            continue;
+        };
+        if !counter.is_object() {
+            continue;
+        }
+        let packets = match counter.get("packets") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Number(number)) => match number.as_u64() {
+                Some(value) => value,
+                None => continue,
+            },
+            Some(_) => continue,
+        };
+        return Some(packets);
+    }
+    None
+}
+
+/// 各来源最近命中的目的端口，去重且升序；键与封禁表一致（IPv4 地址或 IPv6 /64）。
+#[derive(Debug, Clone, Default)]
+pub struct PortHits {
+    hits: HashMap<String, Vec<u16>>,
+}
+
+impl PortHits {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, addr: IpAddr, port: u16) {
+        let ports = self.hits.entry(key_for(addr)).or_default();
+        match ports.binary_search(&port) {
+            Ok(_) => {}
+            Err(index) => ports.insert(index, port),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&[u16]> {
+        self.hits.get(key).map(Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u16])> {
+        self.hits
+            .iter()
+            .map(|(key, ports)| (key.as_str(), ports.as_slice()))
+    }
+
+    pub fn into_inner(self) -> HashMap<String, Vec<u16>> {
+        self.hits
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +779,81 @@ mod tests {
             "delete element inet gately ban4 { 1.2.3.4 }"
         );
         assert_eq!(ban_seconds(&Settings::default(), 0), 3600);
+    }
+
+    #[test]
+    fn nft_counters_match_go() {
+        let doc = NftDoc::parse(
+            r#"{"nftables":[
+                {"set":{"name":"ban4","elem":[]}},
+                {"rule":{"comment":"ban","expr":[{"counter":{"packets":15}},{"drop":null}]}},
+                {"rule":{"comment":"deny","expr":[{"counter":{"packets":4}}]}},
+                {"rule":{"comment":"trap-hit","expr":[{"counter":{"packets":3}}]}},
+                {"rule":{"comment":"no-counter","expr":[{"drop":null}]}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.nftables[0].set.as_ref().unwrap().name, "ban4");
+        let (dropped, hits) = doc.counters();
+        assert_eq!(dropped["ban"], 15);
+        assert_eq!(dropped["deny"], 4);
+        assert_eq!(hits["trap"], 3);
+        assert!(!dropped.contains_key("no-counter"));
+        assert!(!hits.contains_key("trap-hit"));
+
+        let (dropped, hits) = parse_nft_counters(
+            r#"{"nftables":[
+                {"rule":{"comment":"ban","expr":[{"counter":{"packets":5}}]}},
+                {"rule":{"comment":"ban","expr":[{"counter":{"packets":6}}]}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(dropped["ban"], 11);
+        assert!(hits.is_empty());
+
+        assert_eq!(rule_counter(&[serde_json::json!({"counter": {}})]), Some(0));
+        assert_eq!(
+            rule_counter(&[
+                serde_json::json!({"counter": null}),
+                serde_json::json!({"counter": {"packets": 9}}),
+            ]),
+            Some(9)
+        );
+        assert_eq!(
+            rule_counter(&[serde_json::json!({"counter": {"packets": "bad"}})]),
+            None
+        );
+        assert_eq!(rule_counter(&[]), None);
+    }
+
+    #[test]
+    fn count_helpers_merge_like_go() {
+        let a = Counts::from([("ban".to_owned(), 10), ("deny".to_owned(), 2)]);
+        let b = Counts::from([("ban".to_owned(), 5), ("scan".to_owned(), 1)]);
+        let merged = add_counts(&a, &b);
+        assert_eq!(merged["ban"], 15);
+        assert_eq!(merged["deny"], 2);
+        assert_eq!(merged["scan"], 1);
+        assert_eq!(clone_counts(&merged), merged);
+    }
+
+    #[test]
+    fn port_hits_dedupe_and_sort_by_banlist_key() {
+        let mut hits = PortHits::new();
+        let addr: IpAddr = "203.0.113.9".parse().unwrap();
+        hits.add(addr, 443);
+        hits.add(addr, 22);
+        hits.add(addr, 443);
+        hits.add(addr, 80);
+        assert_eq!(hits.get("203.0.113.9"), Some(&[22, 80, 443][..]));
+
+        let v6: IpAddr = "2001:db8:1:2::9".parse().unwrap();
+        hits.add(v6, 443);
+        hits.add("2001:db8:1:2::a".parse().unwrap(), 443);
+        let key = key_for(v6);
+        assert_eq!(hits.get(&key), Some(&[443][..]));
+        assert_eq!(hits.iter().count(), 2);
+        assert!(!hits.is_empty());
+        assert_eq!(hits.into_inner().len(), 2);
     }
 }
