@@ -10,11 +10,15 @@ use gately_auth::{token_from_request, AccountManager, Role, Snapshot, ROLE_ADMIN
 use gately_config::Store;
 use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
 use gately_http::{match_path, Handler};
+use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
 use gately_module::{Env, Identity, Module, Request, Response, Runtime};
+use gately_servername as server_name;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,63 +143,188 @@ impl AppHandler {
         Ok(authenticated)
     }
 
-    /// 管理端只读接口：`/api/session` 需要认证管理器，其余视图由 `App` 生成。
+    /// 管理端核心接口；认证已在 `handle` 中完成，这里负责路由与视图。
     fn handle_admin(&self, request: &Request) -> Option<Response> {
-        if !request.method.eq_ignore_ascii_case("GET") {
+        let method = request.method.to_ascii_uppercase();
+        let mut app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+        let path = app.strip_safe_path(&request.path)?.to_owned();
+        if method == "GET" {
+            return match path.as_str() {
+                "/api/session" => Some(self.session_view(&app, request)),
+                "/api/status" => Some(Response::json(200, app.status_view().to_string())),
+                "/api/system/info" => Some(Response::json(200, app.system_info_view().to_string())),
+                "/api/system/security" => {
+                    let snapshot = self.account_snapshot();
+                    Some(Response::json(
+                        200,
+                        security_view(&app, &snapshot, request).to_string(),
+                    ))
+                }
+                "/api/system/settings" => Some(self.settings_view(&app)),
+                "/api/system/settings/secrets" => Some(Response::json(
+                    200,
+                    third_login_secrets(&app.settings().third_login).to_string(),
+                )),
+                "/api/account/ui-theme" => match load_ui_theme(app.config_dir()) {
+                    Ok(theme) => Some(json_response(serde_json::to_value(theme).unwrap())),
+                    Err(error) => Some(json_error(500, &error.0)),
+                },
+                _ => None,
+            };
+        }
+        if method != "PUT" {
             return None;
         }
-        let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
-        let path = app.strip_safe_path(&request.path)?.to_owned();
         match path.as_str() {
-            "/api/session" => {
-                let identity = request.identity.clone().unwrap_or(Identity {
-                    user: "admin".into(),
-                    role: ROLE_ADMIN.into(),
-                });
-                let issue = if identity.role == ROLE_ADMIN {
-                    self.auth
-                        .as_ref()
-                        .map(|auth| {
-                            auth.accounts
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .snapshot()
-                                .password_issue
-                        })
-                        .unwrap_or_default()
-                } else {
-                    String::new()
+            "/api/system/settings" => {
+                let mut body = match parse_json_body(request) {
+                    Ok(body) => body,
+                    Err(response) => return Some(response),
                 };
-                let body = json!({
-                    "username": identity.user,
-                    "role": identity.role,
-                    "disabledModules": app.disabled_module_ids(),
-                    "absentModules": app.absent_module_ids(),
-                    "defaultPassword": issue == "default",
-                    "passwordIssue": issue,
-                });
-                Some(Response::json(200, body.to_string()))
+                restore_third_login_secrets(&mut body, &app.settings().third_login);
+                let mut next: Settings = match serde_json::from_value(body.clone()) {
+                    Ok(settings) => settings,
+                    Err(error) => return Some(json_error(400, &error.to_string())),
+                };
+                next.normalize();
+                if let Err(error) = validate_third_login(&next.third_login) {
+                    return Some(json_error(400, &error.0));
+                }
+                if let Some(hours) = body.get("sessionHours").and_then(Value::as_i64) {
+                    if hours != 0 {
+                        if let Some(auth) = self.auth.as_ref() {
+                            let mut accounts = auth
+                                .accounts
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if let Err(error) = accounts.set_token_ttl(hours) {
+                                return Some(json_error(400, &error.to_string()));
+                            }
+                        }
+                    }
+                }
+                match app.update_settings(next) {
+                    Ok(_) => Some(self.settings_view(&app)),
+                    Err(error) => Some(json_error(400, &error.0)),
+                }
             }
-            "/api/status" => Some(Response::json(200, app.status_view().to_string())),
-            "/api/system/info" => Some(Response::json(200, app.system_info_view().to_string())),
-            "/api/system/security" => {
-                let snapshot = self
-                    .auth
-                    .as_ref()
-                    .map(|auth| {
-                        auth.accounts
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .snapshot()
-                    })
-                    .unwrap_or_default();
-                Some(Response::json(
-                    200,
-                    security_view(&app, &snapshot, request).to_string(),
-                ))
+            "/api/system/server-name" => {
+                let body = match parse_json_body(request) {
+                    Ok(body) => body,
+                    Err(response) => return Some(response),
+                };
+                let Some(raw) = body.get("serverName").and_then(Value::as_str) else {
+                    return Some(json_error(400, "serverName 不能为空"));
+                };
+                let name = match server_name::normalize(raw) {
+                    Ok(name) => name,
+                    Err(error) => return Some(json_error(400, &error.to_string())),
+                };
+                if let Err(error) = app.set_server_name(&name) {
+                    return Some(json_error(500, &error.0));
+                }
+                Some(json_response(json!({
+                    "serverName": server_name::get(),
+                    "custom": name,
+                })))
+            }
+            "/api/account/ui-theme" => {
+                let body = match parse_json_body(request) {
+                    Ok(body) => body,
+                    Err(response) => return Some(response),
+                };
+                let theme: UiTheme = match serde_json::from_value(body) {
+                    Ok(theme) => theme,
+                    Err(error) => return Some(json_error(400, &error.to_string())),
+                };
+                if !valid_ui_theme(&theme) {
+                    return Some(json_error(400, "主题偏好无效"));
+                }
+                if let Err(error) = save_ui_theme(app.config_dir(), &theme) {
+                    return Some(json_error(500, &error.0));
+                }
+                Some(json_response(serde_json::to_value(theme).unwrap()))
+            }
+            "/api/account/ui-language" => {
+                let body = match parse_json_body(request) {
+                    Ok(body) => body,
+                    Err(response) => return Some(response),
+                };
+                let Some(raw) = body.get("language").and_then(Value::as_str) else {
+                    return Some(json_error(400, "不支持的语言"));
+                };
+                let Some(lang) = Lang::normalize(raw) else {
+                    return Some(json_error(400, "不支持的语言"));
+                };
+                let language = lang.as_str().to_owned();
+                if let Err(error) = app.set_ui_language(&language) {
+                    return Some(json_error(500, &error.0));
+                }
+                Some(json_response(json!({"uiLanguage": language})))
             }
             _ => None,
         }
+    }
+
+    fn account_snapshot(&self) -> Snapshot {
+        self.auth
+            .as_ref()
+            .map(|auth| {
+                auth.accounts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .snapshot()
+            })
+            .unwrap_or_default()
+    }
+
+    fn session_hours(&self) -> i64 {
+        self.auth
+            .as_ref()
+            .map(|auth| {
+                auth.accounts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .account()
+                    .token_ttl_hours
+            })
+            .unwrap_or(72)
+    }
+
+    fn session_view(&self, app: &App, request: &Request) -> Response {
+        let identity = request.identity.clone().unwrap_or(Identity {
+            user: "admin".into(),
+            role: ROLE_ADMIN.into(),
+        });
+        let issue = if identity.role == ROLE_ADMIN {
+            self.account_snapshot().password_issue
+        } else {
+            String::new()
+        };
+        json_response(json!({
+            "username": identity.user,
+            "role": identity.role,
+            "disabledModules": app.disabled_module_ids(),
+            "absentModules": app.absent_module_ids(),
+            "defaultPassword": issue == "default",
+            "passwordIssue": issue,
+        }))
+    }
+
+    fn settings_view(&self, app: &App) -> Response {
+        let mut view = serde_json::to_value(app.settings()).unwrap();
+        if let Some(object) = view.as_object_mut() {
+            object.insert("apiToken".into(), json!(""));
+            object.insert(
+                "thirdLogin".into(),
+                mask_third_login(&app.settings().third_login),
+            );
+        }
+        view["sessionHours"] = json!(self.session_hours());
+        view["restartRequired"] = json!(app.restart_pending);
+        view["gatewayAvailable"] = json!(false);
+        view["modules"] = json!(app.module_options());
+        json_response(view)
     }
 }
 
@@ -236,7 +365,18 @@ fn client_ip(request: &Request) -> &str {
 }
 
 fn json_error(status: u16, message: &str) -> Response {
-    Response::json(status, format!("{{\"error\":\"{message}\"}}"))
+    Response::json(status, json!({"error": message}).to_string())
+}
+
+fn json_response(value: Value) -> Response {
+    Response::json(200, value.to_string())
+}
+
+fn parse_json_body(request: &Request) -> Result<Value, Response> {
+    if request.body.is_empty() {
+        return Err(json_error(400, "请求体不能为空"));
+    }
+    serde_json::from_slice(&request.body).map_err(|error| json_error(400, &error.to_string()))
 }
 
 fn readonly_allowed(request: &Request) -> bool {
@@ -315,9 +455,28 @@ impl ModuleEntry {
     }
 }
 
+fn load_file_settings(config_dir: &Path) -> Result<Settings, AppError> {
+    let bytes = match fs::read(config_dir.join("gately.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Settings::default())
+        }
+        Err(error) => return Err(AppError(error.to_string())),
+    };
+    let mut settings: Settings =
+        serde_json::from_slice(&bytes).map_err(|error| AppError(error.to_string()))?;
+    settings.normalize();
+    settings.validate().map_err(|error| AppError(error.0))?;
+    Ok(settings)
+}
+
 pub struct App {
     settings: Settings,
     boot_settings: Settings,
+    file_settings: Settings,
+    listen_override: bool,
+    safe_path_override: bool,
+    restart_pending: bool,
     config_dir: PathBuf,
     entries: Vec<ModuleEntry>,
     requires: HashMap<String, Vec<String>>,
@@ -331,7 +490,16 @@ impl App {
     pub fn new(mut opts: Options) -> Result<Self, AppError> {
         let config_dir = absolute_path(&opts.config_dir);
         let logs = Arc::new(LogBuffer::new(2000));
-        let mut settings = opts.settings.take().unwrap_or_default();
+        let file_settings = load_file_settings(&config_dir)?;
+        let mut settings = opts
+            .settings
+            .take()
+            .unwrap_or_else(|| file_settings.clone());
+        let listen_override = opts
+            .listen
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let safe_path_override = opts.safe_path.is_some();
         if let Some(listen) = opts
             .listen
             .as_deref()
@@ -385,9 +553,16 @@ impl App {
             entry.enabled = enabled.contains(entry.id);
         }
 
+        server_name::set(&settings.server_name);
+        gately_i18n::set_server_lang(&settings.language);
+        gately_i18n::set_ui_lang(&settings.ui_language);
         Ok(Self {
             settings,
             boot_settings,
+            file_settings,
+            listen_override,
+            safe_path_override,
+            restart_pending: false,
             config_dir,
             entries,
             requires: opts.requires,
@@ -644,6 +819,52 @@ impl App {
     }
 
     /// 保存设置：校验依赖、更新 GitHubToken provider 并返回是否需要重启。
+    fn module_options(&self) -> Vec<Value> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                let requires: Vec<String> =
+                    self.requires.get(entry.id).cloned().unwrap_or_default();
+                if requires.is_empty() {
+                    json!({"id": entry.id, "title": entry.title})
+                } else {
+                    json!({"id": entry.id, "title": entry.title, "requires": requires})
+                }
+            })
+            .collect()
+    }
+
+    fn persist_settings(&self, settings: &Settings) -> Result<(), AppError> {
+        let bytes =
+            serde_json::to_vec_pretty(settings).map_err(|error| AppError(error.to_string()))?;
+        let store = Store::open(&self.config_dir).map_err(|error| AppError(error.0))?;
+        store
+            .save_raw("gately", &bytes)
+            .map_err(|error| AppError(error.0))
+    }
+
+    fn settings_for_file(
+        &self,
+        mut next: Settings,
+        old: &Settings,
+        safe_changed: bool,
+    ) -> Settings {
+        if self.listen_override && next.listen == old.listen {
+            next.listen = self.file_settings.listen.clone();
+        }
+        if self.safe_path_override && !safe_changed && next.safe_path == old.safe_path {
+            next.safe_path = self.file_settings.safe_path.clone();
+        }
+        next
+    }
+
+    fn apply_runtime(&mut self, settings: &Settings) {
+        server_name::set(&settings.server_name);
+        gately_i18n::set_server_lang(&settings.language);
+        gately_i18n::set_ui_lang(&settings.ui_language);
+        self.token_provider.set(settings.github_token.clone());
+    }
+
     pub fn update_settings(&mut self, mut next: Settings) -> Result<bool, AppError> {
         next.normalize();
         next.validate().map_err(|err| AppError(err.0))?;
@@ -655,10 +876,77 @@ impl App {
             &self.requires,
             next.https_requires_ssl(),
         )?;
-        let restart = self.settings.restart_required(&next);
-        self.token_provider.set(next.github_token.clone());
+        let old = self.settings.clone();
+        for id in &old.disabled_modules {
+            if self.absent.contains(id) && !next.disabled_modules.contains(id) {
+                next.disabled_modules.push(id.clone());
+            }
+        }
+        next.disabled_modules.sort();
+        next.legacy_api_token = old.legacy_api_token.clone();
+        next.ui_language = old.ui_language.clone();
+        next.server_name = old.server_name.clone();
+        next.security_ack = old.security_ack.clone();
+
+        let safe_changed = old.safe_path != next.safe_path;
+        let for_file = self.settings_for_file(next.clone(), &old, safe_changed);
+        let restart = old.restart_required(&next);
+        self.persist_settings(&for_file)?;
+        if safe_changed {
+            if let Err(error) = sync_uci_safe_path(&next.safe_path) {
+                self.logs.push("warn", "app", error.0);
+            }
+        }
+        if self.listen_override {
+            self.file_settings.listen = for_file.listen.clone();
+        }
+        if self.safe_path_override {
+            self.file_settings.safe_path = for_file.safe_path.clone();
+        }
+
+        if self.listen_override {
+            next.listen = old.listen.clone();
+        }
+        if self.safe_path_override && !safe_changed {
+            next.safe_path = old.safe_path.clone();
+        }
+        if restart {
+            self.restart_pending = true;
+        }
+        self.apply_runtime(&next);
         self.settings = next;
         Ok(restart)
+    }
+
+    pub fn set_server_name(&mut self, name: &str) -> Result<(), AppError> {
+        let old = self.settings.clone();
+        if old.server_name == name {
+            server_name::set(name);
+            return Ok(());
+        }
+        let mut next = old.clone();
+        next.server_name = name.to_owned();
+        let for_file = self.settings_for_file(next, &old, false);
+        self.persist_settings(&for_file)?;
+        self.file_settings.server_name = for_file.server_name;
+        self.settings.server_name = name.to_owned();
+        server_name::set(name);
+        Ok(())
+    }
+
+    pub fn set_ui_language(&mut self, language: &str) -> Result<(), AppError> {
+        let old = self.settings.clone();
+        if old.ui_language == language {
+            return Ok(());
+        }
+        let mut next = old.clone();
+        next.ui_language = language.to_owned();
+        let for_file = self.settings_for_file(next, &old, false);
+        self.persist_settings(&for_file)?;
+        self.file_settings.ui_language = for_file.ui_language.clone();
+        self.settings.ui_language = language.to_owned();
+        gately_i18n::set_ui_lang(language);
+        Ok(())
     }
 }
 
@@ -985,20 +1273,307 @@ fn compute_security(
     } else {
         "good"
     };
+    let ack_items: Vec<String> = settings
+        .security_ack
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let acknowledged = level == "warn"
+        && !ack_items.is_empty()
+        && items
+            .iter()
+            .filter(|item| item["status"] != "ok" && item["points"].as_u64().unwrap_or(0) > 0)
+            .all(|item| {
+                ack_items
+                    .iter()
+                    .any(|id| id == item["id"].as_str().unwrap_or(""))
+            });
     json!({
         "score": score,
         "level": level,
         "exposed": exposed,
         "passwordIssue": snapshot.password_issue,
         "items": items,
-        "acknowledged": false,
-        "ackItems": [],
+        "acknowledged": acknowledged,
+        "ackItems": ack_items,
     })
 }
 
 fn security_view(app: &App, snapshot: &Snapshot, request: &Request) -> Value {
     let exposed = listen_exposed(&app.settings().listen) || request_from_public(client_ip(request));
     compute_security(snapshot, app.settings(), exposed, request_secure(request))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UiTheme {
+    family: String,
+    mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    accent: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    radius: String,
+}
+
+fn valid_ui_theme(theme: &UiTheme) -> bool {
+    let family = theme.family.as_bytes();
+    let family_ok = (1..=32).contains(&family.len())
+        && family[0].is_ascii_alphanumeric()
+        && family[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-');
+    let accent_ok = theme.accent.is_empty()
+        || (theme.accent.len() == 7
+            && theme.accent.starts_with('#')
+            && theme.accent[1..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()));
+    family_ok
+        && matches!(theme.mode.as_str(), "light" | "dark" | "auto")
+        && accent_ok
+        && matches!(theme.radius.as_str(), "" | "sharp" | "round")
+}
+
+fn load_ui_theme(config_dir: &Path) -> Result<UiTheme, AppError> {
+    let bytes = match fs::read(config_dir.join("uitheme.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(UiTheme::default()),
+        Err(error) => return Err(AppError(error.to_string())),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| AppError(error.to_string()))
+}
+
+fn save_ui_theme(config_dir: &Path, theme: &UiTheme) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec_pretty(theme).map_err(|error| AppError(error.to_string()))?;
+    let store = Store::open(config_dir).map_err(|error| AppError(error.0))?;
+    store
+        .save_raw("uitheme", &bytes)
+        .map_err(|error| AppError(error.0))
+}
+
+const THIRD_LOGIN_SECRET_MASK: &str = "********";
+
+fn third_login_key(provider: &Value) -> Option<String> {
+    let key = provider.get("key")?.as_str()?.trim().to_ascii_lowercase();
+    (!key.is_empty()).then_some(key)
+}
+
+/// 与 Go `thirdauth.LoginConfig.Normalize` 对齐的 JSON 清理。
+fn normalize_third_login(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let callback = object
+        .get("callbackBase")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().trim_end_matches('/').to_owned());
+    if let Some(callback) = callback {
+        object.insert("callbackBase".into(), json!(callback));
+    }
+    if let Some(allowed) = object.get_mut("allowed").and_then(Value::as_array_mut) {
+        let mut cleaned = Vec::new();
+        for entry in allowed.iter() {
+            match entry.as_str() {
+                Some(text) if !text.trim().is_empty() => cleaned.push(json!(text.trim())),
+                Some(_) => {}
+                None => cleaned.push(entry.clone()),
+            }
+        }
+        *allowed = cleaned;
+    }
+    if let Some(providers) = object.get_mut("providers").and_then(Value::as_array_mut) {
+        for provider in providers.iter_mut() {
+            let Some(provider) = provider.as_object_mut() else {
+                continue;
+            };
+            if let Some(key) = provider.get("key").and_then(Value::as_str) {
+                let key = key.trim().to_ascii_lowercase();
+                provider.insert("key".into(), json!(key));
+            }
+            if let Some(claim) = provider.get("identityClaim").and_then(Value::as_str) {
+                let claim = claim.trim().to_ascii_lowercase();
+                provider.insert("identityClaim".into(), json!(claim));
+            }
+            if let Some(proxy) = provider.get("proxy").and_then(Value::as_str) {
+                let proxy = proxy.trim().to_owned();
+                provider.insert("proxy".into(), json!(proxy));
+            }
+        }
+    }
+}
+
+/// 设置页回传的掩码不能覆盖已保存的 Client Secret。
+fn restore_third_login_secrets(value: &mut Value, old: &Value) {
+    let Some(third_login) = value.get_mut("thirdLogin") else {
+        return;
+    };
+    let mut old = old.clone();
+    normalize_third_login(&mut old);
+    normalize_third_login(third_login);
+    let Some(providers) = third_login
+        .get_mut("providers")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let old_providers = old.get("providers").and_then(Value::as_array);
+    for provider in providers.iter_mut() {
+        if provider.get("clientSecret").and_then(Value::as_str) != Some(THIRD_LOGIN_SECRET_MASK) {
+            continue;
+        }
+        let key = provider
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let secret = old_providers
+            .and_then(|list| {
+                list.iter()
+                    .find(|item| third_login_key(item).as_deref() == Some(key.as_str()))
+            })
+            .and_then(|item| item.get("clientSecret").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(object) = provider.as_object_mut() {
+            object.insert("clientSecret".into(), json!(secret));
+        }
+    }
+}
+
+fn valid_third_login_endpoint(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https" | "socks5" | "socks5h") && !rest.is_empty()
+}
+
+fn valid_third_login_entry(entry: &str) -> bool {
+    let head = entry.split_once(" #").map_or(entry, |(head, _)| head);
+    let Some((provider, identity)) = head.trim().split_once(':') else {
+        return false;
+    };
+    !provider.trim().is_empty() && !identity.trim().is_empty()
+}
+
+/// Go `thirdauth.LoginConfig.Validate` 在设置保存时的 JSON 对应实现。
+fn validate_third_login(value: &Value) -> Result<(), AppError> {
+    let empty = serde_json::Map::new();
+    let config = value.as_object().unwrap_or(&empty);
+    let enabled = config
+        .get("enable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let callback = config
+        .get("callbackBase")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !callback.is_empty() {
+        let Some((scheme, rest)) = callback.split_once("://") else {
+            return Err(AppError("回调基础地址需为不带路径的 http(s) 地址".into()));
+        };
+        if !matches!(scheme, "http" | "https") || rest.is_empty() || rest.contains('/') {
+            return Err(AppError("回调基础地址需为不带路径的 http(s) 地址".into()));
+        }
+    }
+    let providers = config.get("providers").and_then(Value::as_array);
+    let mut keys = HashSet::new();
+    for provider in providers.into_iter().flatten() {
+        let key = provider
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if key.is_empty() || key.chars().any(|c| matches!(c, ':' | ' ' | '/' | '#')) {
+            return Err(AppError(
+                "第三方登录的标识不能为空，且不能包含冒号、空格、斜杠或 #".into(),
+            ));
+        }
+        let client_id = provider
+            .get("clientId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let secret = provider
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if client_id.is_empty() || secret.is_empty() {
+            return Err(AppError(format!(
+                "第三方登录 {key} 缺少 Client ID 或 Secret"
+            )));
+        }
+        let proxy = provider
+            .get("proxy")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !proxy.is_empty() && !valid_third_login_endpoint(proxy) {
+            return Err(AppError(format!("第三方登录 {key} 的代理地址无效")));
+        }
+        let claim = provider
+            .get("identityClaim")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !matches!(claim, "" | "auto" | "email" | "preferred_username" | "sub") {
+            return Err(AppError(format!(
+                "第三方登录 {key} 的身份标识字段 {claim} 无效"
+            )));
+        }
+        if !keys.insert(key) {
+            return Err(AppError(format!("第三方登录标识 {key} 重复")));
+        }
+    }
+    if let Some(allowed) = config.get("allowed").and_then(Value::as_array) {
+        for entry in allowed.iter().filter_map(Value::as_str) {
+            if !valid_third_login_entry(entry) {
+                return Err(AppError(format!(
+                    "第三方身份格式应为 提供方:标识，实际 {entry}"
+                )));
+            }
+        }
+    }
+    if enabled
+        && (callback.is_empty()
+            || providers.is_none_or(|list| list.is_empty())
+            || config
+                .get("allowed")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty))
+    {
+        return Err(AppError(
+            "启用第三方登录需要填写回调基础地址、至少一个登录方式和允许登录的身份".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn mask_third_login(value: &Value) -> Value {
+    let mut masked = value.clone();
+    if let Some(providers) = masked.get_mut("providers").and_then(Value::as_array_mut) {
+        for provider in providers {
+            if let Some(secret) = provider.get_mut("clientSecret") {
+                if secret.as_str().is_some_and(|text| !text.is_empty()) {
+                    *secret = json!(THIRD_LOGIN_SECRET_MASK);
+                }
+            }
+        }
+    }
+    masked
+}
+
+fn third_login_secrets(value: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(providers) = value.get("providers").and_then(Value::as_array) {
+        for provider in providers {
+            if let Some(key) = third_login_key(provider) {
+                let secret = provider
+                    .get("clientSecret")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                out.insert(key, json!(secret));
+            }
+        }
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -1327,7 +1902,8 @@ mod tests {
 
     #[test]
     fn update_settings_refreshes_token_provider() {
-        let mut opts = Options::new("data");
+        let dir = temp_config_dir("token-provider");
+        let mut opts = Options::new(dir);
         opts.settings = Some(gately_core::Settings {
             github_token: "old".into(),
             ..gately_core::Settings::default()
@@ -1626,5 +2202,240 @@ mod tests {
         assert!(!request_from_public("192.168.1.1"));
         assert!(!request_from_public("100.64.0.1"));
         assert!(!request_from_public("::1"));
+    }
+
+    fn temp_config_dir(name: &str) -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("gately-app-{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put_json(handler: &AppHandler, path: &str, value: serde_json::Value) -> Response {
+        let mut request = Request::new("PUT", path);
+        request.body = serde_json::to_vec(&value).unwrap();
+        handler.handle(&request)
+    }
+
+    fn read_config(dir: &std::path::Path, name: &str) -> serde_json::Value {
+        let bytes = std::fs::read(dir.join(format!("{name}.json"))).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn settings_view_masks_secrets_and_exposes_contract_fields() {
+        let dir = temp_config_dir("settings-view");
+        let mut settings = gately_core::Settings {
+            legacy_api_token: "legacy".into(),
+            github_token: "ghp_secret".into(),
+            security_ack: "entry,https".into(),
+            third_login: serde_json::json!({
+                "providers": [{"key": "github", "clientId": "id", "clientSecret": "real-secret"}]
+            }),
+            ..gately_core::Settings::default()
+        };
+        settings.normalize();
+        let mut opts = Options::new(&dir);
+        opts.settings = Some(settings);
+        opts.modules = vec![Box::new(PingModule)];
+        opts.requires = HashMap::from([("ping".into(), vec!["ssl".into()])]);
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        let response = handler.handle(&Request::new("GET", "/api/system/settings"));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["apiToken"], "");
+        assert_eq!(body["githubToken"], "ghp_secret");
+        assert_eq!(
+            body["thirdLogin"]["providers"][0]["clientSecret"],
+            "********"
+        );
+        assert_eq!(body["sessionHours"], 72);
+        assert_eq!(body["restartRequired"], false);
+        assert_eq!(body["gatewayAvailable"], false);
+        assert_eq!(body["securityAck"], "entry,https");
+        assert_eq!(body["modules"][0]["id"], "ping");
+        assert_eq!(body["modules"][0]["requires"][0], "ssl");
+
+        let secrets = handler.handle(&Request::new("GET", "/api/system/settings/secrets"));
+        assert_eq!(
+            json_body(&secrets),
+            serde_json::json!({"github": "real-secret"})
+        );
+    }
+
+    #[test]
+    fn settings_put_preserves_ignored_fields_and_restores_secrets() {
+        let dir = temp_config_dir("settings-put");
+        let settings = gately_core::Settings {
+            legacy_api_token: "legacy".into(),
+            ui_language: "ja".into(),
+            server_name: "kept-name".into(),
+            security_ack: "entry".into(),
+            third_login: serde_json::json!({
+                "providers": [{"key": "github", "clientId": "id", "clientSecret": "real-secret"}]
+            }),
+            ..gately_core::Settings::default()
+        };
+        let mut opts = Options::new(&dir);
+        opts.settings = Some(settings);
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        let mut body = json_body(&handler.handle(&Request::new("GET", "/api/system/settings")));
+        body["listen"] = serde_json::json!(":18081");
+        body["apiToken"] = serde_json::json!("attacker-token");
+        body["uiLanguage"] = serde_json::json!("en");
+        body["serverName"] = serde_json::json!("attacker-name");
+        body["securityAck"] = serde_json::json!("https");
+        let response = put_json(&handler, "/api/system/settings", body);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let view = json_body(&response);
+        assert_eq!(view["apiToken"], "");
+        assert_eq!(view["uiLanguage"], "ja");
+        assert_eq!(view["serverName"], "kept-name");
+        assert_eq!(view["securityAck"], "entry");
+        assert_eq!(view["restartRequired"], true);
+        assert_eq!(
+            view["thirdLogin"]["providers"][0]["clientSecret"],
+            "********"
+        );
+
+        let secrets = handler.handle(&Request::new("GET", "/api/system/settings/secrets"));
+        assert_eq!(
+            json_body(&secrets),
+            serde_json::json!({"github": "real-secret"})
+        );
+
+        let saved = read_config(&dir, "gately");
+        assert_eq!(saved["apiToken"], "legacy");
+        assert_eq!(saved["uiLanguage"], "ja");
+        assert_eq!(saved["serverName"], "kept-name");
+        assert_eq!(saved["securityAck"], "entry");
+        assert_eq!(
+            saved["thirdLogin"]["providers"][0]["clientSecret"],
+            "real-secret"
+        );
+    }
+
+    #[test]
+    fn settings_put_rejects_invalid_payloads() {
+        let dir = temp_config_dir("settings-invalid");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let mut request = Request::new("PUT", "/api/system/settings");
+        request.body = b"{".to_vec();
+        assert_eq!(handler.handle(&request).status, 400);
+
+        let body = serde_json::json!({
+            "thirdLogin": {"enable": true, "providers": []}
+        });
+        assert_eq!(put_json(&handler, "/api/system/settings", body).status, 400);
+    }
+
+    #[test]
+    fn server_name_endpoint_normalizes_and_persists() {
+        let dir = temp_config_dir("server-name");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let response = put_json(
+            &handler,
+            "/api/system/server-name",
+            serde_json::json!({"serverName": "  My NAS  "}),
+        );
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["custom"], "My NAS");
+        assert!(!body["serverName"].as_str().unwrap().is_empty());
+        assert_eq!(read_config(&dir, "gately")["serverName"], "My NAS");
+    }
+
+    #[test]
+    fn ui_theme_round_trip_and_validation() {
+        let dir = temp_config_dir("ui-theme");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let initial = handler.handle(&Request::new("GET", "/api/account/ui-theme"));
+        assert_eq!(initial.status, 200);
+        assert_eq!(json_body(&initial)["family"], "");
+
+        let theme = serde_json::json!({
+            "family": "nord",
+            "mode": "dark",
+            "accent": "#3b82f6",
+            "radius": "round"
+        });
+        let saved = put_json(&handler, "/api/account/ui-theme", theme.clone());
+        assert_eq!(saved.status, 200);
+        assert_eq!(json_body(&saved), theme);
+
+        let reloaded = handler.handle(&Request::new("GET", "/api/account/ui-theme"));
+        assert_eq!(json_body(&reloaded), theme);
+        assert_eq!(read_config(&dir, "uitheme"), theme);
+
+        let invalid = serde_json::json!({"family": "nord", "mode": "dark", "accent": "blue"});
+        assert_eq!(
+            put_json(&handler, "/api/account/ui-theme", invalid).status,
+            400
+        );
+        assert_eq!(read_config(&dir, "uitheme"), theme);
+    }
+
+    #[test]
+    fn ui_language_normalizes_and_persists() {
+        let dir = temp_config_dir("ui-language");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let response = put_json(
+            &handler,
+            "/api/account/ui-language",
+            serde_json::json!({"language": "EN-us"}),
+        );
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["uiLanguage"], "en");
+        assert_eq!(read_config(&dir, "gately")["uiLanguage"], "en");
+
+        assert_eq!(
+            put_json(
+                &handler,
+                "/api/account/ui-language",
+                serde_json::json!({"language": "xx"})
+            )
+            .status,
+            400
+        );
+    }
+
+    #[test]
+    fn security_acknowledgement_matches_go_rules() {
+        let snapshot = Snapshot {
+            username: "ops".into(),
+            password_issue: String::new(),
+            totp: true,
+            passkeys: 0,
+            password_login_off: false,
+            max_fail: 5,
+            lock_duration_secs: 900,
+        };
+        let settings = gately_core::Settings::default();
+        let status = compute_security(&snapshot, &settings, true, false);
+        assert_eq!(status["score"], 75);
+        assert_eq!(status["level"], "warn");
+        assert_eq!(status["acknowledged"], false);
+
+        let acked = gately_core::Settings {
+            security_ack: "entry,https".into(),
+            ..settings
+        };
+        let status = compute_security(&snapshot, &acked, true, false);
+        assert_eq!(status["acknowledged"], true);
+        assert_eq!(status["ackItems"][0], "entry");
     }
 }

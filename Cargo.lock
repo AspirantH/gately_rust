@@ -103,9 +103,12 @@ dependencies = [
  "gately-config",
  "gately-core",
  "gately-http",
+ "gately-i18n",
  "gately-logbuf",
  "gately-module",
  "gately-openports",
+ "gately-servername",
+ "serde",
  "serde_json",
 ]
 
