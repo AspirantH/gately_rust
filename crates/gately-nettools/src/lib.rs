@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1790,7 +1790,7 @@ fn speed_tool(
         "下载测速：{}，4 路并发，持续 {} 秒",
         parsed.host, seconds
     ));
-    let total = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(Mutex::new(0u64));
     let first_error = Arc::new(Mutex::new(None::<String>));
     let deadline = Instant::now() + duration;
     let mut handles = Vec::new();
@@ -1803,7 +1803,9 @@ fn speed_tool(
             while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 match http_download(&target, &cancel, Duration::from_secs(2)) {
                     Ok(bytes) => {
-                        total.fetch_add(bytes, Ordering::Relaxed);
+                        let mut total_guard =
+                            total.lock().unwrap_or_else(|error| error.into_inner());
+                        *total_guard = total_guard.wrapping_add(bytes);
                     }
                     Err(error) => {
                         if !cancel.load(Ordering::Relaxed) {
@@ -1822,7 +1824,7 @@ fn speed_tool(
     let mut last = 0;
     while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(200));
-        let current = total.load(Ordering::Relaxed);
+        let current = *total.lock().unwrap_or_else(|error| error.into_inner());
         if current > last {
             out.line(format!(
                 "{:.1} Mbps",
@@ -1834,7 +1836,7 @@ fn speed_tool(
     for handle in handles {
         let _ = handle.join();
     }
-    let got = total.load(Ordering::Relaxed);
+    let got = *total.lock().unwrap_or_else(|error| error.into_inner());
     let elapsed = begun.elapsed().as_secs_f64().max(0.001);
     if got == 0 {
         let error = first_error

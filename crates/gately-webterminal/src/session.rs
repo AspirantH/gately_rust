@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -314,8 +314,8 @@ struct HubState {
 pub(crate) struct Hub {
     state: Mutex<HubState>,
     policy: Mutex<Policy>,
-    next_client: AtomicU64,
-    next_sequence: AtomicU64,
+    next_client: Mutex<u64>,
+    next_sequence: Mutex<u64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -324,8 +324,8 @@ impl Hub {
         Self {
             state: Mutex::new(HubState::default()),
             policy: Mutex::new(Policy::from(settings)),
-            next_client: AtomicU64::new(1),
-            next_sequence: AtomicU64::new(0),
+            next_client: Mutex::new(1),
+            next_sequence: Mutex::new(0),
             stop: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -555,7 +555,12 @@ impl Hub {
         rows: i32,
         notice: Option<String>,
     ) -> Result<Arc<dyn WebSocketConnection>, io::Error> {
-        let client_id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        let client_id = {
+            let mut next = self.next_client.lock().unwrap_or_else(|e| e.into_inner());
+            let id = *next;
+            *next = id.wrapping_add(1);
+            id
+        };
         let policy = self
             .policy
             .lock()
@@ -777,17 +782,23 @@ fn frame(frame: Frame) -> WebSocketFrame {
     }
 }
 
-fn new_session_id(sequence: &AtomicU64) -> String {
+fn new_session_id(sequence: &Mutex<u64>) -> String {
     let mut bytes = [0u8; 8];
     let from_urandom = File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
         .is_ok();
     if !from_urandom {
+        let increment = {
+            let mut next = sequence.lock().unwrap_or_else(|e| e.into_inner());
+            let value = *next;
+            *next = value.wrapping_add(1);
+            value.rotate_left(17)
+        };
         let value = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64
-            ^ sequence.fetch_add(1, Ordering::Relaxed).rotate_left(17);
+            ^ increment;
         bytes = value.to_be_bytes();
     }
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

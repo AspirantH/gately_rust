@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::thread::JoinHandle;
@@ -572,29 +572,39 @@ struct AttemptState {
     last_seen: Option<SystemTime>,
 }
 
-/// 一条规则的原子运行统计。
+/// 一条规则的运行统计；用 Mutex 以兼容没有 64 位原子的目标。
 #[derive(Debug)]
 pub struct JailStats {
-    matches: AtomicI64,
-    bans: AtomicI64,
+    matches: Mutex<i64>,
+    bans: Mutex<i64>,
 }
 
 impl Default for JailStats {
     fn default() -> Self {
         Self {
-            matches: AtomicI64::new(0),
-            bans: AtomicI64::new(0),
+            matches: Mutex::new(0),
+            bans: Mutex::new(0),
         }
     }
 }
 
 impl JailStats {
     pub fn matches(&self) -> i64 {
-        self.matches.load(Ordering::Relaxed)
+        *self.matches.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn bans(&self) -> i64 {
-        self.bans.load(Ordering::Relaxed)
+        *self.bans.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn record_match(&self) {
+        let mut matches = self.matches.lock().unwrap_or_else(|e| e.into_inner());
+        *matches = matches.wrapping_add(1);
+    }
+
+    fn record_ban(&self) {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        *bans = bans.wrapping_add(1);
     }
 }
 
@@ -698,7 +708,7 @@ impl JailRunner {
 
     /// 记录一次命中；`line` 只在触发封禁时调用。
     pub fn record(&self, addr: IpAddr, line: &dyn Fn() -> String) {
-        self.stats.matches.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_match();
         if self.store.ignored(addr) {
             return;
         }
@@ -728,7 +738,7 @@ impl JailRunner {
         }
         state.attempts.remove(&key);
         drop(state);
-        self.stats.bans.fetch_add(1, Ordering::Relaxed);
+        self.stats.record_ban();
 
         let reason = match self.jail.source.as_str() {
             SOURCE_TLS => format!(

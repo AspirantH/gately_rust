@@ -15,11 +15,10 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+static NEXT_KEY: Mutex<u64> = Mutex::new(1);
 
 #[derive(Debug)]
 struct State {
@@ -952,7 +951,12 @@ fn new_key() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let sequence = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+    let sequence = {
+        let mut next_key = NEXT_KEY.lock().unwrap_or_else(|error| error.into_inner());
+        let sequence = *next_key;
+        *next_key = sequence.wrapping_add(1);
+        sequence
+    };
     format!("{nanos:x}{sequence:04x}")
 }
 
