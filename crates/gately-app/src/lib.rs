@@ -6,7 +6,10 @@
 use gately_apitoken::{
     matches_scopes, required_scope, Manager as TokenManager, ANY, DENIED, LEVEL_READ,
 };
-use gately_auth::{token_from_request, AccountManager, Role, Snapshot, ROLE_ADMIN, ROLE_READONLY};
+use gately_auth::{
+    check_password_strength, new_totp_secret, token_from_request, totp_url, validate_totp,
+    AccountManager, AuthError, Role, Snapshot, COOKIE_NAME, ROLE_ADMIN, ROLE_READONLY,
+};
 use gately_config::Store;
 use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
 use gately_http::{match_path, Handler};
@@ -52,6 +55,7 @@ struct AuthState {
 pub struct AppHandler {
     app: Arc<Mutex<App>>,
     auth: Option<AuthState>,
+    pending_totp: Mutex<String>,
 }
 
 impl AppHandler {
@@ -59,6 +63,7 @@ impl AppHandler {
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: None,
+            pending_totp: Mutex::new(String::new()),
         }
     }
 
@@ -82,6 +87,7 @@ impl AppHandler {
                 accounts: Mutex::new(accounts),
                 tokens: Mutex::new(tokens),
             }),
+            pending_totp: Mutex::new(String::new()),
         }
     }
 
@@ -148,32 +154,41 @@ impl AppHandler {
         let method = request.method.to_ascii_uppercase();
         let mut app = self.app.lock().unwrap_or_else(|error| error.into_inner());
         let path = app.strip_safe_path(&request.path)?.to_owned();
-        if method == "GET" {
-            return match path.as_str() {
-                "/api/session" => Some(self.session_view(&app, request)),
-                "/api/status" => Some(Response::json(200, app.status_view().to_string())),
-                "/api/system/info" => Some(Response::json(200, app.system_info_view().to_string())),
-                "/api/system/security" => {
-                    let snapshot = self.account_snapshot();
-                    Some(Response::json(
+        match method.as_str() {
+            "GET" => {
+                return match path.as_str() {
+                    "/api/session" => Some(self.session_view(&app, request)),
+                    "/api/status" => Some(Response::json(200, app.status_view().to_string())),
+                    "/api/system/info" => {
+                        Some(Response::json(200, app.system_info_view().to_string()))
+                    }
+                    "/api/system/security" => {
+                        let snapshot = self.account_snapshot();
+                        Some(Response::json(
+                            200,
+                            security_view(&app, &snapshot, request).to_string(),
+                        ))
+                    }
+                    "/api/system/settings" => Some(self.settings_view(&app)),
+                    "/api/system/settings/secrets" => Some(Response::json(
                         200,
-                        security_view(&app, &snapshot, request).to_string(),
-                    ))
-                }
-                "/api/system/settings" => Some(self.settings_view(&app)),
-                "/api/system/settings/secrets" => Some(Response::json(
-                    200,
-                    third_login_secrets(&app.settings().third_login).to_string(),
-                )),
-                "/api/account/ui-theme" => match load_ui_theme(app.config_dir()) {
-                    Ok(theme) => Some(json_response(serde_json::to_value(theme).unwrap())),
-                    Err(error) => Some(json_error(500, &error.0)),
-                },
-                _ => None,
-            };
-        }
-        if method != "PUT" {
-            return None;
+                        third_login_secrets(&app.settings().third_login).to_string(),
+                    )),
+                    "/api/account/ui-theme" => match load_ui_theme(app.config_dir()) {
+                        Ok(theme) => Some(json_response(serde_json::to_value(theme).unwrap())),
+                        Err(error) => Some(json_error(500, &error.0)),
+                    },
+                    "/api/account/password-login" => Some(self.password_login_view()),
+                    "/api/account/totp" => Some(self.totp_status()),
+                    "/api/account/users" => Some(self.user_list_view()),
+                    "/api/account/passkeys" => Some(self.passkey_list_view()),
+                    _ => None,
+                };
+            }
+            "POST" => return self.handle_admin_post(&app, &path, request),
+            "DELETE" => return self.handle_admin_delete(&app, &path),
+            "PUT" => {}
+            _ => return None,
         }
         match path.as_str() {
             "/api/system/settings" => {
@@ -262,7 +277,314 @@ impl AppHandler {
                 }
                 Some(json_response(json!({"uiLanguage": language})))
             }
+            "/api/account" => Some(self.handle_account_put(request)),
+            "/api/account/password-login" => Some(self.handle_password_login_put(request)),
+            _ => match_path("/api/account/users/{name}", path.as_str())
+                .map(|params| self.handle_user_password(request, &params[0].1)),
+        }
+    }
+
+    fn password_login_view(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        json_response(json!({
+            "disabled": accounts.password_login_off(),
+            "passkeys": accounts.passkeys().len(),
+        }))
+    }
+
+    fn totp_status(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        json_response(json!({"enabled": accounts.totp_enabled()}))
+    }
+
+    fn user_list_view(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        json_response(serde_json::to_value(accounts.users()).unwrap())
+    }
+
+    fn passkey_list_view(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        json_response(serde_json::to_value(accounts.passkeys()).unwrap())
+    }
+
+    fn handle_account_put(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(old_password) = body.get("oldPassword").and_then(Value::as_str) else {
+            return json_error(400, "oldPassword 不能为空");
+        };
+        let Some(username) = body.get("username").and_then(Value::as_str) else {
+            return json_error(400, "username 不能为空");
+        };
+        let Some(new_password) = body.get("newPassword").and_then(Value::as_str) else {
+            return json_error(400, "newPassword 不能为空");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match accounts.change_credentials(old_password, username, new_password) {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => auth_error_response(error),
+        }
+    }
+
+    fn handle_password_login_put(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(password) = body.get("password").and_then(Value::as_str) else {
+            return json_error(400, "password 不能为空");
+        };
+        let Some(disabled) = body.get("disabled").and_then(Value::as_bool) else {
+            return json_error(400, "disabled 无效");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match accounts.set_password_login_off(password, disabled) {
+            Ok(()) => json_response(json!({"disabled": accounts.password_login_off()})),
+            Err(error) => auth_error_response(error),
+        }
+    }
+
+    fn handle_admin_post(&self, _app: &App, path: &str, request: &Request) -> Option<Response> {
+        match path {
+            "/api/account/password-check" => Some(self.handle_password_check(request)),
+            "/api/account/sessions/revoke" => Some(self.handle_sessions_revoke()),
+            "/api/account/totp/setup" => Some(self.handle_totp_setup()),
+            "/api/account/totp/enable" => Some(self.handle_totp_enable(request)),
+            "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
+            "/api/account/users" => Some(self.handle_user_create(request)),
             _ => None,
+        }
+    }
+
+    fn handle_admin_delete(&self, _app: &App, path: &str) -> Option<Response> {
+        let params = match_path("/api/account/users/{name}", path)?;
+        Some(self.handle_user_delete(&params[0].1))
+    }
+
+    fn handle_password_check(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(password) = body.get("password").and_then(Value::as_str) else {
+            return json_error(400, "password 不能为空");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let submitted = body
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let username = if submitted.is_empty() {
+            accounts.username().to_owned()
+        } else {
+            submitted.to_owned()
+        };
+        match check_password_strength(&username, password) {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(AuthError::WeakPassword { code, .. }) => {
+                json_response(json!({"ok": false, "code": code}))
+            }
+            Err(error) => auth_error_response(error),
+        }
+    }
+
+    fn handle_sessions_revoke(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = accounts.revoke_all() {
+            return json_error(500, &error.to_string());
+        }
+        let mut response = json_response(json!({"ok": true}));
+        response.headers.push((
+            "set-cookie".into(),
+            format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+        ));
+        response
+    }
+
+    fn handle_totp_setup(&self) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let username = accounts.username().to_owned();
+        let secret = new_totp_secret();
+        let url = totp_url(&secret, &username);
+        *self
+            .pending_totp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = secret.clone();
+        json_response(json!({"secret": secret, "url": url}))
+    }
+
+    fn handle_totp_enable(&self, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let (password, code) = match password_code_body(&body) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let secret = self
+            .pending_totp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if secret.is_empty() {
+            return json_error(400, "请先生成密钥");
+        }
+        if !validate_totp(&secret, code, unix_now()) {
+            return json_error(400, "验证码错误，请确认验证器时间同步");
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = accounts.set_totp(password, "", &secret) {
+            return auth_error_response(error);
+        }
+        *self
+            .pending_totp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = String::new();
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_totp_disable(&self, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let (password, code) = match password_code_body(&body) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match accounts.set_totp(password, code, "") {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => auth_error_response(error),
+        }
+    }
+
+    fn handle_user_create(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(username) = body.get("username").and_then(Value::as_str) else {
+            return json_error(400, "username 不能为空");
+        };
+        let Some(password) = body.get("password").and_then(Value::as_str) else {
+            return json_error(400, "password 不能为空");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = accounts.add_user(username, password) {
+            return auth_error_response(error);
+        }
+        json_response(serde_json::to_value(accounts.users()).unwrap())
+    }
+
+    fn handle_user_password(&self, request: &Request, name: &str) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(password) = body.get("password").and_then(Value::as_str) else {
+            return json_error(400, "password 不能为空");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match accounts.set_user_password(name, password) {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => user_error_response(error),
+        }
+    }
+
+    fn handle_user_delete(&self, name: &str) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let mut accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match accounts.delete_user(name) {
+            Ok(()) => json_response(serde_json::to_value(accounts.users()).unwrap()),
+            Err(error) => user_error_response(error),
         }
     }
 
@@ -370,6 +692,27 @@ fn json_error(status: u16, message: &str) -> Response {
 
 fn json_response(value: Value) -> Response {
     Response::json(200, value.to_string())
+}
+
+fn auth_error_response(error: AuthError) -> Response {
+    json_error(400, &error.to_string())
+}
+
+fn user_error_response(error: AuthError) -> Response {
+    let missing = matches!(&error, AuthError::InvalidInput(text) if text == "账号不存在");
+    json_error(if missing { 404 } else { 400 }, &error.to_string())
+}
+
+fn password_code_body(body: &Value) -> Result<(&str, &str), Response> {
+    let password = body
+        .get("password")
+        .and_then(Value::as_str)
+        .ok_or_else(|| json_error(400, "password 不能为空"))?;
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| json_error(400, "code 不能为空"))?;
+    Ok((password, code))
 }
 
 fn parse_json_body(request: &Request) -> Result<Value, Response> {
@@ -1579,8 +1922,8 @@ fn third_login_secrets(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_security, listen_exposed, request_from_public, resolve_enabled, validate_disabled,
-        App, AppHandler, Options, RouteStatus, Snapshot,
+        compute_security, listen_exposed, request_from_public, resolve_enabled, unix_now,
+        validate_disabled, App, AppHandler, Options, RouteStatus, Snapshot,
     };
     use gately_apitoken::{Input, Manager as TokenManager};
     use gately_auth::{AccountManager, DEFAULT_PASSWORD};
@@ -2437,5 +2780,354 @@ mod tests {
         let status = compute_security(&snapshot, &acked, true, false);
         assert_eq!(status["acknowledged"], true);
         assert_eq!(status["ackItems"][0], "entry");
+    }
+
+    fn bearer_json(method: &str, path: &str, token: &str, value: serde_json::Value) -> Request {
+        let mut request = bearer(method, path, token);
+        request.body = serde_json::to_vec(&value).unwrap();
+        request
+    }
+
+    fn issue_admin(fixtures: &AuthFixtures) -> String {
+        let auth = fixtures.handler.auth.as_ref().unwrap();
+        auth.accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .issue_admin()
+            .token
+    }
+
+    #[test]
+    fn account_credentials_and_password_check_endpoints() {
+        let fixtures = auth_fixtures();
+        let weak = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/password-check",
+            &fixtures.session,
+            serde_json::json!({"username": "admin", "password": "short"}),
+        ));
+        assert_eq!(weak.status, 200);
+        assert_eq!(json_body(&weak)["ok"], false);
+        assert_eq!(json_body(&weak)["code"], "tooShort");
+
+        let strong = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/password-check",
+            &fixtures.session,
+            serde_json::json!({"username": "admin", "password": "Tide-Lamp-47-Oak"}),
+        ));
+        assert_eq!(strong.status, 200);
+        assert_eq!(json_body(&strong)["ok"], true);
+
+        let changed = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account",
+            &fixtures.session,
+            serde_json::json!({
+                "oldPassword": DEFAULT_PASSWORD,
+                "username": "owner",
+                "newPassword": "Tide-Lamp-47-Oak"
+            }),
+        ));
+        assert_eq!(
+            changed.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&changed.body)
+        );
+        assert_eq!(json_body(&changed)["ok"], true);
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/session", &fixtures.session))
+                .status,
+            401
+        );
+
+        let new_session = {
+            let auth = fixtures.handler.auth.as_ref().unwrap();
+            auth.accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .login("1.2.3.4", "owner", "Tide-Lamp-47-Oak")
+                .unwrap()
+                .token
+        };
+        let session = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/session", &new_session));
+        assert_eq!(session.status, 200);
+        assert_eq!(json_body(&session)["username"], "owner");
+
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_json(
+                    "PUT",
+                    "/api/account",
+                    &fixtures.status_token,
+                    serde_json::json!({"oldPassword": "x", "username": "x", "newPassword": "y"})
+                ))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn password_login_endpoint_requires_passkey_and_password() {
+        let fixtures = auth_fixtures();
+        let initial = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/account/password-login",
+            &fixtures.session,
+        ));
+        assert_eq!(
+            json_body(&initial),
+            serde_json::json!({"disabled": false, "passkeys": 0})
+        );
+
+        let without_key = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account/password-login",
+            &fixtures.session,
+            serde_json::json!({"password": DEFAULT_PASSWORD, "disabled": true}),
+        ));
+        assert_eq!(without_key.status, 400);
+
+        {
+            let auth = fixtures.handler.auth.as_ref().unwrap();
+            auth.accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .add_passkey(
+                    DEFAULT_PASSWORD,
+                    serde_json::json!({
+                        "id": "cred-1",
+                        "name": "test key",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }),
+                )
+                .unwrap();
+        }
+        let disabled = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account/password-login",
+            &fixtures.session,
+            serde_json::json!({"password": DEFAULT_PASSWORD, "disabled": true}),
+        ));
+        assert_eq!(disabled.status, 200);
+        assert_eq!(json_body(&disabled)["disabled"], true);
+
+        let status = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/account/password-login",
+            &fixtures.session,
+        ));
+        assert_eq!(
+            json_body(&status),
+            serde_json::json!({"disabled": true, "passkeys": 1})
+        );
+
+        let keys =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/account/passkeys", &fixtures.session));
+        assert_eq!(keys.status, 200);
+        assert_eq!(json_body(&keys)[0]["id"], "cred-1");
+    }
+
+    #[test]
+    fn sessions_revoke_invalidates_sessions_but_not_api_tokens() {
+        let fixtures = auth_fixtures();
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.status_token))
+                .status,
+            200
+        );
+        let response = fixtures.handler.handle(&bearer(
+            "POST",
+            "/api/account/sessions/revoke",
+            &fixtures.session,
+        ));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["ok"], true);
+        assert!(response
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("set-cookie")
+                && value.contains("gately_token=")));
+
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/session", &fixtures.session))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/session", &fixtures.viewer))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.status_token))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "POST",
+                    "/api/account/sessions/revoke",
+                    &fixtures.status_token
+                ))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn user_management_endpoints_round_trip() {
+        let fixtures = auth_fixtures();
+        let initial =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/account/users", &fixtures.session));
+        assert_eq!(initial.status, 200);
+        assert_eq!(json_body(&initial).as_array().unwrap().len(), 1);
+
+        let created = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/users",
+            &fixtures.session,
+            serde_json::json!({"username": "editor", "password": "Tide-Lamp-47-Oak"}),
+        ));
+        assert_eq!(created.status, 200);
+        assert_eq!(json_body(&created).as_array().unwrap().len(), 2);
+
+        let reset = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account/users/editor",
+            &fixtures.session,
+            serde_json::json!({"password": "Amber-Frost-73-River"}),
+        ));
+        assert_eq!(reset.status, 200);
+        assert_eq!(json_body(&reset)["ok"], true);
+
+        let deleted = fixtures.handler.handle(&bearer(
+            "DELETE",
+            "/api/account/users/editor",
+            &fixtures.session,
+        ));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(json_body(&deleted).as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_json(
+                    "PUT",
+                    "/api/account/users/missing",
+                    &fixtures.session,
+                    serde_json::json!({"password": "Tide-Lamp-47-Oak"})
+                ))
+                .status,
+            404
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "DELETE",
+                    "/api/account/users/missing",
+                    &fixtures.session
+                ))
+                .status,
+            404
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/account/users", &fixtures.viewer))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn totp_endpoints_round_trip() {
+        let fixtures = auth_fixtures();
+        let initial =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/account/totp", &fixtures.session));
+        assert_eq!(json_body(&initial), serde_json::json!({"enabled": false}));
+
+        let early = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/totp/enable",
+            &fixtures.session,
+            serde_json::json!({"password": DEFAULT_PASSWORD, "code": "000000"}),
+        ));
+        assert_eq!(early.status, 400);
+
+        let setup = fixtures.handler.handle(&bearer(
+            "POST",
+            "/api/account/totp/setup",
+            &fixtures.session,
+        ));
+        assert_eq!(setup.status, 200);
+        let body = json_body(&setup);
+        let secret = body["secret"].as_str().unwrap().to_owned();
+        assert!(!secret.is_empty());
+        assert!(body["url"].as_str().unwrap().starts_with("otpauth://totp/"));
+
+        let code = gately_auth::totp_code(&secret, unix_now() / gately_auth::TOTP_PERIOD).unwrap();
+        let enabled = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/totp/enable",
+            &fixtures.session,
+            serde_json::json!({"password": DEFAULT_PASSWORD, "code": code}),
+        ));
+        assert_eq!(
+            enabled.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&enabled.body)
+        );
+        assert_eq!(json_body(&enabled)["ok"], true);
+
+        let admin = issue_admin(&fixtures);
+        let status = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/account/totp", &admin));
+        assert_eq!(json_body(&status), serde_json::json!({"enabled": true}));
+
+        let code = gately_auth::totp_code(&secret, unix_now() / gately_auth::TOTP_PERIOD).unwrap();
+        let disabled = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/account/totp/disable",
+            &admin,
+            serde_json::json!({"password": DEFAULT_PASSWORD, "code": code}),
+        ));
+        assert_eq!(
+            disabled.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&disabled.body)
+        );
+
+        let admin = issue_admin(&fixtures);
+        let status = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/account/totp", &admin));
+        assert_eq!(json_body(&status), serde_json::json!({"enabled": false}));
     }
 }
