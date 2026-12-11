@@ -106,6 +106,7 @@ dependencies = [
  "gately-logbuf",
  "gately-module",
  "gately-openports",
+ "serde_json",
 ]
 
 [[package]]

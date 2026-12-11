@@ -962,6 +962,18 @@ pub struct UserView {
     pub role: String,
 }
 
+/// Go `auth.Snapshot` 的只读安全状态，供管理端安全评分使用。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub username: String,
+    pub password_issue: String,
+    pub totp: bool,
+    pub passkeys: usize,
+    pub password_login_off: bool,
+    pub max_fail: usize,
+    pub lock_duration_secs: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyView {
     pub id: String,
@@ -1469,6 +1481,18 @@ impl AccountManager {
 
     pub fn password_login_off(&self) -> bool {
         self.account.password_login_off
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            username: self.account.username.clone(),
+            password_issue: self.password_issue().to_owned(),
+            totp: self.totp_enabled(),
+            passkeys: self.account.passkeys.len(),
+            password_login_off: self.account.password_login_off,
+            max_fail: self.guard.max_fail,
+            lock_duration_secs: self.guard.lock_secs,
+        }
     }
 
     /// 为已通过第三方验证的管理员直接签发会话。
@@ -2760,6 +2784,38 @@ mod account_manager_tests {
         let mut weak = manager_at(temp_store(), clock_at(1000));
         weak.ensure_initialized(Some("weakpass".into())).unwrap();
         assert_eq!(weak.password_issue(), "weak");
+    }
+
+    #[test]
+    fn snapshot_reports_security_state() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        assert_eq!(
+            manager.snapshot(),
+            Snapshot {
+                username: "admin".into(),
+                password_issue: "default".into(),
+                totp: false,
+                passkeys: 0,
+                password_login_off: false,
+                max_fail: MAX_FAILURES,
+                lock_duration_secs: LOCK_DURATION_SECS,
+            }
+        );
+
+        manager
+            .add_passkey(
+                DEFAULT_PASSWORD,
+                serde_json::json!({"id": "credential", "name": "Key"}),
+            )
+            .unwrap();
+        manager
+            .set_totp(DEFAULT_PASSWORD, "", &new_totp_secret())
+            .unwrap();
+        let snapshot = manager.snapshot();
+        assert!(snapshot.totp);
+        assert_eq!(snapshot.passkeys, 1);
+        assert_eq!(snapshot.password_issue, "default");
     }
 
     fn passkey_credential(id: &str, name: &str, count: u64) -> serde_json::Value {

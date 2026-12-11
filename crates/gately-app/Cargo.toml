@@ -13,3 +13,4 @@ gately-http = { path = "../gately-http" }
 gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
 gately-openports = { path = "../gately-openports" }
+serde_json = "1"

@@ -6,17 +6,20 @@
 use gately_apitoken::{
     matches_scopes, required_scope, Manager as TokenManager, ANY, DENIED, LEVEL_READ,
 };
-use gately_auth::{token_from_request, AccountManager, Role, ROLE_ADMIN, ROLE_READONLY};
+use gately_auth::{token_from_request, AccountManager, Role, Snapshot, ROLE_ADMIN, ROLE_READONLY};
 use gately_config::Store;
 use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
 use gately_http::{match_path, Handler};
 use gately_logbuf::LogBuffer;
 use gately_module::{Env, Identity, Module, Request, Response, Runtime};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppError(pub String);
@@ -135,6 +138,65 @@ impl AppHandler {
         }
         Ok(authenticated)
     }
+
+    /// 管理端只读接口：`/api/session` 需要认证管理器，其余视图由 `App` 生成。
+    fn handle_admin(&self, request: &Request) -> Option<Response> {
+        if !request.method.eq_ignore_ascii_case("GET") {
+            return None;
+        }
+        let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+        let path = app.strip_safe_path(&request.path)?.to_owned();
+        match path.as_str() {
+            "/api/session" => {
+                let identity = request.identity.clone().unwrap_or(Identity {
+                    user: "admin".into(),
+                    role: ROLE_ADMIN.into(),
+                });
+                let issue = if identity.role == ROLE_ADMIN {
+                    self.auth
+                        .as_ref()
+                        .map(|auth| {
+                            auth.accounts
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .snapshot()
+                                .password_issue
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let body = json!({
+                    "username": identity.user,
+                    "role": identity.role,
+                    "disabledModules": app.disabled_module_ids(),
+                    "absentModules": app.absent_module_ids(),
+                    "defaultPassword": issue == "default",
+                    "passwordIssue": issue,
+                });
+                Some(Response::json(200, body.to_string()))
+            }
+            "/api/status" => Some(Response::json(200, app.status_view().to_string())),
+            "/api/system/info" => Some(Response::json(200, app.system_info_view().to_string())),
+            "/api/system/security" => {
+                let snapshot = self
+                    .auth
+                    .as_ref()
+                    .map(|auth| {
+                        auth.accounts
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .snapshot()
+                    })
+                    .unwrap_or_default();
+                Some(Response::json(
+                    200,
+                    security_view(&app, &snapshot, request).to_string(),
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn is_public_route(method: &str, path: &str) -> bool {
@@ -191,6 +253,9 @@ impl Handler for AppHandler {
             Ok(request) => request,
             Err(response) => return response,
         };
+        if let Some(response) = self.handle_admin(&request) {
+            return response;
+        }
         self.app
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -259,6 +324,7 @@ pub struct App {
     absent: HashSet<String>,
     token_provider: GitHubTokenProvider,
     logs: Arc<LogBuffer>,
+    started_at: i64,
 }
 
 impl App {
@@ -328,6 +394,7 @@ impl App {
             absent: opts.absent,
             token_provider,
             logs,
+            started_at: unix_now(),
         })
     }
 
@@ -417,6 +484,99 @@ impl App {
         }
     }
 
+    fn disabled_module_ids(&self) -> Vec<&'static str> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.enabled)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    fn absent_module_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.absent.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn build_profile(&self) -> Value {
+        let absent = self.absent_module_ids();
+        let custom = !absent.is_empty();
+        let absent: Vec<Value> = absent
+            .iter()
+            .map(|id| json!({"id": id, "title": id}))
+            .collect();
+        json!({
+            "custom": custom,
+            "modules": self.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            "absent": absent,
+            "languages": ["zh-CN"],
+        })
+    }
+
+    fn status_view(&self) -> Value {
+        let modules: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "id": entry.id,
+                    "title": entry.title,
+                    "enabled": entry.enabled,
+                })
+            })
+            .collect();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("GATELY_COMMIT").unwrap_or(""),
+            "buildDate": option_env!("GATELY_BUILD_DATE").unwrap_or(""),
+            "goVersion": "",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "startTime": self.started_at,
+            "goroutines": 0,
+            "memAlloc": 0,
+            "modules": modules,
+            "build": self.build_profile(),
+            "timeZone": "UTC",
+            "configDir": self.config_dir.to_string_lossy().into_owned(),
+            "host": {"managed": []},
+            "serverName": "",
+            "customServerName": "",
+        })
+    }
+
+    fn system_info_view(&self) -> Value {
+        let hostname = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_default();
+        let cpus = std::thread::available_parallelism()
+            .map(|value| value.get() as u64)
+            .unwrap_or(1);
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("GATELY_COMMIT").unwrap_or(""),
+            "buildDate": option_env!("GATELY_BUILD_DATE").unwrap_or(""),
+            "goVersion": "",
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "hostname": hostname,
+            "serverName": "",
+            "customServerName": "",
+            "pid": std::process::id(),
+            "startTime": self.started_at,
+            "configDir": self.config_dir.to_string_lossy().into_owned(),
+            "goroutines": 0,
+            "memSys": 0,
+            "memAlloc": 0,
+            "numCPU": cpus,
+            "maxProcs": cpus,
+            "timeZone": "UTC",
+            "inDocker": false,
+            "selfUpgrade": false,
+            "build": self.build_profile(),
+        })
+    }
+
     /// 按模块前缀分发请求：未编译模块 404，已禁用模块 403，已路由但未实现 501。
     pub fn handle_request(&self, request: &Request) -> Response {
         let Some(path) = self.strip_safe_path(&request.path) else {
@@ -425,19 +585,6 @@ impl App {
         if request.method.eq_ignore_ascii_case("GET") && path == "/" {
             return Response::text(200, "Gately Rust");
         }
-        if request.method.eq_ignore_ascii_case("GET") && path == "/api/status" {
-            let running = self.entries.iter().filter(|entry| entry.running).count();
-            return Response::json(
-                200,
-                format!(
-                    "{{\"version\":\"{}\",\"modules\":{},\"running\":{}}}",
-                    env!("CARGO_PKG_VERSION"),
-                    self.entries.len(),
-                    running
-                ),
-            );
-        }
-
         let Some(rest) = path.strip_prefix("/api/") else {
             return Response::not_found();
         };
@@ -656,9 +803,210 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn listen_host(listen: &str) -> &str {
+    let listen = listen.trim();
+    if listen.parse::<IpAddr>().is_ok() {
+        return listen;
+    }
+    if let Some(inside) = listen
+        .strip_prefix('[')
+        .and_then(|value| value.split_once(']').map(|(host, _)| host))
+    {
+        return inside;
+    }
+    if let Some((host, port)) = listen.rsplit_once(':') {
+        if port.chars().all(|digit| digit.is_ascii_digit()) {
+            return host;
+        }
+    }
+    listen
+}
+
+fn listen_exposed(listen: &str) -> bool {
+    let host = listen_host(listen);
+    if host.is_empty() {
+        return true;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    if ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+    {
+        return false;
+    }
+    let octets = ip.octets();
+    !(octets[0] == 100 && (octets[1] & 0xc0) == 64)
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_unicast_link_local()
+        && !ip.is_multicast()
+        && segments[0] & 0xfe00 != 0xfc00
+}
+
+/// Go `netip.Addr.Unmap` 只处理 `::ffff:` 映射地址，不处理 `::` 兼容地址。
+fn mapped_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = ip.segments();
+    if segments[..5].iter().all(|segment| *segment == 0) && segments[5] == 0xffff {
+        Some(Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ))
+    } else {
+        None
+    }
+}
+
+fn request_from_public(ip: &str) -> bool {
+    let Ok(address) = ip.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    match address {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => match mapped_v4(v6) {
+            Some(v4) => is_public_v4(v4),
+            None => is_public_v6(v6),
+        },
+    }
+}
+
+fn is_trusted_peer(ip: &str) -> bool {
+    match ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback() || mapped_v4(v6).is_some_and(|v4| v4.is_private()),
+        Err(_) => false,
+    }
+}
+
+fn request_secure(request: &Request) -> bool {
+    request
+        .header("x-forwarded-proto")
+        .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+        && is_trusted_peer(client_ip(request))
+}
+
+fn common_admin_name(username: &str) -> bool {
+    matches!(
+        username.trim().to_lowercase().as_str(),
+        "admin" | "administrator" | "root" | "gately" | "user" | "test"
+    )
+}
+
+fn compute_security(
+    snapshot: &Snapshot,
+    settings: &gately_core::Settings,
+    exposed: bool,
+    secure: bool,
+) -> Value {
+    let mut items: Vec<Value> = Vec::new();
+    let mut add = |id: &str, max: u32, points: u32, status: &str| {
+        let (points, status) = if points == 0 {
+            (0, "ok")
+        } else {
+            (points, status)
+        };
+        items.push(json!({
+            "id": id,
+            "status": status,
+            "points": points,
+            "max": max,
+        }));
+    };
+
+    if snapshot.password_issue.is_empty() {
+        add("password", 35, 0, "ok");
+    } else {
+        add("password", 35, 35, "risk");
+    }
+    if snapshot.totp || snapshot.passkeys > 0 {
+        add("twoFactor", 20, 0, "ok");
+    } else if exposed {
+        add("twoFactor", 20, 20, "warn");
+    } else {
+        add("twoFactor", 20, 10, "warn");
+    }
+    if !settings.safe_path.is_empty() || !exposed {
+        add("entry", 15, 0, "ok");
+    } else {
+        add("entry", 15, 15, "warn");
+    }
+    if snapshot.max_fail > 10 || snapshot.lock_duration_secs < 300 {
+        add("lockout", 10, 10, "warn");
+    } else {
+        add("lockout", 10, 0, "ok");
+    }
+    if exposed && !secure {
+        add("https", 10, 10, "warn");
+    } else {
+        add("https", 10, 0, "ok");
+    }
+    // Rust 设置暂无陌生来源预算开关，沿用 Go 默认（未关闭）状态。
+    add("globalLimit", 5, 0, "ok");
+    if exposed && common_admin_name(&snapshot.username) {
+        add("username", 5, 5, "warn");
+    } else {
+        add("username", 5, 0, "ok");
+    }
+
+    let score = items
+        .iter()
+        .fold(100i32, |score, item| {
+            score - item["points"].as_u64().unwrap_or(0) as i32
+        })
+        .max(0);
+    let level = if !snapshot.password_issue.is_empty() || (exposed && score < 60) {
+        "risk"
+    } else if score < 90 {
+        "warn"
+    } else {
+        "good"
+    };
+    json!({
+        "score": score,
+        "level": level,
+        "exposed": exposed,
+        "passwordIssue": snapshot.password_issue,
+        "items": items,
+        "acknowledged": false,
+        "ackItems": [],
+    })
+}
+
+fn security_view(app: &App, snapshot: &Snapshot, request: &Request) -> Value {
+    let exposed = listen_exposed(&app.settings().listen) || request_from_public(client_ip(request));
+    compute_security(snapshot, app.settings(), exposed, request_secure(request))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{resolve_enabled, validate_disabled, App, AppHandler, Options, RouteStatus};
+    use super::{
+        compute_security, listen_exposed, request_from_public, resolve_enabled, validate_disabled,
+        App, AppHandler, Options, RouteStatus, Snapshot,
+    };
     use gately_apitoken::{Input, Manager as TokenManager};
     use gately_auth::{AccountManager, DEFAULT_PASSWORD};
     use gately_config::Store;
@@ -959,7 +1307,9 @@ mod tests {
         );
         let status = handler.handle(&Request::new("GET", "/entry/api/status"));
         assert_eq!(status.status, 200);
-        assert!(String::from_utf8_lossy(&status.body).contains("\"modules\":1"));
+        let body: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(body["modules"][0]["id"], "ping");
+        assert_eq!(body["build"]["modules"][0], "ping");
     }
 
     #[test]
@@ -1118,5 +1468,163 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    fn json_body(response: &Response) -> serde_json::Value {
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    #[test]
+    fn session_view_exposes_identity_and_password_issue() {
+        let fixtures = auth_fixtures();
+        let admin = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/session", &fixtures.session));
+        assert_eq!(admin.status, 200);
+        let body = json_body(&admin);
+        assert_eq!(body["username"], "admin");
+        assert_eq!(body["role"], "admin");
+        assert_eq!(body["passwordIssue"], "default");
+        assert_eq!(body["defaultPassword"], true);
+        assert!(body["disabledModules"].as_array().unwrap().is_empty());
+        assert!(body["absentModules"].as_array().unwrap().is_empty());
+
+        let viewer = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/session", &fixtures.viewer));
+        let body = json_body(&viewer);
+        assert_eq!(body["username"], "viewer");
+        assert_eq!(body["role"], "readonly");
+        assert_eq!(body["passwordIssue"], "");
+        assert_eq!(body["defaultPassword"], false);
+    }
+
+    #[test]
+    fn status_and_system_info_expose_full_contract_fields() {
+        let mut opts = Options::new("data");
+        opts.modules = vec![Box::new(PingModule)];
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        let status = handler.handle(&Request::new("GET", "/api/status"));
+        assert_eq!(status.status, 200);
+        let body = json_body(&status);
+        for key in [
+            "version",
+            "commit",
+            "buildDate",
+            "goVersion",
+            "os",
+            "arch",
+            "startTime",
+            "goroutines",
+            "memAlloc",
+            "modules",
+            "build",
+            "timeZone",
+            "configDir",
+            "host",
+            "serverName",
+            "customServerName",
+        ] {
+            assert!(
+                body.as_object().unwrap().contains_key(key),
+                "缺少字段 {key}"
+            );
+        }
+        assert_eq!(body["modules"][0]["id"], "ping");
+        assert_eq!(body["build"]["modules"][0], "ping");
+
+        let info = handler.handle(&Request::new("GET", "/api/system/info"));
+        assert_eq!(info.status, 200);
+        let body = json_body(&info);
+        for key in [
+            "version",
+            "commit",
+            "buildDate",
+            "goVersion",
+            "os",
+            "arch",
+            "hostname",
+            "serverName",
+            "customServerName",
+            "pid",
+            "startTime",
+            "configDir",
+            "goroutines",
+            "memSys",
+            "memAlloc",
+            "numCPU",
+            "maxProcs",
+            "timeZone",
+            "inDocker",
+            "selfUpgrade",
+            "build",
+        ] {
+            assert!(
+                body.as_object().unwrap().contains_key(key),
+                "缺少字段 {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn security_view_uses_auth_snapshot() {
+        let fixtures = auth_fixtures();
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/security", &fixtures.session));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["passwordIssue"], "default");
+        assert_eq!(body["exposed"], true);
+        assert_eq!(body["level"], "risk");
+        assert_eq!(body["items"].as_array().unwrap().len(), 7);
+        assert_eq!(body["acknowledged"], false);
+    }
+
+    #[test]
+    fn security_scoring_matches_go_rules() {
+        let snapshot = Snapshot {
+            username: "admin".into(),
+            password_issue: String::new(),
+            totp: true,
+            passkeys: 1,
+            password_login_off: false,
+            max_fail: 5,
+            lock_duration_secs: 900,
+        };
+        let settings = gately_core::Settings {
+            safe_path: "/entry".into(),
+            ..gately_core::Settings::default()
+        };
+        let status = compute_security(&snapshot, &settings, true, true);
+        assert_eq!(status["score"], 95);
+        assert_eq!(status["level"], "good");
+        assert_eq!(status["items"][6]["id"], "username");
+        assert_eq!(status["items"][6]["points"], 5);
+
+        let weak = Snapshot {
+            password_issue: "weak".into(),
+            totp: false,
+            passkeys: 0,
+            ..snapshot
+        };
+        let status = compute_security(&weak, &settings, false, false);
+        assert_eq!(status["level"], "risk");
+        assert_eq!(status["items"][0]["points"], 35);
+        assert_eq!(status["items"][1]["points"], 10);
+    }
+
+    #[test]
+    fn public_ip_classification_matches_go_boundaries() {
+        assert!(listen_exposed(":16680"));
+        assert!(listen_exposed("0.0.0.0:16680"));
+        assert!(!listen_exposed("127.0.0.1:16680"));
+        assert!(!listen_exposed("[::1]:16680"));
+        assert!(request_from_public("203.0.113.8"));
+        assert!(!request_from_public("192.168.1.1"));
+        assert!(!request_from_public("100.64.0.1"));
+        assert!(!request_from_public("::1"));
     }
 }
