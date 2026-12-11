@@ -24,6 +24,15 @@ struct BuildRequest {
 }
 
 #[derive(Debug, Default)]
+struct CheckOutcome {
+    id: String,
+    has_update: bool,
+    latest: String,
+    skipped: String,
+    error: String,
+}
+
+#[derive(Debug, Default)]
 struct State {
     store: Option<Store>,
     settings: Settings,
@@ -149,6 +158,8 @@ impl Module {
             ("GET", "/info") => self.info(),
             ("GET", "/disk-usage") => self.disk_usage(),
             ("POST", "/prune") => self.prune(request),
+            ("POST", "/containers/check-all") => self.check_all(),
+            ("POST", "/images/upgrade-check") => self.check_all(),
             ("POST", "/images/pull") => self.image_pull(request),
             ("POST", "/images/push") => self.image_push(request),
             ("POST", "/images/load") => self.image_load(request),
@@ -161,6 +172,9 @@ impl Module {
             }
             ("POST", p) if p.starts_with("/containers/") && p.ends_with("/commit") => {
                 self.commit_container(request)
+            }
+            ("POST", p) if p.starts_with("/containers/") && p.ends_with("/check") => {
+                self.container_check(request)
             }
             ("POST", p) if p.starts_with("/containers/") && p.split('/').count() == 4 => {
                 self.container_action(request)
@@ -541,6 +555,92 @@ impl Module {
             },
         );
         Ok(json_response(json!({"task": id})))
+    }
+
+    fn check_all(&self) -> Result<Response, Response> {
+        let settings = state_settings(&self.state)?;
+        let client = Self::client_from_settings(&settings)?;
+        let state = Arc::clone(&self.state);
+        let task_settings = settings.clone();
+        let id = self.start_task_with(
+            "check",
+            "检查容器镜像更新",
+            move |cancel, progress| {
+                let list = client
+                    .get_json("/containers/json?all=1")
+                    .map_err(|error| DockerError::new(error.message))?;
+                let mut memo = BTreeMap::new();
+                let (mut total, mut updates, mut skipped) = (0usize, 0usize, 0usize);
+                for item in array_items(Some(&list)) {
+                    if field_string(item, "State") != "running" {
+                        continue;
+                    }
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(DockerError::new("任务已中断"));
+                    }
+                    total += 1;
+                    let container_id = field_string(item, "Id");
+                    let name = container_name(item);
+                    let image = field_string(item, "Image");
+                    let outcome =
+                        check_update_once(&client, &task_settings, &container_id, &mut memo);
+                    let info = UpdateInfo {
+                        checked: Some(SystemTime::now()),
+                        has_update: outcome.has_update,
+                        error: outcome.error.clone(),
+                        skipped: outcome.skipped.clone(),
+                    };
+                    {
+                        let mut state = Self::lock(&state);
+                        state.updates.insert(outcome.id, info);
+                    }
+                    if outcome.skipped == "pinned" {
+                        skipped += 1;
+                        progress(format!("{name}: 镜像固定了摘要，无法检查更新 ({image})"));
+                    } else if outcome.skipped == "local" {
+                        skipped += 1;
+                        progress(format!("{name}: 本地镜像，无法检查更新 ({image})"));
+                    } else if !outcome.error.is_empty() {
+                        progress(format!("{name}: 检查失败 {}", outcome.error));
+                    } else if outcome.has_update {
+                        updates += 1;
+                        progress(format!("{name}: 有新版本 ({image})"));
+                    } else {
+                        progress(format!("{name}: 已是最新"));
+                    }
+                }
+                progress(format!(
+                    "检查完成：共 {total} 个运行中容器，{updates} 个有更新"
+                ));
+                if skipped > 0 {
+                    progress(format!(
+                        "其中 {skipped} 个容器使用本地镜像或固定摘要的镜像，无法检查更新"
+                    ));
+                }
+                Ok(())
+            },
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn container_check(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request
+            .param("id")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| json_error(400, "容器 ID 不能为空"))?;
+        let settings = state_settings(&self.state)?;
+        let client = Self::client_from_settings(&settings)?;
+        let mut memo = BTreeMap::new();
+        let outcome = check_update_once(&client, &settings, id, &mut memo);
+        let info = UpdateInfo {
+            checked: Some(SystemTime::now()),
+            has_update: outcome.has_update,
+            error: outcome.error,
+            skipped: outcome.skipped,
+        };
+        let mut state = Self::lock(&self.state);
+        state.updates.insert(outcome.id, info.clone());
+        Ok(json_response(update_view(&info)))
     }
 
     fn container_list(&self) -> Result<Response, Response> {
@@ -1013,6 +1113,105 @@ impl Module {
             self.daemon_value("DELETE", &format!("/images/{}{suffix}", esc_path(id)), None)?;
         Ok(json_response(json!({"ok": true, "items": value})))
     }
+}
+
+fn container_image(info: &Value) -> Result<(String, String, String), DockerError> {
+    let reference = info
+        .get("Config")
+        .and_then(|config| config.get("Image"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if reference.is_empty() || (reference.len() == 71 && reference.starts_with("sha256:")) {
+        return Err(DockerError::new(
+            "容器使用镜像 ID 创建，无法检查更新".to_string(),
+        ));
+    }
+    Ok((
+        reference,
+        field_string(info, "Image"),
+        field_string(info, "Name"),
+    ))
+}
+
+fn image_id(client: &Client, reference: &str) -> Result<String, ApiError> {
+    match client.get_json(&format!("/images/{}/json", esc_path(reference))) {
+        Ok(value) => Ok(field_string(&value, "Id")),
+        Err(error) if error.status == Some(404) => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn repo_digests(client: &Client, reference: &str) -> Result<(Vec<String>, bool), ApiError> {
+    match client.get_json(&format!("/images/{}/json", esc_path(reference))) {
+        Ok(value) => Ok((field_strings(value.get("RepoDigests")), true)),
+        Err(error) if error.status == Some(404) => Ok((Vec::new(), false)),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_update_once(
+    client: &Client,
+    settings: &Settings,
+    id: &str,
+    memo: &mut BTreeMap<String, String>,
+) -> CheckOutcome {
+    let mut outcome = CheckOutcome {
+        id: id.to_string(),
+        ..CheckOutcome::default()
+    };
+    let info = match client.get_json(&format!("/containers/{}/json", esc_path(id))) {
+        Ok(value) => value,
+        Err(error) => {
+            outcome.error = error.message;
+            return outcome;
+        }
+    };
+    let full_id = field_string(&info, "Id");
+    if !full_id.is_empty() {
+        outcome.id = full_id;
+    }
+    let (reference, current, _) = match container_image(&info) {
+        Ok(value) => value,
+        Err(error) => {
+            outcome.error = error.0;
+            return outcome;
+        }
+    };
+    if reference.contains("@sha256:") {
+        outcome.skipped = "pinned".to_string();
+        return outcome;
+    }
+    let latest = if let Some(cached) = memo.get(&reference) {
+        cached.clone()
+    } else {
+        let cancel = AtomicBool::new(false);
+        let noop: &dyn Fn(String) = &|_| {};
+        if let Err(error) = pull_once(client, settings, &reference, &cancel, noop) {
+            if is_repo_missing(&error.0) {
+                if let Ok((digests, true)) = repo_digests(client, &reference) {
+                    if digests.is_empty() {
+                        outcome.skipped = "local".to_string();
+                        return outcome;
+                    }
+                }
+            }
+            outcome.error = format!("拉取 {reference} 失败: {}", error.0);
+            return outcome;
+        }
+        let latest = match image_id(client, &reference) {
+            Ok(value) => value,
+            Err(error) => {
+                outcome.error = error.message;
+                return outcome;
+            }
+        };
+        memo.insert(reference, latest.clone());
+        latest
+    };
+    outcome.latest = latest.clone();
+    outcome.has_update = !latest.is_empty() && latest != current;
+    outcome
 }
 
 fn pull_once(
@@ -1889,6 +2088,113 @@ mod tests {
             .0
             .contains("remote=https%3A%2F%2Fexample.com%2Frepo.git"));
         assert!(remote.1.is_empty());
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_update_checks_deduplicate_refs_and_store_results() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(24).flatten() {
+                let Some(request) = record_request(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/json?") {
+                    http_response(
+                        r#"[{"Id":"c1","Names":["/web"],"Image":"nginx:1.27","State":"running"},{"Id":"c2","Names":["/db"],"Image":"nginx:1.27","State":"running"},{"Id":"c3","Names":["/pinned"],"Image":"nginx@sha256:abc","State":"running"},{"Id":"c4","Names":["/local"],"Image":"local-only:1","State":"running"}]"#,
+                    )
+                } else if request.contains("/containers/c1/json") {
+                    http_response(
+                        r#"{"Id":"c1full","Name":"/web","Image":"sha256:old","Config":{"Image":"nginx:1.27"}}"#,
+                    )
+                } else if request.contains("/containers/c2/json") {
+                    http_response(
+                        r#"{"Id":"c2full","Name":"/db","Image":"sha256:old","Config":{"Image":"nginx:1.27"}}"#,
+                    )
+                } else if request.contains("/containers/c3/json") {
+                    http_response(
+                        r#"{"Id":"c3full","Name":"/pinned","Image":"sha256:old","Config":{"Image":"nginx@sha256:abc"}}"#,
+                    )
+                } else if request.contains("/containers/c4/json") {
+                    http_response(
+                        r#"{"Id":"c4full","Name":"/local","Image":"sha256:local","Config":{"Image":"local-only:1"}}"#,
+                    )
+                } else if request.contains("fromImage=nginx&tag=1.27") {
+                    http_response("{\"status\":\"Pull complete\"}\n")
+                } else if request.contains("fromImage=local-only&tag=1") {
+                    http_response("{\"error\":\"repository does not exist\"}\n")
+                } else if request.contains("/images/nginx:1.27/json") {
+                    http_response(r#"{"Id":"sha256:new","RepoDigests":["nginx@sha256:new"]}"#)
+                } else if request.contains("/images/local-only:1/json") {
+                    http_response(r#"{"Id":"sha256:local","RepoDigests":[]}"#)
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("update-check");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let response = module.handle(&HttpRequest::new(
+            "POST",
+            "/api/docker/containers/check-all",
+        ));
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        let joined = task["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("web: 有新版本 (nginx:1.27)"));
+        assert!(joined.contains("db: 有新版本 (nginx:1.27)"));
+        assert!(joined.contains("pinned: 镜像固定了摘要，无法检查更新"));
+        assert!(joined.contains("local: 本地镜像，无法检查更新"));
+        assert!(joined.contains("检查完成：共 4 个运行中容器，2 个有更新"));
+
+        {
+            let state = Module::lock(&module.state);
+            assert!(state.updates["c1full"].has_update);
+            assert!(state.updates["c2full"].has_update);
+            assert_eq!(state.updates["c3full"].skipped, "pinned");
+            assert_eq!(state.updates["c4full"].skipped, "local");
+        }
+
+        let mut single = HttpRequest::new("POST", "/api/docker/containers/{id}/check");
+        single.params.push(("id".to_string(), "c1".to_string()));
+        let response = module.handle(&single);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["hasUpdate"], true);
+        assert!(json_body(&response)["checked"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z')));
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        let pulls = requests
+            .iter()
+            .filter(|request| request.contains("/images/create?"))
+            .count();
+        assert_eq!(pulls, 3);
         drop(requests);
         let _ = fs::remove_dir_all(&dir);
     }
