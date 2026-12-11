@@ -1787,17 +1787,27 @@ mod tests {
 
         let _guard = test_lock();
         let _reset = ResetHandlers;
-        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
 
         let module = Module::new(Arc::new(Store::new()));
-        let mut settings = Settings::default();
-        settings.trap.enable = true;
-        settings.trap.ports = port.to_string();
-        settings.scan.enable = true;
-        module.set_settings(settings);
-        module.start();
+        for _ in 0..8 {
+            let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let mut settings = Settings::default();
+            settings.trap.enable = true;
+            settings.trap.ports = port.to_string();
+            settings.scan.enable = true;
+            module.set_settings(settings);
+            module.start();
+            let ready = {
+                let state = module.state.lock().unwrap();
+                state.handshake.is_some() && state.user_trap.is_some()
+            };
+            if ready {
+                break;
+            }
+            module.stop();
+        }
         {
             let state = module.state.lock().unwrap();
             assert!(state.handshake.is_some());

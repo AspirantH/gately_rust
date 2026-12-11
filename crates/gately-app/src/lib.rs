@@ -4780,8 +4780,11 @@ mod tests {
         assert_eq!(applied["applied"], 1);
         assert_eq!(applied["confirm"], true);
         assert_eq!(applied["timeout"], 90);
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        assert!(!gately_applyhold::active());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gately_applyhold::active() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!gately_applyhold::active(), "applyhold 未在 5 秒内释放");
         let status = json_body(&handler.handle(&Request::new("GET", "/api/system/confirm")));
         assert_eq!(status["pending"]["hold"], false);
         assert_eq!(status["hold"], Value::Null);

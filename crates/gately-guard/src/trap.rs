@@ -192,7 +192,7 @@ mod tests {
     }
 
     fn wait_for(events: &Mutex<Vec<(IpAddr, u16)>>) -> Vec<(IpAddr, u16)> {
-        for _ in 0..200 {
+        for _ in 0..500 {
             let snapshot = events.lock().unwrap().clone();
             if !snapshot.is_empty() {
                 return snapshot;
@@ -226,17 +226,25 @@ mod tests {
         assert!(!ports.contains(&1020));
     }
 
+    fn start_trap(events: &Arc<Mutex<Vec<(IpAddr, u16)>>>) -> UserTrap {
+        for _ in 0..8 {
+            let sink = Arc::clone(events);
+            let trap = UserTrap::start(&[free_port()], move |addr, hit_port| {
+                sink.lock().unwrap().push((addr, hit_port))
+            });
+            if trap.errors().is_empty() {
+                return trap;
+            }
+        }
+        panic!("无法为 UserTrap 测试绑定临时端口");
+    }
+
     #[test]
     fn user_trap_reports_connected_sources() {
-        let port = free_port();
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&events);
-        let trap = UserTrap::start(&[port], move |addr, hit_port| {
-            sink.lock().unwrap().push((addr, hit_port))
-        });
-        assert!(trap.errors().is_empty(), "{:?}", trap.errors());
+        let trap = start_trap(&events);
+        let port = trap.listening()[0];
         assert_eq!(trap.wanted(), &[port]);
-        assert_eq!(trap.listening(), &[port]);
 
         let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         let got = wait_for(&events);

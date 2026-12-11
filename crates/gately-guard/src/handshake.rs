@@ -261,7 +261,7 @@ mod tests {
     }
 
     fn wait_for(events: &Mutex<Vec<HandshakeEvent>>, count: usize) -> Vec<HandshakeEvent> {
-        for _ in 0..200 {
+        for _ in 0..500 {
             let snapshot = events.lock().unwrap().clone();
             if snapshot.len() >= count {
                 return snapshot;
@@ -325,7 +325,7 @@ mod tests {
         let v4 = connect_or_rst(SocketAddr::from((Ipv4Addr::LOCALHOST, ports.trap)))
             .expect("IPv4 握手连接失败");
         let v6 = connect_or_rst(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ports.scan));
-        let has_v6 = v6.is_ok();
+        let has_v6 = matches!(v6, Ok(Some(_)));
 
         let got = wait_for(&events, if has_v6 { 2 } else { 1 });
         let trap = got
