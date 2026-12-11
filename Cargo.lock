@@ -377,7 +377,11 @@ dependencies = [
 name = "gately-nettools"
 version = "0.1.0"
 dependencies = [
+ "gately-config",
+ "gately-logbuf",
  "gately-module",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

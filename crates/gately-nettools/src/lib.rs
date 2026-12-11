@@ -1,13 +1,29 @@
-//! Go 版 `internal/modules/nettools` 的可测试纯函数边界与模块骨架。
+//! Go 版 `internal/modules/nettools` 的纯函数、DTO、任务运行时与 HTTP 路由。
 //!
-//! 本阶段先把不依赖网络、进程和 UI 的规则迁移到 Rust：端口列表、禁止探测列表、
-//! 扫描网段规范化、MAC/ARP 文本、测速 URL 和任务标题。工具执行与 HTTP 路由在
-//! 后续阶段接入，但模块标识、标题和路由表已与 Go 版保持一致。
+//! 迁移内容包括端口列表、禁止探测列表、扫描网段规范化、MAC/ARP 文本、测速 URL
+//! 与任务标题；工具执行通过系统命令和 stdlib 完成，任务仅保存在内存，设置持久化
+//! 到 `nettools.json`。模块标识、标题和路由表与 Go 版保持一致。
 
-use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime};
+use gately_config::Store;
+use gately_module::{
+    Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Route, Runtime,
+};
+use serde::{
+    de::{DeserializeOwned, Deserializer},
+    Deserialize, Serialize,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ID: &str = "nettools";
 pub const TITLE: &str = "网络诊断";
@@ -112,8 +128,16 @@ impl fmt::Display for Prefix {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+fn string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, deserialize_with = "string_vec")]
     pub deny: Vec<String>,
 }
 
@@ -124,12 +148,14 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Request {
     pub tool: String,
     pub target: String,
     pub count: i32,
     pub ports: String,
+    #[serde(rename = "type", default)]
     pub record_type: String,
     pub server: String,
     pub url: String,
@@ -146,7 +172,8 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
     Running,
     Done,
@@ -163,6 +190,35 @@ impl TaskStatus {
             Self::Canceled => "canceled",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub tool: String,
+    pub title: String,
+    pub status: TaskStatus,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub lines: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    pub started: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct FileConfig {
+    #[serde(default)]
+    settings: Settings,
+}
+
+struct TaskEntry {
+    task: Task,
+    cancel: Arc<AtomicBool>,
+    started_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,6 +655,27 @@ pub fn parse_http_url(raw: &str) -> Result<HttpUrl, NettoolsError> {
     })
 }
 
+fn http_authority(raw: &str) -> &str {
+    let rest = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+fn http_port(raw: &str) -> u16 {
+    let authority = http_authority(raw);
+    let port = if let Some(inside) = authority.strip_prefix('[') {
+        inside
+            .find(']')
+            .and_then(|close| authority[close + 2..].strip_prefix(':'))
+    } else {
+        authority.rsplit_once(':').map(|(_, port)| port)
+    };
+    port.and_then(|port| port.parse().ok()).unwrap_or(80)
+}
+
 pub fn query_value(url: &str, key: &str) -> Option<String> {
     let after_question = url.split_once('?')?.1;
     let query = after_question.split('#').next().unwrap_or(after_question);
@@ -668,14 +745,72 @@ pub fn well_known_service(port: u16) -> Option<&'static str> {
     }
 }
 
-/// 网络诊断模块的 Rust 骨架；执行器与持久化在后续阶段接入。
-pub struct Module {
+struct ModuleState {
     settings: Settings,
     deny: Vec<Prefix>,
-    config_dir: PathBuf,
-    initialized: bool,
+    tasks: HashMap<String, TaskEntry>,
+    seq: u64,
+    store: Option<Store>,
     started: bool,
     stopped: bool,
+}
+
+impl ModuleState {
+    fn prune_locked(&mut self) {
+        if self.tasks.len() <= MAX_TASKS {
+            return;
+        }
+        let mut oldest: Vec<(i64, String)> = self
+            .tasks
+            .iter()
+            .filter(|(_, entry)| entry.task.status != TaskStatus::Running)
+            .map(|(id, entry)| (entry.started_at, id.clone()))
+            .collect();
+        oldest.sort_by_key(|(started, _)| *started);
+        for (_, id) in oldest {
+            if self.tasks.len() <= MAX_TASKS {
+                break;
+            }
+            self.tasks.remove(&id);
+        }
+    }
+}
+
+struct Output {
+    state: Arc<Mutex<ModuleState>>,
+    id: String,
+}
+
+impl Output {
+    fn line(&self, message: impl Into<String>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(entry) = state.tasks.get_mut(&self.id) else {
+            return;
+        };
+        let lines = entry.task.lines.get_or_insert_with(Vec::new);
+        lines.push(message.into());
+        if lines.len() > MAX_TASK_LINES {
+            let start = lines.len() - MAX_TASK_LINES;
+            lines.drain(..start);
+        }
+    }
+
+    fn set_result(&self, result: Value) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(entry) = state.tasks.get_mut(&self.id) {
+                entry.task.result = Some(result);
+            }
+        }
+    }
+}
+
+/// 网络诊断模块：任务保存在内存，只有设置写入 `nettools.json`。
+pub struct Module {
+    config_dir: PathBuf,
+    initialized: bool,
+    state: Arc<Mutex<ModuleState>>,
 }
 
 impl Default for Module {
@@ -687,36 +822,232 @@ impl Default for Module {
 impl Module {
     pub fn new() -> Self {
         Self {
-            deny: build_deny(&[]).expect("默认禁止列表必须可解析"),
-            settings: Settings::default(),
             config_dir: PathBuf::new(),
             initialized: false,
-            started: false,
-            stopped: false,
+            state: Arc::new(Mutex::new(ModuleState {
+                settings: Settings::default(),
+                deny: build_deny(&[]).expect("默认禁止列表必须可解析"),
+                tasks: HashMap::new(),
+                seq: 0,
+                store: None,
+                started: false,
+                stopped: false,
+            })),
         }
     }
 
-    pub fn settings(&self) -> &Settings {
-        &self.settings
+    pub fn settings(&self) -> Settings {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .settings
+            .clone()
     }
 
-    pub fn deny(&self) -> &[Prefix] {
-        &self.deny
+    pub fn deny(&self) -> Vec<Prefix> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .deny
+            .clone()
     }
 
-    pub fn set_settings(&mut self, settings: Settings) -> Result<(), NettoolsError> {
+    pub fn set_settings(&self, settings: Settings) -> Result<(), NettoolsError> {
         let deny = build_deny(&settings.deny)?;
-        self.settings = settings;
-        self.deny = deny;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.settings = settings;
+        state.deny = deny;
         Ok(())
     }
 
     pub fn denied(&self, addr: IpAddr) -> bool {
-        deny_contains(&self.deny, addr)
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        deny_contains(&state.deny, addr)
     }
 
     pub fn check_target(&self, host: &str) -> Result<Target, NettoolsError> {
-        check_target(host, &self.deny)
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        check_target(host, &state.deny)
+    }
+
+    pub fn start_task(&self, req: Request) -> Result<Task, NettoolsError> {
+        if !known_tool(&req.tool) {
+            return Err(NettoolsError::new(format!("未知的工具 {:?}", req.tool)));
+        }
+        let now = unix_seconds();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = rfc3339_from_unix(now);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state
+            .tasks
+            .values()
+            .filter(|entry| entry.task.status == TaskStatus::Running)
+            .count()
+            >= MAX_RUNNING
+        {
+            return Err(NettoolsError::new(format!(
+                "同时运行的任务已达上限 {MAX_RUNNING}，请稍后再试"
+            )));
+        }
+        state.seq += 1;
+        let id = format!("{}-{}", base36(now), state.seq);
+        let task = Task {
+            id: id.clone(),
+            title: title(&req),
+            tool: req.tool.clone(),
+            status: TaskStatus::Running,
+            error: String::new(),
+            lines: Some(Vec::new()),
+            result: None,
+            started,
+            finished: None,
+        };
+        state.tasks.insert(
+            id.clone(),
+            TaskEntry {
+                task: task.clone(),
+                cancel: Arc::clone(&cancel),
+                started_at: now,
+            },
+        );
+        state.prune_locked();
+        let deny = state.deny.clone();
+        drop(state);
+
+        let shared = Arc::clone(&self.state);
+        let output = Output {
+            state: Arc::clone(&shared),
+            id: id.clone(),
+        };
+        let watchdog = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(TASK_TIMEOUT_SECS));
+            watchdog.store(true, Ordering::Relaxed);
+        });
+        thread::spawn(move || {
+            let result = run_tool(&req, &output, &deny, &cancel);
+            let status = if cancel.load(Ordering::Relaxed) {
+                TaskStatus::Canceled
+            } else {
+                match result {
+                    Ok(()) => TaskStatus::Done,
+                    Err(error) => {
+                        let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+                        if let Some(entry) = state.tasks.get_mut(&id) {
+                            entry.task.error = error.0;
+                        }
+                        TaskStatus::Error
+                    }
+                }
+            };
+            let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = state.tasks.get_mut(&id) {
+                entry.task.status = status;
+                entry.task.finished = Some(rfc3339_from_unix(unix_seconds()));
+            }
+        });
+        Ok(task)
+    }
+
+    fn snapshot(entry: &TaskEntry, with_output: bool) -> Task {
+        let mut task = entry.task.clone();
+        if with_output {
+            task.lines = Some(task.lines.unwrap_or_default());
+        } else {
+            task.lines = None;
+            task.result = None;
+        }
+        task
+    }
+
+    fn handle_run(&self, request: &HttpRequest) -> Response {
+        let req: Request = match parse_body(request) {
+            Ok(req) => req,
+            Err(response) => return response,
+        };
+        match self.start_task(req) {
+            Ok(task) => json_response(serde_json::to_value(task).unwrap_or(Value::Null)),
+            Err(error) => json_error(400, &error.0),
+        }
+    }
+
+    fn handle_tasks(&self) -> Response {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut list: Vec<(i64, Task)> = state
+            .tasks
+            .values()
+            .map(|entry| (entry.started_at, Self::snapshot(entry, false)))
+            .collect();
+        list.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let tasks: Vec<Task> = list.into_iter().map(|(_, task)| task).collect();
+        json_response(serde_json::to_value(tasks).unwrap_or(Value::Null))
+    }
+
+    fn handle_task(&self, id: &str) -> Response {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = state.tasks.get(id) else {
+            return json_error(404, "任务不存在");
+        };
+        json_response(serde_json::to_value(Self::snapshot(entry, true)).unwrap_or(Value::Null))
+    }
+
+    fn handle_cancel(&self, id: &str) -> Response {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some((status, cancel)) = state
+            .tasks
+            .get(id)
+            .map(|entry| (entry.task.status, Arc::clone(&entry.cancel)))
+        else {
+            return json_error(404, "任务不存在");
+        };
+        if status == TaskStatus::Running {
+            cancel.store(true, Ordering::Relaxed);
+        } else {
+            state.tasks.remove(id);
+        }
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_get_settings(&self) -> Response {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        json_response(serde_json::to_value(&state.settings).unwrap_or(Value::Null))
+    }
+
+    fn handle_put_settings(&self, request: &HttpRequest) -> Response {
+        let mut settings: Settings = match parse_body(request) {
+            Ok(settings) => settings,
+            Err(response) => return response,
+        };
+        settings.deny = clean_deny(&settings.deny);
+        let deny = match build_deny(&settings.deny) {
+            Ok(deny) => deny,
+            Err(error) => return json_error(400, &error.0),
+        };
+        let bytes = match serde_json::to_vec_pretty(&FileConfig {
+            settings: settings.clone(),
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) => return json_error(500, &error.to_string()),
+        };
+        let mut text = String::from_utf8(bytes).unwrap_or_default();
+        text.push('\n');
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let old = state.settings.clone();
+        let old_deny = state.deny.clone();
+        if let Some(store) = state.store.as_ref() {
+            if let Err(error) = store.save_raw(ID, text.as_bytes()) {
+                state.settings = old;
+                state.deny = old_deny;
+                return json_error(500, &format!("保存失败: {}", error.0));
+            }
+        }
+        state.settings = settings.clone();
+        state.deny = deny;
+        json_response(serde_json::to_value(settings).unwrap_or(Value::Null))
+    }
+
+    fn handle_networks(&self) -> Response {
+        json_response(serde_json::to_value(local_networks()).unwrap_or(Value::Null))
     }
 }
 
@@ -731,7 +1062,19 @@ impl ModuleTrait for Module {
 
     fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
         self.config_dir = env.config_dir.clone();
-        self.deny = build_deny(&self.settings.deny).map_err(|err| ModuleError(err.0))?;
+        let store = Store::open(&env.config_dir)
+            .map_err(|error| ModuleError(error.0))?
+            .with_history(30);
+        let bytes = store
+            .load_or_empty(ID)
+            .map_err(|error| ModuleError(error.0))?;
+        let config: FileConfig =
+            serde_json::from_slice(&bytes).map_err(|error| ModuleError(error.to_string()))?;
+        let deny = build_deny(&config.settings.deny).map_err(|error| ModuleError(error.0))?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.settings = config.settings;
+        state.deny = deny;
+        state.store = Some(store);
         self.initialized = true;
         Ok(())
     }
@@ -740,14 +1083,23 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Err(ModuleError("runtime cancelled".into()));
         }
-        self.started = true;
-        self.stopped = false;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.started = true;
+        state.stopped = false;
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), ModuleError> {
-        self.started = false;
-        self.stopped = true;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        for entry in state.tasks.values() {
+            if entry.task.status == TaskStatus::Running {
+                entry.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        drop(state);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.started = false;
+        state.stopped = true;
         Ok(())
     }
 
@@ -762,6 +1114,1020 @@ impl ModuleTrait for Module {
             Route::new("GET", "networks"),
         ]
     }
+
+    fn handle(&self, request: &HttpRequest) -> Option<Response> {
+        let path = request.path.strip_prefix("/api/nettools")?;
+        let method = request.method.to_ascii_uppercase();
+        match (method.as_str(), path) {
+            ("POST", "/run") => Some(self.handle_run(request)),
+            ("GET", "/tasks") => Some(self.handle_tasks()),
+            ("GET", path) if path.starts_with("/tasks/") => {
+                let id = request.param("id").unwrap_or_default();
+                Some(self.handle_task(id))
+            }
+            ("DELETE", path) if path.starts_with("/tasks/") => {
+                let id = request.param("id").unwrap_or_default();
+                Some(self.handle_cancel(id))
+            }
+            ("GET", "/settings") => Some(self.handle_get_settings()),
+            ("PUT", "/settings") => Some(self.handle_put_settings(request)),
+            ("GET", "/networks") => Some(self.handle_networks()),
+            _ => None,
+        }
+    }
+}
+
+fn known_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        TOOL_PING | TOOL_TRACEROUTE | TOOL_TCP | TOOL_DNS | TOOL_SPEED | TOOL_SCAN
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortResult {
+    port: u16,
+    open: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    rtt_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    service: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostResult {
+    ip: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    mac: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    hostname: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ports: Vec<u16>,
+    rtt_ms: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn run_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NettoolsError::new("任务已取消"));
+    }
+    match req.tool.as_str() {
+        TOOL_PING => ping_tool(req, out, deny, cancel),
+        TOOL_TRACEROUTE => traceroute_tool(req, out, deny, cancel),
+        TOOL_TCP => tcp_tool(req, out, deny, cancel),
+        TOOL_DNS => dns_tool(req, out, cancel),
+        TOOL_SPEED => speed_tool(req, out, deny, cancel),
+        TOOL_SCAN => scan_tool(req, out, deny, cancel),
+        _ => Err(NettoolsError::new(format!("未知的工具 {:?}", req.tool))),
+    }
+}
+
+fn resolve_host(host: &str, deny: &[Prefix]) -> Result<Vec<IpAddr>, NettoolsError> {
+    let target = check_target(host, deny)?;
+    if let Target::Address(addr) = target {
+        return Ok(vec![addr]);
+    }
+    let mut out = Vec::new();
+    let socket_addrs = (host.trim(), 0u16)
+        .to_socket_addrs()
+        .map_err(|error| NettoolsError::new(format!("解析 {} 失败: {error}", host.trim())))?;
+    for addr in socket_addrs {
+        let ip = unmap(addr.ip());
+        if deny_contains(deny, ip) {
+            return Err(NettoolsError::new(format!("目标 {} 在禁止探测列表中", ip)));
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        return Err(NettoolsError::new(format!("{} 没有解析结果", host.trim())));
+    }
+    Ok(out)
+}
+
+fn ping_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    let mut addrs = resolve_host(&req.target, deny)?;
+    let addr = addrs.remove(0);
+    let count = req.count.clamp(1, 20);
+    out.line(format!("PING {} ({})", req.target.trim(), addr));
+    let args: Vec<String> = if cfg!(windows) {
+        vec![
+            "-n".into(),
+            count.to_string(),
+            "-w".into(),
+            "2000".into(),
+            addr.to_string(),
+        ]
+    } else {
+        vec![
+            "-c".into(),
+            count.to_string(),
+            "-W".into(),
+            "2".into(),
+            addr.to_string(),
+        ]
+    };
+    let output = Command::new("ping").args(&args).output().map_err(|error| {
+        NettoolsError::new(format!(
+            "无法创建 ICMP 套接字（{error}）。容器内需要 NET_RAW 权限或设置 net.ipv4.ping_group_range；也可改用 TCP 端口探测"
+        ))
+    })?;
+    let mut replied = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NettoolsError::new("任务已取消"));
+        }
+        if line.contains("time=") || line.contains("时间=") {
+            replied = true;
+        }
+        out.line(line);
+    }
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        out.line(line);
+    }
+    if !replied && !output.status.success() {
+        return Err(NettoolsError::new("目标无响应"));
+    }
+    Ok(())
+}
+
+fn traceroute_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    if demo_enabled() {
+        return Err(NettoolsError::new("演示实例不支持路由追踪"));
+    }
+    let mut addrs = resolve_host(&req.target, deny)?;
+    let ip = addrs.remove(0).to_string();
+    let candidates: Vec<(&str, Vec<String>)> = if cfg!(windows) {
+        vec![(
+            "tracert",
+            vec![
+                "-d".into(),
+                "-h".into(),
+                "20".into(),
+                "-w".into(),
+                "2000".into(),
+                ip,
+            ],
+        )]
+    } else {
+        vec![
+            (
+                "traceroute",
+                vec![
+                    "-n".into(),
+                    "-w".into(),
+                    "2".into(),
+                    "-q".into(),
+                    "1".into(),
+                    "-m".into(),
+                    "20".into(),
+                    ip.clone(),
+                ],
+            ),
+            ("tracepath", vec!["-n".into(), ip.clone()]),
+        ]
+    };
+    for (name, args) in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NettoolsError::new("任务已取消"));
+        }
+        let output = match Command::new(name).args(&args).output() {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(NettoolsError::new(error.to_string())),
+        };
+        out.line(format!("$ {} {}", name, args.join(" ")));
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            out.line(line);
+        }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            out.line(line);
+        }
+        return if output.status.success() {
+            Ok(())
+        } else {
+            Err(NettoolsError::new(format!("{name} 执行失败")))
+        };
+    }
+    Err(NettoolsError::new(
+        "系统中没有 traceroute / tracepath 命令（Docker 镜像可安装 traceroute 包）",
+    ))
+}
+
+fn tcp_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    let mut addrs = resolve_host(&req.target, deny)?;
+    let host = addrs.remove(0);
+    let ports = parse_ports(&req.ports)?;
+    out.line(format!(
+        "探测 {} ({}) 的 {} 个端口",
+        req.target.trim(),
+        host,
+        ports.len()
+    ));
+    let results = Arc::new(Mutex::new(vec![None; ports.len()]));
+    let mut start = 0;
+    while start < ports.len() {
+        let end = (start + 100).min(ports.len());
+        let handles: Vec<_> = (start..end)
+            .map(|index| {
+                let port = ports[index];
+                let results = Arc::clone(&results);
+                let cancel = Arc::clone(cancel);
+                thread::spawn(move || {
+                    let mut result = PortResult {
+                        port,
+                        open: false,
+                        rtt_ms: 0,
+                        service: String::new(),
+                    };
+                    if !cancel.load(Ordering::Relaxed) {
+                        let begun = Instant::now();
+                        let address = SocketAddr::new(host, port);
+                        if let Ok(stream) =
+                            TcpStream::connect_timeout(&address, Duration::from_millis(1500))
+                        {
+                            drop(stream);
+                            result.open = true;
+                            result.rtt_ms = begun.elapsed().as_millis() as u64;
+                            result.service = well_known_service(port).unwrap_or_default().into();
+                        }
+                    }
+                    if let Ok(mut list) = results.lock() {
+                        list[index] = Some(result);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        start = end;
+    }
+    let results = results
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let mut open_only = Vec::new();
+    for result in results.into_iter().flatten() {
+        if result.open {
+            let service = if result.service.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", result.service)
+            };
+            out.line(format!(
+                "端口 {} 开放{}  {} ms",
+                result.port, service, result.rtt_ms
+            ));
+            open_only.push(result);
+        }
+    }
+    out.line(format!(
+        "--- 共 {} 个端口，{} 个开放",
+        ports.len(),
+        open_only.len()
+    ));
+    out.set_result(if open_only.is_empty() {
+        Value::Null
+    } else {
+        serde_json::to_value(open_only).unwrap_or(Value::Null)
+    });
+    Ok(())
+}
+
+fn dns_tool(req: &Request, out: &Output, cancel: &Arc<AtomicBool>) -> Result<(), NettoolsError> {
+    let name = req.target.trim();
+    if name.is_empty() {
+        return Err(NettoolsError::new("请填写要查询的域名或 IP"));
+    }
+    let server = req.server.trim();
+    let typ = if req.record_type.trim().is_empty() {
+        "A".to_owned()
+    } else {
+        req.record_type.trim().to_ascii_uppercase()
+    };
+    out.line(format!(
+        "查询 {} {}（经 {}）",
+        name,
+        typ,
+        if server.is_empty() {
+            "系统解析器"
+        } else {
+            server
+        }
+    ));
+    let begun = Instant::now();
+    let mut lines = query_dns(name, &typ, server, Duration::from_secs(8))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NettoolsError::new("任务已取消"));
+    }
+    lines.sort();
+    for line in &lines {
+        out.line(line);
+    }
+    out.line(format!(
+        "--- {} 条记录，耗时 {} ms",
+        lines.len(),
+        begun.elapsed().as_millis()
+    ));
+    Ok(())
+}
+
+fn dns_qtype(value: &str) -> Result<u16, NettoolsError> {
+    match value {
+        "A" => Ok(1),
+        "NS" => Ok(2),
+        "CNAME" => Ok(5),
+        "PTR" => Ok(12),
+        "MX" => Ok(15),
+        "TXT" => Ok(16),
+        "AAAA" => Ok(28),
+        _ => Err(NettoolsError::new(format!("不支持的记录类型 {:?}", value))),
+    }
+}
+
+fn encode_dns_name(name: &str) -> Result<Vec<u8>, NettoolsError> {
+    let mut out = Vec::new();
+    let trimmed = name.trim().trim_end_matches('.');
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(NettoolsError::new(format!("域名 {:?} 无效", name)));
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    Ok(out)
+}
+
+fn reverse_dns_name(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(addr) => format!(
+            "{}.in-addr.arpa",
+            addr.octets()
+                .iter()
+                .rev()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
+        ),
+        IpAddr::V6(addr) => format!(
+            "{}.ip6.arpa",
+            addr.octets()
+                .iter()
+                .rev()
+                .flat_map(|byte| [format!("{:x}", byte & 0xf), format!("{:x}", byte >> 4)])
+                .collect::<Vec<_>>()
+                .join(".")
+        ),
+    }
+}
+
+fn read_dns_name(packet: &[u8], mut pos: usize) -> Result<(String, usize), NettoolsError> {
+    let mut parts = Vec::new();
+    for _ in 0..128 {
+        let length = *packet
+            .get(pos)
+            .ok_or_else(|| NettoolsError::new("DNS 响应格式错误"))?;
+        if length == 0 {
+            pos += 1;
+            break;
+        }
+        if length & 0xc0 == 0xc0 {
+            let pointer = ((length as usize & 0x3f) << 8)
+                | *packet
+                    .get(pos + 1)
+                    .ok_or_else(|| NettoolsError::new("DNS 响应格式错误"))?
+                    as usize;
+            pos += 2;
+            let (name, _) = read_dns_name(packet, pointer)?;
+            parts.push(name);
+            break;
+        }
+        pos += 1;
+        let end = pos + length as usize;
+        let label = packet
+            .get(pos..end)
+            .ok_or_else(|| NettoolsError::new("DNS 响应格式错误"))?;
+        parts.push(String::from_utf8_lossy(label).into_owned());
+        pos = end;
+    }
+    Ok((parts.join("."), pos))
+}
+
+fn dns_u16(packet: &[u8], pos: usize) -> Result<u16, NettoolsError> {
+    let bytes = packet
+        .get(pos..pos + 2)
+        .ok_or_else(|| NettoolsError::new("DNS 响应格式错误"))?;
+    Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn parse_dns_answers(packet: &[u8], qtype: u16) -> Result<Vec<String>, NettoolsError> {
+    let mut pos = 12;
+    for _ in 0..dns_u16(packet, 4)? {
+        let (_, next) = read_dns_name(packet, pos)?;
+        pos = next + 4;
+    }
+    let mut lines = Vec::new();
+    for _ in 0..dns_u16(packet, 6)? {
+        let (_, next) = read_dns_name(packet, pos)?;
+        pos = next;
+        let kind = dns_u16(packet, pos)?;
+        let length = dns_u16(packet, pos + 8)? as usize;
+        pos += 10;
+        let data = packet
+            .get(pos..pos + length)
+            .ok_or_else(|| NettoolsError::new("DNS 响应格式错误"))?;
+        pos += length;
+        let text = match kind {
+            1 if data.len() == 4 => {
+                Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]).to_string())
+            }
+            28 if data.len() == 16 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(data);
+                Some(Ipv6Addr::from(octets).to_string())
+            }
+            5 | 2 | 12 => read_dns_name(data, 0).ok().map(|(name, _)| name),
+            15 if data.len() >= 3 => read_dns_name(data, 2)
+                .ok()
+                .map(|(name, _)| format!("{} {}", dns_u16(data, 0).unwrap_or(0), name)),
+            16 => {
+                let mut pos = 0;
+                while pos < data.len() {
+                    let len = data[pos] as usize;
+                    pos += 1;
+                    let Some(end) = pos.checked_add(len).filter(|end| *end <= data.len()) else {
+                        break;
+                    };
+                    lines.push(String::from_utf8_lossy(&data[pos..end]).into_owned());
+                    pos = end;
+                }
+                None
+            }
+            _ => None,
+        };
+        if kind == qtype {
+            if let Some(text) = text {
+                lines.push(text);
+            }
+        }
+    }
+    Ok(lines)
+}
+
+fn system_nameserver() -> Option<SocketAddr> {
+    let text = fs::read_to_string("/etc/resolv.conf").ok()?;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("nameserver") {
+            if let Ok(addrs) = (parts.next()?, 53u16).to_socket_addrs() {
+                return addrs.into_iter().next();
+            }
+        }
+    }
+    None
+}
+
+fn dns_server(server: &str) -> Result<SocketAddr, NettoolsError> {
+    if server.starts_with("http://") || server.starts_with("https://") {
+        return Err(NettoolsError::new("暂不支持 HTTPS DNS 服务器"));
+    }
+    let (host, port) = if let Some(rest) = server.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .ok_or_else(|| NettoolsError::new(format!("DNS 服务器 {:?} 无效", server)))?;
+        let port = rest.strip_prefix(':').unwrap_or("53");
+        (host, port)
+    } else if let Some((host, port)) = server.rsplit_once(':') {
+        (host, port)
+    } else {
+        (server, "53")
+    };
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| NettoolsError::new(format!("DNS 服务器 {:?} 无效", server)))?;
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|error| NettoolsError::new(format!("DNS 服务器无效: {error}")))?
+        .next()
+        .ok_or_else(|| NettoolsError::new(format!("DNS 服务器 {:?} 无效", server)))
+}
+
+fn query_dns(
+    name: &str,
+    typ: &str,
+    server: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, NettoolsError> {
+    let qtype = dns_qtype(typ)?;
+    let qname = if qtype == 12 {
+        if let Ok(addr) = name.parse::<IpAddr>() {
+            reverse_dns_name(addr)
+        } else {
+            name.trim().trim_end_matches('.').to_string()
+        }
+    } else {
+        name.trim().trim_end_matches('.').to_string()
+    };
+    if server.is_empty() && (qtype == 1 || qtype == 28) {
+        let mut lines = Vec::new();
+        for addr in (qname.as_str(), 0u16)
+            .to_socket_addrs()
+            .map_err(|error| NettoolsError::new(format!("解析 {} 失败: {error}", name)))?
+        {
+            let ip = unmap(addr.ip());
+            if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
+                let text = ip.to_string();
+                if !lines.contains(&text) {
+                    lines.push(text);
+                }
+            }
+        }
+        return Ok(lines);
+    }
+    let server = if server.is_empty() {
+        system_nameserver()
+            .ok_or_else(|| NettoolsError::new("未找到系统 DNS 服务器，请填写 server"))?
+    } else {
+        dns_server(server)?
+    };
+    let mut packet = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    packet.extend(encode_dns_name(&qname)?);
+    packet.extend_from_slice(&qtype.to_be_bytes());
+    packet.extend_from_slice(&1u16.to_be_bytes());
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|error| NettoolsError::new(format!("无法创建 DNS 套接字: {error}")))?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| NettoolsError::new(error.to_string()))?;
+    socket
+        .send_to(&packet, server)
+        .map_err(|error| NettoolsError::new(format!("DNS 查询失败: {error}")))?;
+    let mut buffer = [0u8; 4096];
+    let (size, _) = socket
+        .recv_from(&mut buffer)
+        .map_err(|error| NettoolsError::new(format!("DNS 查询失败: {error}")))?;
+    parse_dns_answers(&buffer[..size], qtype)
+}
+
+fn http_download(
+    raw: &str,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<u64, NettoolsError> {
+    let parsed = parse_http_url(raw)?;
+    if parsed.hostname.starts_with('[') || raw.starts_with("https://") {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let output = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                &timeout.as_secs().max(1).to_string(),
+                "-o",
+                null,
+                "-w",
+                "%{size_download}",
+                raw,
+            ])
+            .output()
+            .map_err(|error| NettoolsError::new(format!("HTTPS 测速需要 curl: {error}")))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        return text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| NettoolsError::new("测速响应无效"));
+    }
+    let port = http_port(raw);
+    let address = (parsed.hostname.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| NettoolsError::new(format!("解析测速地址失败: {error}")))?
+        .next()
+        .ok_or_else(|| NettoolsError::new("测速地址没有解析结果"))?;
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|error| NettoolsError::new(format!("连接测速地址失败: {error}")))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| NettoolsError::new(error.to_string()))?;
+    let path = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let path = path.find('/').map_or("/", |index| &path[index..]);
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: gately\r\n\r\n",
+        http_authority(raw)
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| NettoolsError::new(error.to_string()))?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while !cancel.load(Ordering::Relaxed) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => response.extend_from_slice(&chunk[..size]),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(error) => return Err(NettoolsError::new(error.to_string())),
+        }
+    }
+    let split = response
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or_else(|| NettoolsError::new("测速响应无效"))?;
+    let head = String::from_utf8_lossy(&response[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(NettoolsError::new(format!("服务器返回 HTTP {status}")));
+    }
+    Ok((response.len() - split - 4) as u64)
+}
+
+fn speed_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    let target = if req.url.trim().is_empty() {
+        DEFAULT_SPEED_URL.to_owned()
+    } else {
+        req.url.trim().to_owned()
+    };
+    let parsed = parse_http_url(&target)?;
+    resolve_host(&parsed.hostname, deny)?;
+    let seconds = req.seconds.clamp(1, 30) as u64;
+    let duration = Duration::from_secs(seconds);
+    out.line(format!(
+        "下载测速：{}，4 路并发，持续 {} 秒",
+        parsed.host, seconds
+    ));
+    let total = Arc::new(AtomicU64::new(0));
+    let first_error = Arc::new(Mutex::new(None::<String>));
+    let deadline = Instant::now() + duration;
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let target = target.clone();
+        let total = Arc::clone(&total);
+        let first_error = Arc::clone(&first_error);
+        let cancel = Arc::clone(cancel);
+        handles.push(thread::spawn(move || {
+            while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match http_download(&target, &cancel, Duration::from_secs(2)) {
+                    Ok(bytes) => {
+                        total.fetch_add(bytes, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            let mut first = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if first.is_none() {
+                                *first = Some(error.0);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+    let begun = Instant::now();
+    let mut last = 0;
+    while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+        let current = total.load(Ordering::Relaxed);
+        if current > last {
+            out.line(format!(
+                "{:.1} Mbps",
+                (current - last) as f64 * 8.0 / 1e6 / 0.2
+            ));
+            last = current;
+        }
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let got = total.load(Ordering::Relaxed);
+    let elapsed = begun.elapsed().as_secs_f64().max(0.001);
+    if got == 0 {
+        let error = first_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        return Err(NettoolsError::new(
+            error.unwrap_or_else(|| "没有收到数据".into()),
+        ));
+    }
+    out.line(format!(
+        "--- 共下载 {:.1} MB，平均 {:.1} Mbps",
+        got as f64 / 1e6,
+        got as f64 * 8.0 / 1e6 / elapsed
+    ));
+    Ok(())
+}
+
+fn probe_host(ip: IpAddr, cancel: &Arc<AtomicBool>) -> Option<HostResult> {
+    let mut host: Option<HostResult> = None;
+    let mut ports = Vec::new();
+    for port in SCAN_PORTS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let begun = Instant::now();
+        let address = SocketAddr::new(ip, *port);
+        match TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
+            Ok(stream) => {
+                drop(stream);
+                if host.is_none() {
+                    host = Some(HostResult {
+                        ip: ip.to_string(),
+                        mac: String::new(),
+                        hostname: String::new(),
+                        ports: Vec::new(),
+                        rtt_ms: begun.elapsed().as_millis() as u64,
+                    });
+                }
+                ports.push(*port);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                if host.is_none() {
+                    host = Some(HostResult {
+                        ip: ip.to_string(),
+                        mac: String::new(),
+                        hostname: String::new(),
+                        ports: Vec::new(),
+                        rtt_ms: begun.elapsed().as_millis() as u64,
+                    });
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    ports.sort_unstable();
+    if let Some(host) = host.as_mut() {
+        host.ports = ports;
+    }
+    host
+}
+
+fn read_arp() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(text) = fs::read_to_string("/proc/net/arp") {
+        for line in text.lines().skip(1) {
+            if let Some((ip, mac)) = parse_proc_arp_line(line) {
+                out.insert(ip, mac);
+            }
+        }
+        return out;
+    }
+    if let Ok(output) = Command::new("arp").arg("-an").output() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some((ip, mac)) = parse_arp_line(line) {
+                out.insert(ip, mac);
+            }
+        }
+    }
+    out
+}
+
+fn reverse_hostname(ip: &str, cancel: &Arc<AtomicBool>) -> String {
+    if cancel.load(Ordering::Relaxed) {
+        return String::new();
+    }
+    query_dns(ip, "PTR", "", Duration::from_millis(1500))
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .map(|name| name.trim_end_matches('.').to_string())
+        .unwrap_or_default()
+}
+
+fn scan_tool(
+    req: &Request,
+    out: &Output,
+    deny: &[Prefix],
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), NettoolsError> {
+    let prefix = scan_prefix_with_networks(&req.cidr, &local_networks())?;
+    let targets = scan_targets(&prefix)?;
+    out.line(format!("扫描 {}，共 {} 个地址", prefix, targets.len()));
+    let hosts = Arc::new(Mutex::new(HashMap::new()));
+    let deny = Arc::new(deny.to_vec());
+    let mut start = 0;
+    while start < targets.len() {
+        let end = (start + 200).min(targets.len());
+        let handles: Vec<_> = (start..end)
+            .map(|index| {
+                let ip = targets[index];
+                let hosts = Arc::clone(&hosts);
+                let deny = Arc::clone(&deny);
+                let cancel = Arc::clone(cancel);
+                thread::spawn(move || {
+                    if deny_contains(&deny, ip) {
+                        return;
+                    }
+                    if let Some(host) = probe_host(ip, &cancel) {
+                        if let Ok(mut map) = hosts.lock() {
+                            map.entry(host.ip.clone()).or_insert(host);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        start = end;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(NettoolsError::new("任务已取消"));
+    }
+    for (ip, mac) in read_arp() {
+        if let Ok(parsed) = ip.parse::<IpAddr>() {
+            if !prefix.contains(parsed) || mac00(&mac) {
+                continue;
+            }
+            if let Ok(mut map) = hosts.lock() {
+                if let Some(host) = map.get_mut(&ip) {
+                    host.mac = mac;
+                } else {
+                    map.insert(
+                        ip.clone(),
+                        HostResult {
+                            ip,
+                            mac,
+                            hostname: String::new(),
+                            ports: Vec::new(),
+                            rtt_ms: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut list: Vec<HostResult> = hosts
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    list.sort_by_key(|host| {
+        host.ip
+            .parse::<Ipv4Addr>()
+            .map(u32::from)
+            .unwrap_or_default()
+    });
+    for host in &mut list {
+        host.hostname = reverse_hostname(&host.ip, cancel);
+    }
+    let dash = |value: &str| {
+        if value.is_empty() {
+            "-".to_string()
+        } else {
+            value.to_string()
+        }
+    };
+    for host in &list {
+        out.line(format!(
+            "{:<15}  {:<17}  {}  {:?}",
+            host.ip,
+            dash(&host.mac),
+            dash(&host.hostname),
+            host.ports
+        ));
+    }
+    out.line(format!("--- 发现 {} 台在线设备", list.len()));
+    out.set_result(serde_json::to_value(list).unwrap_or(Value::Null));
+    Ok(())
+}
+
+fn json_response(value: Value) -> Response {
+    Response::json(200, value.to_string())
+}
+
+fn json_error(status: u16, message: &str) -> Response {
+    Response::json(status, json!({"error": message}).to_string())
+}
+
+fn parse_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, Response> {
+    if request.body.is_empty() {
+        return Err(json_error(400, "请求体不能为空"));
+    }
+    serde_json::from_slice(&request.body).map_err(|error| json_error(400, &error.to_string()))
+}
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn base36(mut value: i64) -> String {
+    if value == 0 {
+        return "0".into();
+    }
+    let mut bytes = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        bytes.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    bytes.reverse();
+    String::from_utf8(bytes).unwrap_or_else(|_| "0".into())
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 3) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 146_097 + i64::from(month <= 2), month, day)
+}
+
+fn rfc3339_from_unix(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn demo_enabled() -> bool {
+    std::env::var_os("GATELY_DEMO").is_some()
+}
+
+fn local_networks() -> Vec<String> {
+    if demo_enabled() {
+        return vec!["192.0.2.0/24".into()];
+    }
+    let Ok(output) = Command::new("ip")
+        .args(["-o", "-4", "addr", "show", "scope", "global"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for field in line.split_whitespace() {
+            let Some((addr, bits)) = field.split_once('/') else {
+                continue;
+            };
+            let Ok(ip) = addr.parse::<IpAddr>() else {
+                continue;
+            };
+            if !is_private(ip) {
+                continue;
+            }
+            let bits = bits.parse::<u8>().unwrap_or(24).max(24);
+            let text = Prefix::new(unmap(ip), bits).masked().to_string();
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -891,5 +2257,241 @@ mod tests {
             settings.cleaned_deny(),
             vec!["10.0.0.0/8".to_string(), "192.168.1.1".to_string()]
         );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "gately-nettools-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn http_request(method: &str, path: impl Into<String>, body: Value) -> HttpRequest {
+        let mut request = HttpRequest::new(method, path);
+        request.body = serde_json::to_vec(&body).unwrap();
+        request
+    }
+
+    #[test]
+    fn request_json_uses_go_field_names() {
+        let req: Request = serde_json::from_value(json!({
+            "tool": "dns",
+            "target": "example.com",
+            "type": "MX",
+            "count": 2,
+        }))
+        .unwrap();
+        assert_eq!(req.record_type, "MX");
+        assert_eq!(serde_json::to_value(&req).unwrap()["type"], "MX");
+        let settings: Settings = serde_json::from_value(json!({"deny": null})).unwrap();
+        assert!(settings.deny.is_empty());
+    }
+
+    #[test]
+    fn module_persists_settings_and_serves_task_routes() {
+        let dir = temp_dir("routes");
+        let mut module = Module::new();
+        let env = Env::new(dir.clone(), Arc::new(gately_logbuf::LogBuffer::new(128)));
+        module.init(&env).unwrap();
+        module.start(&Runtime::new()).unwrap();
+
+        let put = http_request(
+            "PUT",
+            "/api/nettools/settings",
+            json!({"deny": [" 10.0.0.0/8 ", ""]}),
+        );
+        let response = module.handle(&put).unwrap();
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["deny"][0], "10.0.0.0/8");
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("nettools.json")).unwrap()).unwrap();
+        assert_eq!(saved["settings"]["deny"][0], "10.0.0.0/8");
+
+        let get = module
+            .handle(&HttpRequest::new("GET", "/api/nettools/settings"))
+            .unwrap();
+        let body: Value = serde_json::from_slice(&get.body).unwrap();
+        assert_eq!(body["deny"][0], "10.0.0.0/8");
+
+        let unknown = http_request("POST", "/api/nettools/run", json!({"tool": "nope"}));
+        assert_eq!(module.handle(&unknown).unwrap().status, 400);
+
+        let run = http_request(
+            "POST",
+            "/api/nettools/run",
+            json!({"tool": "ping", "target": "1.1.1.1"}),
+        );
+        let response = module.handle(&run).unwrap();
+        assert_eq!(response.status, 200);
+        let task: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(task["status"], "running");
+        assert_eq!(task["title"], "Ping 1.1.1.1");
+        let id = task["id"].as_str().unwrap().to_string();
+        assert!(id.contains('-'));
+
+        let list = module
+            .handle(&HttpRequest::new("GET", "/api/nettools/tasks"))
+            .unwrap();
+        let list: Value = serde_json::from_slice(&list.body).unwrap();
+        assert!(list.as_array().is_some_and(|items| !items.is_empty()));
+        assert_eq!(list[0]["lines"], Value::Null);
+        assert!(list[0].get("result").is_none());
+
+        let mut detail_request = HttpRequest::new("GET", format!("/api/nettools/tasks/{id}"));
+        detail_request.params.push(("id".into(), id.clone()));
+        let detail = module.handle(&detail_request).unwrap();
+        assert_eq!(detail.status, 200);
+        let detail: Value = serde_json::from_slice(&detail.body).unwrap();
+        assert_eq!(detail["lines"], json!([]));
+
+        let mut cancel_request = HttpRequest::new("DELETE", format!("/api/nettools/tasks/{id}"));
+        cancel_request.params.push(("id".into(), id.clone()));
+        let cancelled = module.handle(&cancel_request).unwrap();
+        assert_eq!(cancelled.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cancelled.body).unwrap()["ok"],
+            true
+        );
+
+        let networks = module
+            .handle(&HttpRequest::new("GET", "/api/nettools/networks"))
+            .unwrap();
+        assert_eq!(networks.status, 200);
+        assert!(serde_json::from_slice::<Value>(&networks.body)
+            .unwrap()
+            .is_array());
+        assert!(module
+            .handle(&HttpRequest::new("GET", "/api/nettools/unknown"))
+            .is_none());
+        module.stop().unwrap();
+    }
+
+    fn test_output() -> (Output, Arc<Mutex<ModuleState>>) {
+        let state = Arc::new(Mutex::new(ModuleState {
+            settings: Settings::default(),
+            deny: build_deny(&[]).unwrap(),
+            tasks: HashMap::from([(
+                "test".to_string(),
+                TaskEntry {
+                    task: Task {
+                        id: "test".into(),
+                        tool: "test".into(),
+                        title: "test".into(),
+                        status: TaskStatus::Running,
+                        error: String::new(),
+                        lines: Some(Vec::new()),
+                        result: None,
+                        started: rfc3339_from_unix(0),
+                        finished: None,
+                    },
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    started_at: 0,
+                },
+            )]),
+            seq: 0,
+            store: None,
+            started: true,
+            stopped: false,
+        }));
+        let out = Output {
+            state: Arc::clone(&state),
+            id: "test".into(),
+        };
+        (out, state)
+    }
+
+    #[test]
+    fn tcp_tool_reports_open_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+        let req = Request {
+            tool: TOOL_TCP.into(),
+            target: "127.0.0.1".into(),
+            ports: address.port().to_string(),
+            ..Request::default()
+        };
+        let (out, state) = test_output();
+        let deny = build_deny(&[]).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        tcp_tool(&req, &out, &deny, &cancel).unwrap();
+        server.join().unwrap();
+
+        let state = state.lock().unwrap();
+        let entry = &state.tasks["test"];
+        let lines = entry.task.lines.as_ref().unwrap();
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("端口") && line.contains("开放")));
+        let result = entry.task.result.as_ref().unwrap();
+        assert_eq!(result[0]["port"], address.port() as u64);
+        assert_eq!(result[0]["open"], true);
+    }
+
+    #[test]
+    fn dns_query_parses_udp_answer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            let (size, peer) = socket.recv_from(&mut buffer).unwrap();
+            let mut response = buffer[..size].to_vec();
+            response[2] |= 0x80;
+            response[3] = 0x80;
+            response[6] = 0;
+            response[7] = 1;
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            socket.send_to(&response, peer).unwrap();
+        });
+        let lines = query_dns(
+            "example.test",
+            "A",
+            &address.to_string(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(lines, vec!["127.0.0.1".to_string()]);
+    }
+
+    #[test]
+    fn speed_tool_counts_local_http_download() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef",
+                )
+                .unwrap();
+        });
+        let req = Request {
+            tool: TOOL_SPEED.into(),
+            url: format!("http://127.0.0.1:{port}/down"),
+            seconds: 1,
+            ..Request::default()
+        };
+        let (out, state) = test_output();
+        let deny = build_deny(&[]).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        speed_tool(&req, &out, &deny, &cancel).unwrap();
+        server.join().unwrap();
+
+        let state = state.lock().unwrap();
+        let lines = state.tasks["test"].task.lines.as_ref().unwrap();
+        assert!(lines.iter().any(|line| line.contains("共下载")));
     }
 }
