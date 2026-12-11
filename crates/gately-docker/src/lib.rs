@@ -5,12 +5,15 @@
 //! 统计与磁盘用量、任务状态机、自身升级辅助规则，以及完整路由契约。
 //! Docker Engine HTTP 客户端、真实命令执行、WebSocket、定时任务与文件 IO 留到执行器阶段。
 
-use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime};
+use gately_module::Route;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
+
+mod runtime;
+pub use runtime::Module;
 
 pub const ID: &str = "docker";
 pub const TITLE: &str = "Docker";
@@ -60,14 +63,16 @@ impl fmt::Display for DockerError {
 
 impl std::error::Error for DockerError {}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Registry {
     pub server: String,
     pub username: String,
     pub password: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub host: String,
     pub mirrors: Vec<String>,
@@ -1262,7 +1267,8 @@ pub fn image_update_event(names: &[String]) -> (String, String) {
     (title, message)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct TaskItem {
     pub id: String,
     pub state: String,
@@ -1748,69 +1754,12 @@ pub fn routes() -> Vec<Route> {
     all
 }
 
-#[derive(Debug)]
-pub struct Module {
-    config_dir: PathBuf,
-    initialized: bool,
-    started: bool,
-    stopped: bool,
-}
-
-impl Default for Module {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Module {
-    pub fn new() -> Self {
-        Self {
-            config_dir: PathBuf::new(),
-            initialized: false,
-            started: false,
-            stopped: false,
-        }
-    }
-}
-
-impl ModuleTrait for Module {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn title(&self) -> &'static str {
-        TITLE
-    }
-
-    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
-        self.config_dir = env.config_dir.clone();
-        self.initialized = true;
-        Ok(())
-    }
-
-    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
-        if runtime.is_cancelled() {
-            return Err(ModuleError("runtime cancelled".into()));
-        }
-        self.started = true;
-        self.stopped = false;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), ModuleError> {
-        self.started = false;
-        self.stopped = true;
-        Ok(())
-    }
-
-    fn routes(&self) -> Vec<Route> {
-        routes()
-    }
-}
+// 运行时 Module、配置持久化与任务管理位于 `runtime.rs`。
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gately_module::Module as _;
 
     fn registry(server: &str, username: &str, password: &str) -> Registry {
         Registry {

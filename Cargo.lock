@@ -367,7 +367,11 @@ version = "0.1.0"
 name = "gately-docker"
 version = "0.1.0"
 dependencies = [
+ "gately-config",
+ "gately-logbuf",
  "gately-module",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
