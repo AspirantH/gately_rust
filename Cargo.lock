@@ -367,6 +367,7 @@ version = "0.1.0"
 name = "gately-docker"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "gately-config",
  "gately-logbuf",
  "gately-module",

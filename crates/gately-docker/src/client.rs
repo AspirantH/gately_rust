@@ -4,7 +4,7 @@
 //! 后续请求使用 `/v<version>` 前缀。日志接口返回原始 body，由调用方复用 `demux` 处理。
 
 use crate::{
-    compare_version, negotiate_version, normalize_docker_host, ApiError, DockerError,
+    compare_version, negotiate_version, normalize_docker_host, ApiError, DockerError, JsonMessage,
     DEFAULT_API_VERSION,
 };
 use serde_json::Value;
@@ -119,13 +119,46 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, ApiError> {
+        let full_path = self.full_path(path)?;
+        self.raw_request(method, &full_path, body, &[])
+    }
+
+    /// 消费 Docker 的换行分隔 JSON 流；`error` / `errorDetail.message` 会转成任务错误。
+    pub fn request_stream<F>(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        mut on_message: F,
+    ) -> Result<(), ApiError>
+    where
+        F: FnMut(JsonMessage) -> Result<(), ApiError>,
+    {
+        let full_path = self.full_path(path)?;
+        let data = self.raw_request(method, &full_path, body, headers)?;
+        for line in data.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let message: JsonMessage = serde_json::from_slice(line)
+                .map_err(|error| ApiError::new(format!("解析 Docker JSON 流失败: {error}")))?;
+            let error = message.error_text();
+            if !error.is_empty() {
+                return Err(ApiError::new(error));
+            }
+            on_message(message)?;
+        }
+        Ok(())
+    }
+
+    fn full_path(&self, path: &str) -> Result<String, ApiError> {
         let endpoint = self.endpoint()?;
-        let full_path = if path.starts_with("/v") || path.starts_with("/_") {
-            path.to_string()
+        if path.starts_with("/v") || path.starts_with("/_") {
+            Ok(path.to_string())
         } else {
-            format!("{endpoint}{path}")
-        };
-        self.raw_request(method, &full_path, body)
+            Ok(format!("{endpoint}{path}"))
+        }
     }
 
     fn endpoint(&self) -> Result<String, ApiError> {
@@ -137,7 +170,7 @@ impl Client {
         {
             return Ok(base);
         }
-        let response = self.raw_request("GET", "/version", None)?;
+        let response = self.raw_request("GET", "/version", None, &[])?;
         let value: Value =
             serde_json::from_slice(&response).map_err(|error| ApiError::new(error.to_string()))?;
         let max = value
@@ -203,6 +236,7 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<&[u8]>,
+        headers: &[(&str, &str)],
     ) -> Result<Vec<u8>, ApiError> {
         let target = self.target().map_err(ApiError::from)?;
         let host_header = match &target {
@@ -214,6 +248,9 @@ impl Client {
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
         );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
         if !body.is_empty() {
             request.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -387,7 +424,7 @@ mod tests {
                 let text = String::from_utf8_lossy(&raw).into_owned();
                 seen.lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .push(text.lines().next().unwrap_or_default().to_string());
+                    .push(text.clone());
                 let response = handler(&text);
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
@@ -455,5 +492,49 @@ mod tests {
             client.get_bytes("/containers/x/logs").expect("logs"),
             b"abc"
         );
+    }
+
+    #[test]
+    fn streams_json_messages_and_reports_stream_errors() {
+        let (host, requests) = fake_daemon(|request| {
+            if request.contains("/version ") {
+                return http_response("200 OK", r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#);
+            }
+            let body = concat!(
+                "{\"status\":\"Pulling from library/nginx\",\"id\":\"latest\"}\n",
+                "{\"errorDetail\":{\"message\":\"denied\"}}\n"
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let client = Client::new(&host).expect("client");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let collected = Arc::clone(&seen);
+        let error = client
+            .request_stream(
+                "POST",
+                "/images/create?fromImage=nginx&tag=latest",
+                &[("X-Registry-Auth", "e30=")],
+                None,
+                |message| {
+                    collected
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(message.status);
+                    Ok(())
+                },
+            )
+            .expect_err("stream error");
+        assert_eq!(error.message, "denied");
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_slice(),
+            &["Pulling from library/nginx"]
+        );
+        let requests = requests.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(requests[1].contains("X-Registry-Auth: e30="));
     }
 }

@@ -9,14 +9,17 @@ use gately_module::{
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
 struct State {
     store: Option<Store>,
     settings: Settings,
     tasks: BTreeMap<String, Task>,
+    cancels: BTreeMap<String, Arc<AtomicBool>>,
     sequence: u64,
     updates: BTreeMap<String, UpdateInfo>,
     busy: BTreeSet<String>,
@@ -46,15 +49,57 @@ impl Module {
         }
     }
 
-    /// 供后续容器/镜像执行器登记任务；任务只保存在内存，与 Go 行为一致。
+    /// 登记一个仅用于状态展示的任务；任务只保存在内存，与 Go 行为一致。
     pub fn start_task(&self, kind: &str, title: &str) -> Task {
         let mut state = Self::lock(&self.state);
         state.sequence += 1;
-        let id = format!("{}-{:04x}", base36(unix_seconds() as u64), state.sequence);
+        let id = format!("{}-{}", base36(unix_seconds() as u64), state.sequence);
         let task = Task::new(id, kind, title);
         state.tasks.insert(task.id.clone(), task.clone());
         prune_tasks(&mut state.tasks);
         task
+    }
+
+    /// 登记并后台执行真实任务；进度行写入任务详情，取消标记会传递给执行器。
+    pub fn start_task_with<F>(&self, kind: &str, title: impl Into<String>, job: F) -> String
+    where
+        F: FnOnce(Arc<AtomicBool>, Arc<dyn Fn(String) + Send + Sync>) -> Result<(), DockerError>
+            + Send
+            + 'static,
+    {
+        let (id, cancel) = {
+            let mut state = Self::lock(&self.state);
+            state.sequence += 1;
+            let id = format!("{}-{}", base36(unix_seconds() as u64), state.sequence);
+            let task = Task::new(id.clone(), kind, title);
+            state.tasks.insert(id.clone(), task);
+            prune_tasks(&mut state.tasks);
+            let cancel = Arc::new(AtomicBool::new(false));
+            state.cancels.insert(id.clone(), Arc::clone(&cancel));
+            (id, cancel)
+        };
+        let state = Arc::clone(&self.state);
+        let task_id = id.clone();
+        let progress: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line| {
+            let mut state = Self::lock(&state);
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                task.append_line(line);
+            }
+        });
+
+        let state = Arc::clone(&self.state);
+        let task_id = id.clone();
+        let finish_cancel = Arc::clone(&cancel);
+        thread::spawn(move || {
+            let error = job(cancel, progress).err().map(|error| error.0);
+            let cancelled = finish_cancel.load(Ordering::SeqCst);
+            let mut state = Self::lock(&state);
+            if let Some(task) = state.tasks.get_mut(&task_id) {
+                task.finish(error.as_deref(), cancelled, SystemTime::now());
+            }
+            state.cancels.remove(&task_id);
+        });
+        id
     }
 
     fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
@@ -95,6 +140,8 @@ impl Module {
             ("GET", "/info") => self.info(),
             ("GET", "/disk-usage") => self.disk_usage(),
             ("POST", "/prune") => self.prune(request),
+            ("POST", "/images/pull") => self.image_pull(request),
+            ("POST", "/images/push") => self.image_push(request),
             ("POST", "/images/search") => self.search_images(request),
             ("POST", "/networks") => self.create_network(request),
             ("POST", "/volumes") => self.create_volume(request),
@@ -204,13 +251,21 @@ impl Module {
     fn cancel_task(&self, request: &HttpRequest) -> Result<Response, Response> {
         let id = request.param("id").unwrap_or_default();
         let mut state = Self::lock(&self.state);
-        let task = cancel_task(&mut state.tasks, id).map_err(|error| json_error(409, &error.0))?;
+        if !state.tasks.contains_key(id) {
+            return Err(json_error(404, "任务不存在"));
+        }
+        let task = cancel_task(&mut state.tasks, id).map_err(|_| json_error(409, "任务已结束"))?;
+        if let Some(cancel) = state.cancels.get(id) {
+            cancel.store(true, Ordering::SeqCst);
+        }
         Ok(json_response(task_view(&task, true)))
     }
 
     fn delete_tasks(&self) -> Response {
         let mut state = Self::lock(&self.state);
         state.tasks.retain(|_, task| task.status == TASK_RUNNING);
+        let running: BTreeSet<String> = state.tasks.keys().cloned().collect();
+        state.cancels.retain(|id, _| running.contains(id));
         json_response(json!({"ok": true}))
     }
 
@@ -235,6 +290,140 @@ impl Module {
         client
             .request(method, path, body)
             .map_err(api_error_response)
+    }
+
+    fn client_from_settings(settings: &Settings) -> Result<Client, Response> {
+        let host =
+            normalize_docker_host(&settings.host).map_err(|error| json_error(400, &error.0))?;
+        Client::new(&host).map_err(|error| json_error(400, &error.0))
+    }
+
+    fn image_pull(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let settings = state_settings(&self.state)?;
+        let body: Value = parse_body(request)?;
+        let reference = required_string(&body, "ref", "镜像名称不能为空")?;
+        let client = Self::client_from_settings(&settings)?;
+        let task_settings = settings.clone();
+        let task_reference = reference.clone();
+        let mirrors = settings.mirrors.clone();
+        let id = self.start_task_with(
+            "pull",
+            format!("拉取镜像 {reference}"),
+            move |cancel, progress| {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(DockerError::new("任务已中断"));
+                }
+                let mut errors = Vec::new();
+                match pull_once(
+                    &client,
+                    &task_settings,
+                    &task_reference,
+                    &cancel,
+                    progress.as_ref(),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => errors.push(error.0.clone()),
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(DockerError::new(errors[0].clone()));
+                }
+                if mirrors.is_empty() {
+                    return Err(DockerError::new(errors[0].clone()));
+                }
+                for mirror in mirrors {
+                    let (mirrored, ok) = mirror_image_ref(&mirror, &task_reference);
+                    if !ok {
+                        continue;
+                    }
+                    progress(format!(
+                        "直接拉取失败（{}），尝试镜像加速 {}",
+                        errors[0], mirror
+                    ));
+                    match pull_once(
+                        &client,
+                        &task_settings,
+                        &mirrored,
+                        &cancel,
+                        progress.as_ref(),
+                    ) {
+                        Ok(()) => {
+                            let (repo, mut tag) = original_name(&task_reference);
+                            if tag.is_empty() {
+                                tag = "latest".to_string();
+                            }
+                            let tag_path = format!(
+                                "/images/{}/tag?repo={}&tag={}",
+                                esc_path(&mirrored),
+                                query_escape(&repo),
+                                query_escape(&tag)
+                            );
+                            client
+                                .request("POST", &tag_path, None)
+                                .map_err(|error| DockerError::new(error.message))?;
+                            let _ = client.request(
+                                "DELETE",
+                                &format!("/images/{}", esc_path(&mirrored)),
+                                None,
+                            );
+                            progress(format!("已通过镜像加速 {mirror} 获取 {task_reference}"));
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            errors.push(format!("{mirror}: {}", error.0));
+                            if cancel.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(DockerError::new(format!("拉取失败: {}", errors.join("；"))))
+            },
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn image_push(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let settings = state_settings(&self.state)?;
+        let body: Value = parse_body(request)?;
+        let reference = required_string(&body, "ref", "镜像名称不能为空")?;
+        let client = Self::client_from_settings(&settings)?;
+        let task_settings = settings.clone();
+        let task_reference = reference.clone();
+        let id = self.start_task_with(
+            "push",
+            format!("推送镜像 {reference}"),
+            move |cancel, progress| {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(DockerError::new("任务已中断"));
+                }
+                let mut throttle =
+                    ProgressThrottle::new(|line| progress(line), Duration::from_secs(1));
+                let auth = {
+                    let value = registry_auth(&task_settings, &task_reference);
+                    if value.is_empty() {
+                        EMPTY_REGISTRY_AUTH.to_string()
+                    } else {
+                        value
+                    }
+                };
+                let (image, tag) = split_ref(&task_reference);
+                let mut path = format!("/images/{}/push", esc_path(&image));
+                if !tag.is_empty() {
+                    path.push_str(&format!("?tag={}", query_escape(&tag)));
+                }
+                let headers = [("X-Registry-Auth", auth.as_str())];
+                let result = client.request_stream("POST", &path, &headers, None, |message| {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ApiError::new("任务已中断"));
+                    }
+                    throttle.add(&message);
+                    Ok(())
+                });
+                throttle.flush();
+                result.map_err(|error| DockerError::new(error.message))
+            },
+        );
+        Ok(json_response(json!({"task": id})))
     }
 
     fn container_list(&self) -> Result<Response, Response> {
@@ -709,6 +898,39 @@ impl Module {
     }
 }
 
+fn pull_once(
+    client: &Client,
+    settings: &Settings,
+    reference: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> Result<(), DockerError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DockerError::new("任务已中断"));
+    }
+    let mut throttle = ProgressThrottle::new(progress, Duration::from_secs(1));
+    let auth = registry_auth(settings, reference);
+    let headers = if auth.is_empty() {
+        Vec::new()
+    } else {
+        vec![("X-Registry-Auth", auth.as_str())]
+    };
+    let (image, tag) = split_ref(reference);
+    let mut path = format!("/images/create?fromImage={}", query_escape(&image));
+    if !tag.is_empty() {
+        path.push_str(&format!("&tag={}", query_escape(&tag)));
+    }
+    let result = client.request_stream("POST", &path, &headers, None, |message| {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ApiError::new("任务已中断"));
+        }
+        throttle.add(&message);
+        Ok(())
+    });
+    throttle.flush();
+    result.map_err(|error| DockerError::new(error.message))
+}
+
 fn api_error_response(error: ApiError) -> Response {
     match error.status {
         Some(status @ (400 | 404 | 409)) => json_error(status, &error.message),
@@ -953,22 +1175,39 @@ fn task_view(task: &Task, full: bool) -> Value {
     view.insert("kind".into(), Value::String(task.kind.clone()));
     view.insert("title".into(), Value::String(task.title.clone()));
     view.insert("status".into(), Value::String(task.status.clone()));
-    view.insert("error".into(), Value::String(task.error.clone()));
+    if !task.error.is_empty() {
+        view.insert("error".into(), Value::String(task.error.clone()));
+    }
     view.insert("started".into(), Value::String(rfc3339(task.started)));
-    view.insert(
-        "finished".into(),
-        task.finished
-            .map(rfc3339)
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    view.insert("cancelling".into(), Value::Bool(task.cancelling));
+    if let Some(finished) = task.finished {
+        view.insert("finished".into(), Value::String(rfc3339(finished)));
+    }
+    if task.cancelling {
+        view.insert("cancelling".into(), Value::Bool(true));
+    }
     if full {
         view.insert(
             "lines".into(),
             Value::Array(task.lines.iter().cloned().map(Value::String).collect()),
         );
-        view.insert("items".into(), to_value(&task.items));
+        if !task.items.is_empty() {
+            let items = task
+                .items
+                .iter()
+                .map(|item| {
+                    let mut view = Map::new();
+                    view.insert("id".into(), Value::String(item.id.clone()));
+                    view.insert("state".into(), Value::String(item.state.clone()));
+                    if !item.error.is_empty() {
+                        view.insert("error".into(), Value::String(item.error.clone()));
+                    }
+                    Value::Object(view)
+                })
+                .collect::<Vec<_>>();
+            view.insert("items".into(), Value::Array(items));
+        }
+    } else {
+        view.insert("lines".into(), Value::Null);
     }
     Value::Object(view)
 }
@@ -1061,6 +1300,23 @@ mod tests {
         serde_json::from_slice(&response.body).expect("json body")
     }
 
+    fn task_response(module: &Module, id: &str) -> Response {
+        let mut request = HttpRequest::new("GET", "/api/docker/tasks/{id}");
+        request.params.push(("id".to_string(), id.to_string()));
+        module.handle(&request)
+    }
+
+    fn wait_task(module: &Module, id: &str) -> Value {
+        for _ in 0..500 {
+            let value = json_body(&task_response(module, id));
+            if value["status"] != TASK_RUNNING {
+                return value;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("task {id} did not finish");
+    }
+
     #[test]
     fn settings_round_trip_masks_registry_passwords() {
         let dir = temp_dir("settings");
@@ -1108,7 +1364,7 @@ mod tests {
         let list = module.handle(&HttpRequest::new("GET", "/api/docker/tasks"));
         let list = json_body(&list).as_array().expect("list").clone();
         assert_eq!(list.len(), 1);
-        assert!(list[0].get("lines").is_none());
+        assert!(list[0]["lines"].is_null());
         assert_eq!(list[0]["id"], task.id);
 
         let mut detail_request = HttpRequest::new("GET", "/api/docker/tasks/{id}");
@@ -1131,6 +1387,22 @@ mod tests {
         assert_eq!(module.handle(&cancel_request).status, 200);
         assert_eq!(module.handle(&cancel_request).status, 200);
 
+        let finished = module.start_task("pull", "已完成");
+        {
+            let mut state = Module::lock(&module.state);
+            if let Some(item) = state.tasks.get_mut(&finished.id) {
+                item.finish(None, false, SystemTime::now());
+            }
+        }
+        let mut finished_cancel = HttpRequest::new("POST", "/api/docker/tasks/{id}/cancel");
+        finished_cancel.params.push(("id".to_string(), finished.id));
+        assert_eq!(module.handle(&finished_cancel).status, 409);
+        let mut missing_cancel = HttpRequest::new("POST", "/api/docker/tasks/{id}/cancel");
+        missing_cancel
+            .params
+            .push(("id".to_string(), "missing".into()));
+        assert_eq!(module.handle(&missing_cancel).status, 404);
+
         let mut state = Module::lock(&module.state);
         if let Some(item) = state.tasks.get_mut(&task.id) {
             item.finish(None, true, SystemTime::now());
@@ -1152,6 +1424,204 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    fn configure_daemon(module: &Module, addr: std::net::SocketAddr, extra: &str) {
+        let mut request = HttpRequest::new("PUT", "/api/docker/settings");
+        request.body = format!(r#"{{"host":"tcp://{addr}"{extra}}}"#).into_bytes();
+        assert_eq!(module.handle(&request).status, 200);
+    }
+
+    fn record_request(stream: &mut impl Read) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut byte = [0u8; 1];
+        while !raw.ends_with(b"\r\n\r\n") {
+            if stream.read_exact(&mut byte).is_err() {
+                return None;
+            }
+            raw.push(byte[0]);
+        }
+        Some(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    #[test]
+    fn image_pull_and_push_run_as_background_json_stream_tasks() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(6).flatten() {
+                let Some(request) = record_request(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/images/create?") {
+                    let body = concat!(
+                        "{\"status\":\"Pulling from library/nginx\",\"id\":\"latest\"}\n",
+                        "{\"status\":\"Downloading\",\"id\":\"l1\",\"progressDetail\":{\"current\":1000,\"total\":2000}}\n"
+                    );
+                    http_response(body)
+                } else if request.contains("/images/x/y/push") {
+                    http_response("{\"status\":\"Pushing\"}\n")
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("stream-tasks");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+
+        let mut pull = HttpRequest::new("POST", "/api/docker/images/pull");
+        pull.body = br#"{"ref":"nginx:latest"}"#.to_vec();
+        let response = module.handle(&pull);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        let lines = task["lines"].as_array().expect("lines");
+        let joined = lines
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Pulling from library/nginx:latest"));
+        assert!(joined.contains("layer l1: Downloading 1kB/2kB"));
+
+        let mut push = HttpRequest::new("POST", "/api/docker/images/push");
+        push.body = br#"{"ref":"x/y:1"}"#.to_vec();
+        let response = module.handle(&push);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        assert_eq!(wait_task(&module, &id)["status"], TASK_DONE);
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(requests.iter().any(|request| request
+            .contains("POST /v1.41/images/create?fromImage=nginx&tag=latest HTTP/1.1")));
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("POST /v1.41/images/x/y/push?tag=1 HTTP/1.1")));
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("X-Registry-Auth: e30=")));
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_pull_reports_stream_errors_and_validates_reference() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(4).flatten() {
+                let Some(request) = record_request(&mut stream) else {
+                    continue;
+                };
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#)
+                } else {
+                    http_response("{\"error\":\"denied\"}\n")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("stream-error");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let mut pull = HttpRequest::new("POST", "/api/docker/images/pull");
+        pull.body = br#"{"ref":"x/y:1"}"#.to_vec();
+        let response = module.handle(&pull);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_ERROR);
+        assert_eq!(task["error"], "denied");
+
+        let mut empty = HttpRequest::new("POST", "/api/docker/images/pull");
+        empty.body = br#"{"ref":" "}"#.to_vec();
+        assert_eq!(module.handle(&empty).status, 400);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_pull_falls_back_to_mirror_and_retags() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(8).flatten() {
+                let Some(request) = record_request(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("fromImage=nginx&tag=latest") {
+                    http_response("{\"error\":\"blocked\"}\n")
+                } else if request.contains("fromImage=mirror.local%2Flibrary%2Fnginx") {
+                    http_response("{\"status\":\"Pull complete\",\"id\":\"l1\"}\n")
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("mirror-pull");
+        let module = module(&dir);
+        configure_daemon(&module, addr, r#","mirrors":["mirror.local"]"#);
+        let mut pull = HttpRequest::new("POST", "/api/docker/images/pull");
+        pull.body = br#"{"ref":"nginx"}"#.to_vec();
+        let response = module.handle(&pull);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        let lines = task["lines"].as_array().expect("lines");
+        let joined = lines
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("尝试镜像加速 mirror.local"));
+        assert!(joined.contains("已通过镜像加速 mirror.local 获取 nginx"));
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(requests.iter().any(|request| {
+            request.contains("/images/mirror.local/library/nginx:latest/tag?repo=nginx&tag=latest")
+        }));
+        assert!(requests
+            .iter()
+            .any(|request| request
+                .contains("DELETE /v1.41/images/mirror.local/library/nginx:latest")));
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

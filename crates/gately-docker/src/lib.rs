@@ -5,6 +5,7 @@
 //! 统计与磁盘用量、任务状态机、自身升级辅助规则，以及完整路由契约。
 //! Docker Engine HTTP 客户端、真实命令执行、WebSocket、定时任务与文件 IO 留到执行器阶段。
 
+use base64::Engine;
 use gately_module::Route;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -29,6 +30,7 @@ pub const SECRET_MASK: &str = "********";
 pub const LEGACY_SECRET_MASK: &str = "******";
 pub const DIRECT_PROXY: &str = "direct";
 pub const UPDATE_PROXY: &str = "update";
+pub const EMPTY_REGISTRY_AUTH: &str = "e30=";
 
 pub const TASK_RUNNING: &str = "running";
 pub const TASK_DONE: &str = "done";
@@ -189,6 +191,32 @@ pub fn registry_host(reference: &str) -> String {
     } else {
         "docker.io".to_string()
     }
+}
+
+/// 返回 Docker Engine `X-Registry-Auth` 头值；没有匹配凭据时返回空字符串。
+pub fn registry_auth(settings: &Settings, reference: &str) -> String {
+    let host = registry_host(reference);
+    for registry in &settings.registries {
+        if normalize_registry(&registry.server) != host {
+            continue;
+        }
+        if registry.username.is_empty() && registry.password.is_empty() {
+            return String::new();
+        }
+        let address = if host == "docker.io" {
+            "https://index.docker.io/v1/"
+        } else {
+            registry.server.as_str()
+        };
+        let payload = json!({
+            "username": registry.username,
+            "password": registry.password,
+            "serveraddress": address,
+        })
+        .to_string();
+        return base64::engine::general_purpose::URL_SAFE.encode(payload);
+    }
+    String::new()
 }
 
 pub fn normalize_proxy(setting: &str) -> String {
@@ -797,17 +825,43 @@ pub fn human_bytes(bytes: i64) -> String {
     format!("{}{}", text, units[index as usize])
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProgressDetail {
     pub current: i64,
     pub total: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ErrorDetail {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct JsonMessage {
     pub status: String,
     pub id: String,
+    pub stream: String,
+    pub error: String,
+    pub error_detail: ErrorDetail,
+    #[serde(rename = "progressDetail", default)]
     pub progress: ProgressDetail,
+}
+
+impl JsonMessage {
+    pub fn error_text(&self) -> String {
+        if self.error.trim().is_empty() {
+            self.error_detail.message.trim().to_string()
+        } else {
+            self.error.trim().to_string()
+        }
+    }
+
+    pub fn stream_lines(&self) -> Vec<String> {
+        build_output_lines(&self.stream)
+    }
 }
 
 pub fn format_pull_message(message: &JsonMessage) -> (String, String, bool) {
@@ -831,6 +885,80 @@ pub fn format_pull_message(message: &JsonMessage) -> (String, String, bool) {
         return (message.id.clone(), line, true);
     }
     (message.id.clone(), line, false)
+}
+
+/// 与 Go `progressThrottle` 一致的进度限频器：同一层的频繁更新只保留最新一行。
+pub struct ProgressThrottle<F, N = fn() -> SystemTime> {
+    emit: F,
+    interval: Duration,
+    now: N,
+    last: BTreeMap<String, SystemTime>,
+    pending: BTreeMap<String, String>,
+    order: Vec<String>,
+}
+
+impl<F> ProgressThrottle<F, fn() -> SystemTime>
+where
+    F: FnMut(String),
+{
+    pub fn new(emit: F, interval: Duration) -> Self {
+        Self::with_clock(emit, interval, SystemTime::now)
+    }
+}
+
+impl<F, N> ProgressThrottle<F, N>
+where
+    F: FnMut(String),
+    N: Fn() -> SystemTime,
+{
+    pub fn with_clock(emit: F, interval: Duration, now: N) -> Self {
+        Self {
+            emit,
+            interval,
+            now,
+            last: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, message: &JsonMessage) {
+        let (id, line, transient) = format_pull_message(message);
+        if line.is_empty() {
+            return;
+        }
+        if !transient {
+            if !id.is_empty() {
+                self.pending.remove(&id);
+            }
+            (self.emit)(line);
+            return;
+        }
+        let now = (self.now)();
+        let fresh = self
+            .last
+            .get(&id)
+            .is_none_or(|last| now.duration_since(*last).unwrap_or_default() >= self.interval);
+        if fresh {
+            self.last.insert(id.clone(), now);
+            self.pending.remove(&id);
+            (self.emit)(line);
+            return;
+        }
+        if !self.pending.contains_key(&id) {
+            self.order.push(id.clone());
+        }
+        self.pending.insert(id, line);
+    }
+
+    pub fn flush(&mut self) {
+        for id in std::mem::take(&mut self.order) {
+            if let Some(line) = self.pending.remove(&id) {
+                (self.emit)(line);
+            }
+        }
+        self.pending.clear();
+    }
 }
 
 pub fn build_output_lines(value: &str) -> Vec<String> {
@@ -1357,6 +1485,7 @@ impl Task {
 
     pub fn finish(&mut self, error: Option<&str>, cancelled: bool, now: SystemTime) {
         self.finished = Some(now);
+        self.cancelling = false;
         match (error, cancelled) {
             (Some(err), true) => {
                 self.status = TASK_CANCELLED.to_string();
@@ -3170,6 +3299,7 @@ mod tests {
                 current: 12_300_000,
                 total: 45_000_000,
             },
+            ..JsonMessage::default()
         };
         assert_eq!(
             format_pull_message(&message),
@@ -3933,5 +4063,87 @@ mod tests {
         assert!(all.contains(&Route::new("POST", "containers/{id}/{action}")));
         assert!(all.contains(&Route::new("DELETE", "containers/{id}/files")));
         assert!(all.contains(&Route::new("GET", "containers/{id}/exec")));
+    }
+
+    #[test]
+    fn registry_auth_matches_go_header() {
+        let mut settings = Settings::default();
+        settings.registries.push(Registry {
+            server: "https://index.docker.io/v1/".into(),
+            username: "hubuser".into(),
+            password: "hubpass".into(),
+        });
+        settings.registries.push(Registry {
+            server: "ghcr.io".into(),
+            username: "gh".into(),
+            password: "token".into(),
+        });
+        let header = registry_auth(&settings, "nginx:latest");
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE,
+            header.as_bytes(),
+        )
+        .expect("base64");
+        let value: Value = serde_json::from_slice(&decoded).expect("auth json");
+        assert_eq!(value["username"], "hubuser");
+        assert_eq!(value["password"], "hubpass");
+        assert_eq!(value["serveraddress"], "https://index.docker.io/v1/");
+
+        let ghcr = registry_auth(&settings, "ghcr.io/org/app:v1");
+        assert!(!ghcr.is_empty());
+        assert_eq!(registry_auth(&settings, "quay.io/x/y"), "");
+    }
+
+    #[test]
+    fn progress_throttle_coalesces_and_flushes() {
+        let now = std::cell::Cell::new(1000u64);
+        let clock = || SystemTime::UNIX_EPOCH + Duration::from_millis(now.get());
+        let lines = std::cell::RefCell::new(Vec::new());
+        let mut throttle = ProgressThrottle::with_clock(
+            |line| lines.borrow_mut().push(line),
+            Duration::from_secs(1),
+            clock,
+        );
+        let downloading = |current| JsonMessage {
+            status: "Downloading".into(),
+            id: "a".into(),
+            progress: ProgressDetail {
+                current,
+                total: 1_000_000,
+            },
+            ..JsonMessage::default()
+        };
+        throttle.add(&downloading(100_000));
+        now.set(1200);
+        throttle.add(&downloading(200_000));
+        throttle.add(&downloading(300_000));
+        assert_eq!(lines.borrow().len(), 1);
+        throttle.add(&JsonMessage {
+            status: "Download complete".into(),
+            id: "a".into(),
+            ..JsonMessage::default()
+        });
+        throttle.flush();
+        assert_eq!(lines.borrow().len(), 2);
+        assert_eq!(lines.borrow()[1], "layer a: Download complete");
+
+        now.set(3200);
+        throttle.add(&downloading(900_000));
+        throttle.add(&downloading(950_000));
+        throttle.flush();
+        let snapshot = lines.borrow();
+        assert_eq!(
+            snapshot.last().map(String::as_str),
+            Some("layer a: Downloading 950kB/1MB")
+        );
+        drop(snapshot);
+
+        let streaming = JsonMessage {
+            error_detail: ErrorDetail {
+                message: "denied".into(),
+            },
+            ..JsonMessage::default()
+        };
+        assert_eq!(streaming.error_text(), "denied");
     }
 }
