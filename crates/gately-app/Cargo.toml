@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+gately-applyhold = { path = "../gately-applyhold" }
 gately-apitoken = { path = "../gately-apitoken" }
 gately-auth = { path = "../gately-auth" }
 gately-config = { path = "../gately-config" }
@@ -15,6 +16,7 @@ gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
 gately-openports = { path = "../gately-openports" }
 gately-servername = { path = "../gately-servername" }
+getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

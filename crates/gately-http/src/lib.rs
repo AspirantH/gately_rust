@@ -3,7 +3,7 @@
 //! 这里只固定协议边界：请求解析、响应编码、路径匹配与监听循环。
 //! 认证和业务处理器由上层注入，避免 HTTP crate 反向依赖 app。
 
-use gately_core::Settings;
+use gately_core::{crypto::sha1, Settings};
 pub use gately_i18n::Lang;
 pub use gately_module::{Info, Request, Response, Route, Runtime};
 use std::io::{self, ErrorKind, Read, Write};
@@ -44,6 +44,41 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 内部传输标记：业务层用它把单条 WebSocket 文本消息交给连接层完成升级。
+pub const WEBSOCKET_HEADER: &str = "x-gately-websocket";
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// 判断请求是否是WebSocket升级握手；与 Go 版 websocket.Accept 的边界保持一致。
+pub fn is_websocket_upgrade(request: &Request) -> bool {
+    let Some(key) = request.header("sec-websocket-key") else {
+        return false;
+    };
+    if key.trim().is_empty()
+        || !request
+            .header("upgrade")
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        || !request
+            .header("sec-websocket-version")
+            .is_some_and(|value| value.trim() == "13")
+    {
+        return false;
+    }
+    request.header("connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+    })
+}
+
+/// 构造一条 WebSocket 文本响应；传输层随后完成握手与帧编码。
+pub fn websocket_response(body: impl Into<Vec<u8>>) -> Response {
+    Response {
+        status: 101,
+        headers: vec![(WEBSOCKET_HEADER.to_owned(), "confirm".into())],
+        body: body.into(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
@@ -179,6 +214,58 @@ pub fn encode_response(response: &Response, method: &str) -> Vec<u8> {
     out.extend_from_slice(b"\r\n");
     if !method.eq_ignore_ascii_case("HEAD") {
         out.extend_from_slice(&response.body);
+    }
+    out
+}
+
+fn encode_websocket_upgrade(body: &[u8], key: &str) -> Vec<u8> {
+    let digest = sha1(format!("{}{}", key.trim(), WS_GUID).as_bytes());
+    let accept = base64_standard(&digest);
+    let mut out = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(&websocket_frame(body, 0x1));
+    out.extend_from_slice(&websocket_frame(&[], 0x8));
+    out
+}
+
+fn websocket_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
+    let mut out = vec![0x80 | opcode];
+    match payload.len() {
+        len @ 0..=125 => out.push(len as u8),
+        126 => {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        _ => {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = ((chunk[0] as u32) << 16)
+            | ((chunk.get(1).copied().unwrap_or(0) as u32) << 8)
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(ALPHABET[((value >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((value >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((value >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(value & 0x3f) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -329,6 +416,12 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
         }
     };
 
+    let websocket_key = match &request {
+        Ok(request) if is_websocket_upgrade(request) => {
+            request.header("sec-websocket-key").map(str::to_owned)
+        }
+        _ => None,
+    };
     let (response, method) = match request {
         Ok(request) => {
             let method = request.method.clone();
@@ -340,7 +433,19 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
             (Response::text(413, "413 Payload Too Large"), "GET".into())
         }
     };
-    stream.write_all(&encode_response(&response, &method))?;
+    let upgrade = response
+        .headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case(WEBSOCKET_HEADER) && value == "confirm");
+    let encoded = if upgrade {
+        match websocket_key {
+            Some(key) => encode_websocket_upgrade(&response.body, &key),
+            None => encode_response(&Response::text(400, "400 Bad Request"), &method),
+        }
+    } else {
+        encode_response(&response, &method)
+    };
+    stream.write_all(&encoded)?;
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
@@ -441,5 +546,74 @@ mod tests {
         assert!(got.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(got.contains("content-length: 10\r\n"));
         assert!(got.ends_with("GET /hello"));
+    }
+
+    #[test]
+    fn websocket_upgrade_recognizes_handshake() {
+        let mut request = Request::new("GET", "/api/system/confirm/connect");
+        request.headers = vec![
+            ("host".into(), "example".into()),
+            ("upgrade".into(), "WebSocket".into()),
+            ("connection".into(), "keep-alive, Upgrade".into()),
+            (
+                "sec-websocket-key".into(),
+                "dGhlIHNhbXBsZSBub25jZQ==".into(),
+            ),
+            ("sec-websocket-version".into(), "13".into()),
+        ];
+        assert!(is_websocket_upgrade(&request));
+        request
+            .headers
+            .retain(|(name, _)| name != "sec-websocket-version");
+        assert!(!is_websocket_upgrade(&request));
+    }
+
+    #[test]
+    fn websocket_upgrade_writes_accept_and_frames() {
+        let body = br#"{"status":"none"}"#;
+        let bytes = encode_websocket_upgrade(body, "dGhlIHNhbXBsZSBub25jZQ==");
+        let head = String::from_utf8_lossy(&bytes);
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        let start = head.find("\r\n\r\n").unwrap() + 4;
+        assert_eq!(&bytes[start..start + 2], &[0x81, body.len() as u8]);
+        assert_eq!(&bytes[start + 2..start + 2 + body.len()], body);
+        assert_eq!(&bytes[start + 2 + body.len()..], &[0x88, 0x00]);
+    }
+
+    #[test]
+    fn server_writes_single_websocket_reply() {
+        let runtime = Runtime::new();
+        let settings = Settings {
+            listen: "127.0.0.1:0".into(),
+            ..Settings::default()
+        };
+        let server = Server::bind(
+            settings,
+            Arc::new(|request: &Request| {
+                assert!(is_websocket_upgrade(request));
+                websocket_response(r#"{"status":"confirmed"}"#)
+            }),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let running = Arc::clone(&runtime);
+        let thread = thread::spawn(move || server.run(&running).unwrap());
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(
+                b"GET /api/system/confirm/connect HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        runtime.cancel();
+        thread.join().unwrap();
+
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        assert!(got.ends_with(b"\x88\x00"));
     }
 }

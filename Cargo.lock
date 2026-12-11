@@ -214,6 +214,7 @@ name = "gately-app"
 version = "0.1.0"
 dependencies = [
  "gately-apitoken",
+ "gately-applyhold",
  "gately-auth",
  "gately-config",
  "gately-core",
@@ -223,6 +224,7 @@ dependencies = [
  "gately-module",
  "gately-openports",
  "gately-servername",
+ "getrandom",
  "serde",
  "serde_json",
 ]

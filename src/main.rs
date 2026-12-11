@@ -88,7 +88,10 @@ fn main() {
                     let runtime = Runtime::new();
                     app.start_all(&runtime);
                     let handler = match AppHandler::with_auth(app, &config_dir) {
-                        Ok(handler) => Arc::new(handler),
+                        Ok(handler) => {
+                            let restart = Arc::clone(&runtime);
+                            Arc::new(handler.with_restart(move || restart.cancel()))
+                        }
                         Err(err) => {
                             eprintln!("authentication setup error: {err}");
                             return;

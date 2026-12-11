@@ -15,7 +15,7 @@ use gately_core::{
     crypto::{base64url_encode, sha256},
     normalize_safe_path, GitHubTokenProvider, Settings,
 };
-use gately_http::{match_path, Handler};
+use gately_http::{is_websocket_upgrade, match_path, websocket_response, Handler};
 use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
 use gately_module::{Env, Identity, Module, Request, Response, Runtime};
@@ -25,11 +25,12 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppError(pub String);
@@ -146,6 +147,8 @@ impl ChallengeStore {
     }
 }
 
+type RestartHook = Arc<dyn Fn() + Send + Sync>;
+
 /// 传给 HTTP 服务器的线程安全句柄；认证与业务处理都在这里完成。
 pub struct AppHandler {
     app: Arc<Mutex<App>>,
@@ -153,6 +156,7 @@ pub struct AppHandler {
     pending_totp: Mutex<String>,
     passkey_challenges: Mutex<ChallengeStore>,
     passkey_reg_challenges: Mutex<ChallengeStore>,
+    restart: Option<RestartHook>,
 }
 
 impl AppHandler {
@@ -163,6 +167,7 @@ impl AppHandler {
             pending_totp: Mutex::new(String::new()),
             passkey_challenges: Mutex::new(ChallengeStore::default()),
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
+            restart: None,
         }
     }
 
@@ -189,11 +194,28 @@ impl AppHandler {
             pending_totp: Mutex::new(String::new()),
             passkey_challenges: Mutex::new(ChallengeStore::default()),
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
+            restart: None,
         }
     }
 
     pub fn app(&self) -> Arc<Mutex<App>> {
         Arc::clone(&self.app)
+    }
+
+    /// 注入响应写出后触发的重启回调；主程序把它绑定到 Runtime::cancel。
+    pub fn with_restart(mut self, restart: impl Fn() + Send + Sync + 'static) -> Self {
+        self.restart = Some(Arc::new(restart));
+        self
+    }
+
+    fn schedule_restart(&self) {
+        let Some(restart) = self.restart.clone() else {
+            return;
+        };
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            restart();
+        });
     }
 
     fn authenticate(&self, request: &Request) -> Result<Request, Response> {
@@ -284,6 +306,21 @@ impl AppHandler {
                     "/api/account/users" => Some(self.user_list_view()),
                     "/api/account/passkeys" => Some(self.passkey_list_view()),
                     "/api/system/confirm" => Some(json_response(app.confirm_view())),
+                    "/api/system/confirm/connect" => {
+                        if !is_websocket_upgrade(request) {
+                            Some(json_error(400, "需要 WebSocket 连接"))
+                        } else {
+                            let arrived = unix_seconds();
+                            match app.confirm_pending(arrived) {
+                                Ok(status) => {
+                                    Some(websocket_response(json!({"status": status}).to_string()))
+                                }
+                                Err(error) => Some(websocket_response(
+                                    json!({"status": "error", "error": error.0}).to_string(),
+                                )),
+                            }
+                        }
+                    }
                     "/api/history" => Some(self.handle_history_list(&app)),
                     path if match_path("/api/history/{name}/{id}/diff", path).is_some() => {
                         let params = match_path("/api/history/{name}/{id}/diff", path).unwrap();
@@ -756,6 +793,11 @@ impl AppHandler {
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
             "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
+            "/api/system/restart" => Some(self.handle_restart(app, request)),
+            "/api/system/changeset/begin" => Some(self.handle_changeset_begin(app)),
+            "/api/system/changeset/check" => Some(self.handle_changeset_check(app)),
+            "/api/system/changeset/apply" => Some(self.handle_changeset_apply(app)),
+            "/api/system/changeset/discard" => Some(self.handle_changeset_discard(app)),
             path if match_path("/api/history/{name}/{id}/restore", path).is_some() => {
                 let params = match_path("/api/history/{name}/{id}/restore", path).unwrap();
                 Some(self.handle_history_restore(app, &params[0].1, &params[1].1))
@@ -817,6 +859,82 @@ impl AppHandler {
             Ok(true) => json_response(json!({"ok": true})),
             Ok(false) => json_error(409, "没有待确认的配置变更"),
             Err(error) => json_error(500, &format!("回滚失败: {}", error.0)),
+        }
+    }
+
+    fn handle_restart(&self, app: &mut App, request: &Request) -> Response {
+        let confirm_requested = request
+            .header("x-gately-confirm")
+            .is_some_and(|value| value.trim() == "1");
+        let admin = request
+            .identity
+            .as_ref()
+            .map(|identity| identity.role == ROLE_ADMIN)
+            .unwrap_or(true);
+        app.logs.push("warn", "system", "收到重启请求");
+        app.prepare_confirm_restart(confirm_requested, admin);
+        let response = json_response(json!({"ok": true}));
+        self.schedule_restart();
+        response
+    }
+
+    fn handle_changeset_begin(&self, app: &mut App) -> Response {
+        if !gately_applyhold::active()
+            && app
+                .pending_confirm
+                .as_ref()
+                .is_some_and(|item| item.rollback)
+        {
+            return json_error(409, "配置正在回滚，请稍后再试");
+        }
+        match app.begin_hold() {
+            Ok(view) => json_response(view),
+            Err(error) => json_error(500, &error.0),
+        }
+    }
+
+    fn handle_changeset_check(&self, app: &App) -> Response {
+        json_response(app.check_hold())
+    }
+
+    fn handle_changeset_apply(&self, app: &mut App) -> Response {
+        if !gately_applyhold::active() {
+            return json_error(409, "没有进行中的批量修改");
+        }
+        let (confirm, timeout) = match app.prepare_hold_apply() {
+            Ok(result) => result,
+            Err(error) => return json_error(500, &error.0),
+        };
+        let applied = gately_applyhold::pending().len();
+        let response = json_response(json!({
+            "applied": applied,
+            "confirm": confirm,
+            "timeout": timeout,
+        }));
+        let shared = Arc::clone(&self.app);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let applied = gately_applyhold::release();
+            if let Ok(mut app) = shared.lock() {
+                app.finish_hold_apply(applied, confirm, timeout);
+            }
+        });
+        response
+    }
+
+    fn handle_changeset_discard(&self, app: &mut App) -> Response {
+        if !gately_applyhold::active() {
+            return json_error(409, "没有进行中的批量修改");
+        }
+        match app.discard_hold() {
+            Ok(restart) => {
+                let response = json_response(json!({"restart": restart}));
+                if restart {
+                    self.schedule_restart();
+                }
+                response
+            }
+            Err(error) => json_error(500, &error.0),
         }
     }
 
@@ -1530,9 +1648,39 @@ fn load_file_settings(config_dir: &Path) -> Result<Settings, AppError> {
     Ok(settings)
 }
 
+const CONFIRM_DEFAULT_TIMEOUT: i32 = 90;
+const CONFIRM_BOOT_GRACE: i64 = 45;
+const CONFIRM_MAX_BOOTS: i32 = 3;
+
 fn load_pending_confirm(config_dir: &Path) -> Option<PendingConfirm> {
     let bytes = fs::read(config_dir.join("pending-confirm.state")).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn write_pending_confirm(config_dir: &Path, pending: &PendingConfirm) -> Result<(), AppError> {
+    let bytes = serde_json::to_vec_pretty(pending).map_err(|error| AppError(error.to_string()))?;
+    let path = config_dir.join("pending-confirm.state");
+    let tmp = config_dir.join("pending-confirm.state.tmp");
+    fs::write(&tmp, bytes).map_err(|error| AppError(error.to_string()))?;
+    fs::rename(&tmp, path).map_err(|error| AppError(error.to_string()))
+}
+
+fn clear_pending_state(config_dir: &Path) -> Result<(), AppError> {
+    match fs::remove_file(config_dir.join("pending-confirm.state")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AppError(error.to_string())),
+    }
+}
+
+fn random_confirm_id() -> String {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).unwrap_or_default();
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1540,9 +1688,12 @@ fn load_pending_confirm(config_dir: &Path) -> Option<PendingConfirm> {
 struct PendingConfirm {
     id: String,
     configs: Vec<String>,
+    created: i64,
     deadline: i64,
     timeout: i32,
     files: HashMap<String, Option<String>>,
+    #[serde(default)]
+    applied: i64,
     #[serde(default)]
     wait_restart: bool,
     #[serde(default)]
@@ -1551,6 +1702,100 @@ struct PendingConfirm {
     hold: bool,
     #[serde(default)]
     errors: Vec<String>,
+    #[serde(default)]
+    boots: i32,
+}
+
+impl PendingConfirm {
+    fn new(now: i64, timeout: i32, files: HashMap<String, Option<String>>) -> Self {
+        let mut configs: Vec<String> = files.keys().cloned().collect();
+        configs.sort();
+        Self {
+            id: random_confirm_id(),
+            configs,
+            created: now,
+            deadline: now + timeout as i64,
+            timeout,
+            files,
+            applied: now,
+            wait_restart: false,
+            rollback: false,
+            hold: false,
+            errors: Vec::new(),
+            boots: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ConfirmRecovery {
+    configs: Vec<String>,
+    reason: String,
+    errors: Vec<String>,
+}
+
+fn recover_pending_confirm(
+    config_dir: &Path,
+    now: i64,
+) -> (Option<PendingConfirm>, Option<ConfirmRecovery>) {
+    let Some(mut pending) = load_pending_confirm(config_dir) else {
+        return (None, None);
+    };
+    if pending.timeout <= 0 {
+        pending.timeout = CONFIRM_DEFAULT_TIMEOUT;
+    }
+    let reason = if pending.rollback && now < pending.deadline {
+        Some("manual")
+    } else if pending.rollback
+        || (!pending.wait_restart && !pending.hold && now >= pending.deadline)
+    {
+        Some("timeout")
+    } else if pending.boots >= CONFIRM_MAX_BOOTS {
+        Some("boots")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let Ok(store) = Store::open(config_dir.to_path_buf()) else {
+            return (None, None);
+        };
+        let mut errors = Vec::new();
+        for (name, content) in &pending.files {
+            let result = match content {
+                Some(text) => store.save_raw(name, text.as_bytes()),
+                None => store.remove(name),
+            };
+            if let Err(error) = result {
+                errors.push(format!("恢复配置 {name} 失败: {}", error.0));
+            }
+        }
+        if let Err(error) = clear_pending_state(config_dir) {
+            errors.push(format!("删除待确认状态失败: {error}"));
+        }
+        let mut configs = pending.files.keys().cloned().collect::<Vec<_>>();
+        configs.sort();
+        return (
+            None,
+            Some(ConfirmRecovery {
+                configs,
+                reason: reason.to_owned(),
+                errors,
+            }),
+        );
+    }
+    pending.boots += 1;
+    if pending.wait_restart || pending.hold {
+        pending.wait_restart = false;
+        pending.hold = false;
+        pending.deadline = now + pending.timeout as i64;
+        pending.applied = now;
+    } else if pending.deadline < now + CONFIRM_BOOT_GRACE {
+        pending.deadline = now + CONFIRM_BOOT_GRACE;
+    }
+    if write_pending_confirm(config_dir, &pending).is_err() {
+        return (None, None);
+    }
+    (Some(pending), None)
 }
 
 pub struct App {
@@ -1561,6 +1806,8 @@ pub struct App {
     safe_path_override: bool,
     restart_pending: bool,
     pending_confirm: Option<PendingConfirm>,
+    confirm_recovery: Option<ConfirmRecovery>,
+    confirm_effective_at: i64,
     config_dir: PathBuf,
     entries: Vec<ModuleEntry>,
     requires: HashMap<String, Vec<String>>,
@@ -1574,8 +1821,9 @@ impl App {
     pub fn new(mut opts: Options) -> Result<Self, AppError> {
         let config_dir = absolute_path(&opts.config_dir);
         let logs = Arc::new(LogBuffer::new(2000));
+        let boot_now = unix_now();
+        let (pending_confirm, confirm_recovery) = recover_pending_confirm(&config_dir, boot_now);
         let file_settings = load_file_settings(&config_dir)?;
-        let pending_confirm = load_pending_confirm(&config_dir);
         let mut settings = opts
             .settings
             .take()
@@ -1649,6 +1897,8 @@ impl App {
             safe_path_override,
             restart_pending: false,
             pending_confirm,
+            confirm_recovery,
+            confirm_effective_at: 0,
             config_dir,
             entries,
             requires: opts.requires,
@@ -2056,10 +2306,21 @@ impl App {
             json!({
                 "id": item.id,
                 "configs": item.configs,
-                "remaining": (item.deadline - now).max(0),
+                "remaining": if item.wait_restart {
+                    item.timeout.max(0) as i64
+                } else {
+                    (item.deadline - now).max(0)
+                },
                 "waitRestart": item.wait_restart,
-                "rollback": item.rollback || now >= item.deadline,
+                "rollback": item.rollback || (!item.wait_restart && !item.hold && now >= item.deadline),
                 "hold": item.hold,
+                "errors": item.errors,
+            })
+        });
+        let rolled_back = self.confirm_recovery.as_ref().map(|item| {
+            json!({
+                "configs": item.configs,
+                "reason": item.reason,
                 "errors": item.errors,
             })
         });
@@ -2067,42 +2328,340 @@ impl App {
             "enabled": timeout >= 0,
             "timeout": timeout,
             "pending": pending,
-            "rolledBack": Value::Null,
-            "hold": Value::Null,
+            "rolledBack": rolled_back,
+            "hold": if gately_applyhold::active() { self.hold_view() } else { Value::Null },
         })
+    }
+
+    fn hold_view(&self) -> Value {
+        let mut items = Vec::new();
+        for (module, key) in gately_applyhold::pending() {
+            let key = key.split('#').next().unwrap_or(&key).to_owned();
+            if items
+                .iter()
+                .any(|item: &Value| item["module"] == module && item["key"] == key)
+            {
+                continue;
+            }
+            let mut item = json!({"module": module, "key": key});
+            if let Some(raw) = self.load_hold_item(&module, item["key"].as_str().unwrap_or("")) {
+                if let Some(name) = raw.get("name").and_then(Value::as_str) {
+                    if !name.is_empty() {
+                        item["name"] = json!(name);
+                    }
+                }
+            }
+            items.push(item);
+        }
+        json!({
+            "items": items,
+            "configs": self.pending_confirm.as_ref().map(|item| item.configs.clone()).unwrap_or_default(),
+        })
+    }
+
+    fn load_hold_item(&self, module: &str, key: &str) -> Option<Value> {
+        if !gately_config::valid_name(module) {
+            return None;
+        }
+        let bytes = fs::read(self.config_dir.join(format!("{module}.json"))).ok()?;
+        let all: Value = serde_json::from_slice(&bytes).ok()?;
+        all.get(key).cloned()
+    }
+
+    pub fn begin_hold(&mut self) -> Result<Value, AppError> {
+        if gately_applyhold::active() {
+            return Ok(self.hold_view());
+        }
+        let now = unix_now();
+        let mut pending = self
+            .pending_confirm
+            .clone()
+            .unwrap_or_else(|| PendingConfirm::new(now, CONFIRM_DEFAULT_TIMEOUT, HashMap::new()));
+        if pending.rollback {
+            return Err(AppError("配置正在回滚，请稍后再试".into()));
+        }
+        pending.hold = true;
+        pending.configs = pending.files.keys().cloned().collect();
+        pending.configs.sort();
+        write_pending_confirm(&self.config_dir, &pending)?;
+        self.pending_confirm = Some(pending);
+        gately_applyhold::begin();
+        self.logs.push(
+            "info",
+            "system",
+            "已开始批量修改：端口转发、协议分流与 Web 服务的修改暂缓生效，全部改好后一起生效",
+        );
+        Ok(self.hold_view())
+    }
+
+    pub fn check_hold(&self) -> Value {
+        let mut problems = Vec::new();
+        let mut seen = HashSet::new();
+        for (module, key) in gately_applyhold::pending() {
+            let key = key.split('#').next().unwrap_or(&key).to_owned();
+            if !seen.insert(format!("{module}/{key}")) {
+                continue;
+            }
+            let Some(item) = self.load_hold_item(&module, &key) else {
+                continue;
+            };
+            if item.get("enable").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            for field in ["listenAddress", "listenIp"] {
+                let Some(ip) = item.get(field).and_then(Value::as_str) else {
+                    continue;
+                };
+                if ip.is_empty() {
+                    continue;
+                }
+                if let Some(error) = Self::listen_problem(ip) {
+                    let mut problem = json!({
+                        "module": module,
+                        "key": key,
+                        "addr": ip,
+                        "error": error,
+                    });
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        if !name.is_empty() {
+                            problem["name"] = json!(name);
+                        }
+                    }
+                    problems.push(problem);
+                }
+            }
+        }
+        json!({"problems": problems})
+    }
+
+    fn listen_problem(ip: &str) -> Option<String> {
+        let address = ip.trim().trim_matches(|c| c == '[' || c == ']');
+        if address.is_empty() {
+            return None;
+        }
+        let Ok(parsed) = address.parse::<IpAddr>() else {
+            return None;
+        };
+        if parsed.is_unspecified() {
+            return None;
+        }
+        TcpListener::bind((parsed, 0))
+            .map_err(|error| error.to_string())
+            .err()
+    }
+
+    pub fn prepare_hold_apply(&mut self) -> Result<(bool, i32), AppError> {
+        let Some(mut pending) = self.pending_confirm.clone() else {
+            return Ok((false, 0));
+        };
+        if !pending.hold {
+            return Ok((false, 0));
+        }
+        pending.hold = false;
+        let timeout = effective_confirm_timeout(&self.settings);
+        if pending.files.is_empty() || timeout <= 0 {
+            self.clear_pending_confirm()?;
+            return Ok((false, 0));
+        }
+        let now = unix_now();
+        pending.timeout = timeout;
+        pending.deadline = now + timeout as i64;
+        pending.applied = now;
+        write_pending_confirm(&self.config_dir, &pending)?;
+        self.pending_confirm = Some(pending);
+        // 生效动作在响应之后执行；此前到达的确认请求不能当作已生效后的访问。
+        self.confirm_effective_at = now + 1;
+        Ok((true, timeout))
+    }
+
+    pub fn finish_hold_apply(&mut self, applied: usize, confirm: bool, timeout: i32) {
+        self.confirm_effective_at = unix_now();
+        if confirm {
+            self.logs.push(
+                "info",
+                "system",
+                format!(
+                    "批量修改已全部生效（{applied} 项），{timeout} 秒内未在管理界面确认访问正常将整批回滚"
+                ),
+            );
+        } else {
+            self.logs.push(
+                "info",
+                "system",
+                format!("批量修改已全部生效（{applied} 项）"),
+            );
+        }
+    }
+
+    pub fn discard_hold(&mut self) -> Result<bool, AppError> {
+        let Some(pending) = self.pending_confirm.clone() else {
+            gately_applyhold::drop();
+            return Ok(false);
+        };
+        if pending.files.is_empty() {
+            self.clear_pending_confirm()?;
+            gately_applyhold::drop();
+            self.logs
+                .push("info", "system", "已结束批量修改，没有需要恢复的修改");
+            return Ok(false);
+        }
+        let mut pending = pending;
+        let now = unix_now();
+        pending.rollback = true;
+        if pending.timeout <= 0 {
+            pending.timeout = CONFIRM_DEFAULT_TIMEOUT;
+        }
+        pending.deadline = now + pending.timeout as i64;
+        write_pending_confirm(&self.config_dir, &pending)?;
+        self.pending_confirm = Some(pending.clone());
+        gately_applyhold::drop();
+        self.logs.push(
+            "warn",
+            "system",
+            format!(
+                "已放弃批量修改（{}），正在重启并恢复修改前的配置",
+                pending.configs.join(", ")
+            ),
+        );
+        Ok(true)
     }
 
     pub fn begin_confirm(
         &mut self,
         files: HashMap<String, Option<String>>,
     ) -> Result<(), AppError> {
-        let timeout = effective_confirm_timeout(&self.settings);
-        if timeout < 0 || files.is_empty() {
+        let hold = gately_applyhold::active();
+        let mut timeout = effective_confirm_timeout(&self.settings);
+        if timeout < 0 && !hold {
             return Ok(());
         }
-        let mut merged = self
-            .pending_confirm
-            .as_ref()
-            .map(|item| item.files.clone())
-            .unwrap_or_default();
-        for (name, content) in files {
-            merged.entry(name).or_insert(content);
+        if timeout < 0 {
+            timeout = CONFIRM_DEFAULT_TIMEOUT;
         }
-        let mut configs: Vec<String> = merged.keys().cloned().collect();
-        configs.sort();
-        let deadline = unix_now() + timeout as i64;
-        self.pending_confirm = Some(PendingConfirm {
-            id: format!("{}", unix_now()),
-            configs,
-            deadline,
-            timeout,
-            files: merged,
-            wait_restart: false,
-            rollback: false,
-            hold: false,
-            errors: Vec::new(),
-        });
-        self.persist_pending_confirm()
+        if files.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now();
+        let mut pending = self
+            .pending_confirm
+            .clone()
+            .unwrap_or_else(|| PendingConfirm::new(now, timeout, HashMap::new()));
+        for (name, content) in files {
+            pending.files.entry(name).or_insert(content);
+        }
+        pending.configs = pending.files.keys().cloned().collect();
+        pending.configs.sort();
+        if hold {
+            pending.hold = true;
+        }
+        if !pending.rollback && !pending.wait_restart && !pending.hold {
+            pending.timeout = timeout;
+            pending.deadline = now + timeout as i64;
+            if pending.applied == 0 {
+                pending.applied = now;
+            }
+        }
+        write_pending_confirm(&self.config_dir, &pending)?;
+        self.pending_confirm = Some(pending);
+        if !hold {
+            self.confirm_effective_at = now;
+        }
+        Ok(())
+    }
+
+    /// 经 WebSocket 到达的确认请求：返回 Go 的单消息状态。
+    pub fn confirm_pending(&mut self, arrived: i64) -> Result<String, AppError> {
+        let Some(pending) = self.pending_confirm.clone() else {
+            return Ok("none".into());
+        };
+        if pending.rollback {
+            return Ok("rollingBack".into());
+        }
+        if pending.wait_restart {
+            return Ok("waitRestart".into());
+        }
+        if pending.hold {
+            return Ok("hold".into());
+        }
+        if arrived < self.confirm_effective_at {
+            return Ok("applying".into());
+        }
+        if unix_now() >= pending.deadline {
+            self.mark_confirm_rollback()?;
+            return Ok("rollingBack".into());
+        }
+        clear_pending_state(&self.config_dir)?;
+        self.pending_confirm = None;
+        self.confirm_effective_at = arrived;
+        Ok("confirmed".into())
+    }
+
+    fn restart_rollback_files(&self) -> HashMap<String, Option<String>> {
+        let mut current = self.file_settings.clone();
+        current.normalize();
+        if !self.boot_settings.restart_required(&current) {
+            return HashMap::new();
+        }
+        current.listen = self.boot_settings.listen.clone();
+        current.https_listen = self.boot_settings.https_listen.clone();
+        current.disabled_modules = self.boot_settings.disabled_modules.clone();
+        let Ok(bytes) = serde_json::to_vec_pretty(&current) else {
+            return HashMap::new();
+        };
+        let mut text = String::from_utf8(bytes).unwrap_or_default();
+        text.push('\n');
+        HashMap::from([("gately".to_owned(), Some(text))])
+    }
+
+    /// 管理界面主动重启前登记待确认状态：有变更时改为下次启动后开始计时。
+    pub fn prepare_confirm_restart(&mut self, confirm_requested: bool, admin: bool) {
+        if !confirm_requested || !admin || effective_confirm_timeout(&self.settings) < 0 {
+            return;
+        }
+        let extra = self.restart_rollback_files();
+        if self.pending_confirm.is_none() && extra.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        let mut pending = self
+            .pending_confirm
+            .clone()
+            .unwrap_or_else(|| PendingConfirm::new(now, CONFIRM_DEFAULT_TIMEOUT, HashMap::new()));
+        if pending.rollback {
+            return;
+        }
+        for (name, content) in extra {
+            pending.files.entry(name).or_insert(content);
+        }
+        pending.configs = pending.files.keys().cloned().collect();
+        pending.configs.sort();
+        pending.timeout = effective_confirm_timeout(&self.settings);
+        pending.wait_restart = true;
+        pending.boots = 0;
+        if write_pending_confirm(&self.config_dir, &pending).is_ok() {
+            self.pending_confirm = Some(pending);
+        }
+    }
+
+    /// 标记回滚，交给下次启动恢复原配置。
+    pub fn mark_confirm_rollback(&mut self) -> Result<bool, AppError> {
+        let Some(mut pending) = self.pending_confirm.clone() else {
+            return Ok(false);
+        };
+        let now = unix_now();
+        pending.rollback = true;
+        if pending.hold {
+            if pending.timeout <= 0 {
+                pending.timeout = CONFIRM_DEFAULT_TIMEOUT;
+            }
+            pending.deadline = now + pending.timeout as i64;
+        }
+        write_pending_confirm(&self.config_dir, &pending)?;
+        self.pending_confirm = Some(pending.clone());
+        if pending.hold {
+            gately_applyhold::drop();
+        }
+        Ok(true)
     }
 
     pub fn rollback_pending(&mut self) -> Result<bool, AppError> {
@@ -2123,28 +2682,14 @@ impl App {
     }
 
     pub fn discard_pending_confirm(&mut self) -> Result<(), AppError> {
+        gately_applyhold::drop();
+        self.confirm_effective_at = unix_now();
         self.clear_pending_confirm()
-    }
-
-    fn persist_pending_confirm(&self) -> Result<(), AppError> {
-        let Some(pending) = self.pending_confirm.as_ref() else {
-            return Ok(());
-        };
-        let bytes =
-            serde_json::to_vec_pretty(pending).map_err(|error| AppError(error.to_string()))?;
-        let path = self.config_dir.join("pending-confirm.state");
-        let tmp = self.config_dir.join("pending-confirm.state.tmp");
-        fs::write(&tmp, bytes).map_err(|error| AppError(error.to_string()))?;
-        fs::rename(&tmp, path).map_err(|error| AppError(error.to_string()))
     }
 
     fn clear_pending_confirm(&mut self) -> Result<(), AppError> {
         self.pending_confirm = None;
-        match fs::remove_file(self.config_dir.join("pending-confirm.state")) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(AppError(error.to_string())),
-        }
+        clear_pending_state(&self.config_dir)
     }
 }
 
@@ -2801,6 +3346,11 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn lifecycle_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn applyhold_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -4113,6 +4663,169 @@ mod tests {
     }
 
     #[test]
+    fn changeset_begin_check_apply_and_discard() {
+        let _guard = applyhold_lock();
+        gately_applyhold::drop();
+        let dir = temp_config_dir("changeset");
+        let store = Store::open(&dir).unwrap();
+        store
+            .save_raw(
+                "gately",
+                &serde_json::to_vec_pretty(&gately_core::Settings::default()).unwrap(),
+            )
+            .unwrap();
+        store
+            .save_raw(
+                "portforward",
+                br#"{"first":{"name":"demo","enable":true,"listenAddress":"192.0.2.1"}}"#,
+            )
+            .unwrap();
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let mut body = json_body(&handler.handle(&Request::new("GET", "/api/system/settings")));
+        body["listen"] = json!(":18081");
+        let mut request = Request::new("PUT", "/api/system/settings");
+        request
+            .headers
+            .push(("x-gately-confirm".into(), "1".into()));
+        request.body = serde_json::to_vec(&body).unwrap();
+        assert_eq!(handler.handle(&request).status, 200);
+
+        let begin = handler.handle(&Request::new("POST", "/api/system/changeset/begin"));
+        assert_eq!(begin.status, 200);
+        assert_eq!(json_body(&begin)["configs"][0], "gately");
+        assert_eq!(
+            handler
+                .handle(&Request::new("POST", "/api/system/changeset/begin"))
+                .status,
+            200
+        );
+
+        assert!(gately_applyhold::defer("portforward", "first", || {}));
+        let check = handler.handle(&Request::new("POST", "/api/system/changeset/check"));
+        assert_eq!(check.status, 200);
+        let problems = json_body(&check)["problems"].as_array().unwrap().clone();
+        let problem = problems
+            .iter()
+            .find(|item| item["key"] == "first")
+            .expect("缺少不可用监听地址");
+        assert_eq!(problem["module"], "portforward");
+        assert_eq!(problem["name"], "demo");
+        assert_eq!(problem["addr"], "192.0.2.1");
+        assert!(!problem["error"].as_str().unwrap().is_empty());
+
+        let apply = handler.handle(&Request::new("POST", "/api/system/changeset/apply"));
+        assert_eq!(apply.status, 200);
+        let applied = json_body(&apply);
+        assert_eq!(applied["applied"], 1);
+        assert_eq!(applied["confirm"], true);
+        assert_eq!(applied["timeout"], 90);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(!gately_applyhold::active());
+        let status = json_body(&handler.handle(&Request::new("GET", "/api/system/confirm")));
+        assert_eq!(status["pending"]["hold"], false);
+        assert_eq!(status["hold"], Value::Null);
+
+        assert_eq!(
+            handler
+                .handle(&Request::new("POST", "/api/system/changeset/begin"))
+                .status,
+            200
+        );
+        assert!(gately_applyhold::defer("portforward", "second", || {}));
+        let discard = handler.handle(&Request::new("POST", "/api/system/changeset/discard"));
+        assert_eq!(discard.status, 200);
+        assert_eq!(json_body(&discard)["restart"], true);
+        assert!(!gately_applyhold::active());
+        assert!(gately_applyhold::pending().is_empty());
+
+        let restarted = App::new(Options::new(&dir)).unwrap();
+        assert_eq!(read_config(&dir, "gately")["listen"], ":16680");
+        assert_eq!(restarted.confirm_view()["pending"], Value::Null);
+        gately_applyhold::drop();
+    }
+
+    #[test]
+    fn restart_endpoint_prepares_confirm_and_triggers_hook() {
+        let dir = temp_config_dir("restart-endpoint");
+        Store::open(&dir)
+            .unwrap()
+            .save_raw(
+                "gately",
+                &serde_json::to_vec_pretty(&gately_core::Settings::default()).unwrap(),
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler =
+            AppHandler::new(App::new(Options::new(&dir)).unwrap()).with_restart(move || {
+                let _ = tx.send(());
+            });
+
+        let mut body = json_body(&handler.handle(&Request::new("GET", "/api/system/settings")));
+        body["listen"] = json!(":18082");
+        let mut request = Request::new("PUT", "/api/system/settings");
+        request
+            .headers
+            .push(("x-gately-confirm".into(), "1".into()));
+        request.body = serde_json::to_vec(&body).unwrap();
+        assert_eq!(handler.handle(&request).status, 200);
+
+        let mut restart = Request::new("POST", "/api/system/restart");
+        restart
+            .headers
+            .push(("x-gately-confirm".into(), "1".into()));
+        let response = handler.handle(&restart);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["ok"], true);
+        let status = json_body(&handler.handle(&Request::new("GET", "/api/system/confirm")));
+        assert_eq!(status["pending"]["waitRestart"], true);
+        assert_eq!(status["pending"]["remaining"], 90);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn confirm_socket_requires_upgrade_and_reports_status() {
+        let dir = temp_config_dir("confirm-socket");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        assert_eq!(
+            handler
+                .handle(&Request::new("GET", "/api/system/confirm/connect"))
+                .status,
+            400
+        );
+
+        let mut request = Request::new("GET", "/api/system/confirm/connect");
+        request.headers = vec![
+            ("upgrade".into(), "websocket".into()),
+            ("connection".into(), "Upgrade".into()),
+            (
+                "sec-websocket-key".into(),
+                "dGhlIHNhbXBsZSBub25jZQ==".into(),
+            ),
+            ("sec-websocket-version".into(), "13".into()),
+        ];
+        let response = handler.handle(&request);
+        assert_eq!(response.status, 101);
+        assert!(response.headers.iter().any(|(name, value)| name
+            .eq_ignore_ascii_case("x-gately-websocket")
+            && value == "confirm"));
+        assert_eq!(json_body(&response), json!({"status": "none"}));
+
+        {
+            let shared = handler.app();
+            let mut app = shared.lock().unwrap_or_else(|error| error.into_inner());
+            app.begin_confirm(HashMap::from([(
+                "gately".to_owned(),
+                Some("{}".to_owned()),
+            )]))
+            .unwrap();
+            app.mark_confirm_rollback().unwrap();
+        }
+        let response = handler.handle(&request);
+        assert_eq!(json_body(&response)["status"], "rollingBack");
+    }
+
+    #[test]
     fn history_list_diff_and_restore_round_trip() {
         let dir = temp_config_dir("history");
         let store = Store::open(&dir).unwrap().with_history(30);
@@ -4163,7 +4876,11 @@ mod tests {
     #[test]
     fn confirm_and_history_routes_reject_readonly_and_tokens() {
         let fixtures = auth_fixtures();
-        for path in ["/api/system/confirm", "/api/history"] {
+        for path in [
+            "/api/system/confirm",
+            "/api/system/confirm/connect",
+            "/api/history",
+        ] {
             assert_eq!(
                 fixtures
                     .handler
@@ -4180,13 +4897,20 @@ mod tests {
             );
         }
         for token in [&fixtures.viewer, &fixtures.status_token] {
-            assert_eq!(
-                fixtures
-                    .handler
-                    .handle(&bearer("POST", "/api/system/confirm/rollback", token))
-                    .status,
-                403
-            );
+            for path in [
+                "/api/system/confirm/rollback",
+                "/api/system/restart",
+                "/api/system/changeset/begin",
+                "/api/system/changeset/check",
+                "/api/system/changeset/apply",
+                "/api/system/changeset/discard",
+            ] {
+                assert_eq!(
+                    fixtures.handler.handle(&bearer("POST", path, token)).status,
+                    403,
+                    "{path} 不应允许只读会话或 API 令牌访问"
+                );
+            }
         }
     }
 
