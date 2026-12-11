@@ -58,6 +58,23 @@ pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub const SELF_REBUILD_ERROR: &str = "不能在 Gately 内升级或重建 Gately 自身所在的容器，请在宿主机上执行 docker pull 后重建容器（Compose 部署执行 docker compose pull && docker compose up -d）";
 
+pub const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
+pub const LABEL_COMPOSE_SERVICE: &str = "com.docker.compose.service";
+pub const LABEL_COMPOSE_WORKING_DIR: &str = "com.docker.compose.project.working_dir";
+pub const LABEL_COMPOSE_CONFIG: &str = "com.docker.compose.project.config_files";
+pub const LABEL_COMPOSE_NUMBER: &str = "com.docker.compose.container-number";
+pub const LABEL_COMPOSE_ONEOFF: &str = "com.docker.compose.oneoff";
+pub const COMPOSE_FILE_NAMES: [&str; 4] = [
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+];
+pub const MAX_COMPOSE_FILE: usize = 2 << 20;
+pub const COMPOSE_ENGINE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const COMPOSE_STOP_GRACE: Duration = Duration::from_secs(30);
+pub const COMPOSE_CLI_ERROR: &str = "未找到 docker compose 命令：请在 Gately 所在环境安装 Docker CLI 及其 compose 插件（或 docker-compose），才能执行 up、pull 与应用配置";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerError(pub String);
 
@@ -1840,6 +1857,318 @@ pub fn compose_status(total: usize, running: usize) -> &'static str {
         "partial"
     } else {
         "stopped"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeCli {
+    pub bin: String,
+    pub prefix: Vec<String>,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeLogPart {
+    pub label: String,
+    pub text: String,
+}
+
+pub fn split_compose_config_files(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn compose_labels(item: &Value) -> BTreeMap<String, String> {
+    field_string_map(item.get("Labels"))
+}
+
+fn compose_container_number(item: &Value) -> i64 {
+    compose_labels(item)
+        .get(LABEL_COMPOSE_NUMBER)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn compose_port_strings(item: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for port in array_items(item.get("Ports")) {
+        let private = field_i64(port, "PrivatePort");
+        let kind = field_string(port, "Type");
+        let public = field_i64(port, "PublicPort");
+        let text = if public > 0 {
+            format!("{public}→{private}/{kind}")
+        } else {
+            format!("{private}/{kind}")
+        };
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+pub fn sort_compose_containers(items: &[Value], reverse: bool) -> Vec<Value> {
+    let mut out = items.to_vec();
+    out.sort_by(|left, right| {
+        let left_labels = compose_labels(left);
+        let right_labels = compose_labels(right);
+        let left_service = left_labels
+            .get(LABEL_COMPOSE_SERVICE)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let right_service = right_labels
+            .get(LABEL_COMPOSE_SERVICE)
+            .map(String::as_str)
+            .unwrap_or_default();
+        if left_service != right_service {
+            return if reverse {
+                right_service.cmp(left_service)
+            } else {
+                left_service.cmp(right_service)
+            };
+        }
+        let by_number = compose_container_number(left).cmp(&compose_container_number(right));
+        if by_number != std::cmp::Ordering::Equal {
+            return if reverse {
+                by_number.reverse()
+            } else {
+                by_number
+            };
+        }
+        field_string(left, "Id").cmp(&field_string(right, "Id"))
+    });
+    out
+}
+
+pub fn aggregate_compose_projects(items: &[Value], is_self: &dyn Fn(&str) -> bool) -> Vec<Value> {
+    let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for item in items {
+        let labels = compose_labels(item);
+        let Some(project) = labels
+            .get(LABEL_COMPOSE_PROJECT)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        if labels
+            .get(LABEL_COMPOSE_ONEOFF)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            continue;
+        }
+        groups
+            .entry(project.clone())
+            .or_default()
+            .push(item.clone());
+    }
+    let mut out = Vec::new();
+    for (name, containers) in groups {
+        let total = containers.len();
+        let mut running = 0usize;
+        let mut working_dir = String::new();
+        let mut config_files = Vec::new();
+        let mut services = Vec::new();
+        let mut self_container = false;
+        for item in sort_compose_containers(&containers, false) {
+            let labels = compose_labels(&item);
+            let id = field_string(&item, "Id");
+            if working_dir.is_empty() {
+                working_dir = labels
+                    .get(LABEL_COMPOSE_WORKING_DIR)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if config_files.is_empty() {
+                config_files = labels
+                    .get(LABEL_COMPOSE_CONFIG)
+                    .map(|value| split_compose_config_files(value))
+                    .unwrap_or_default();
+            }
+            if field_string(&item, "State") == "running" {
+                running += 1;
+            }
+            if is_self(&id) {
+                self_container = true;
+            }
+            services.push(json!({
+                "name": labels.get(LABEL_COMPOSE_SERVICE).cloned().unwrap_or_default(),
+                "state": field_string(&item, "State"),
+                "containerId": id,
+                "image": field_string(&item, "Image"),
+                "ports": strings_value(compose_port_strings(&item)),
+            }));
+        }
+        let mut view = json!({
+            "name": name,
+            "workingDir": working_dir,
+            "configFiles": strings_value(config_files),
+            "status": compose_status(total, running),
+            "total": total,
+            "running": running,
+            "services": Value::Array(services),
+            "managed": false,
+        });
+        if self_container {
+            view["self"] = Value::Bool(true);
+        }
+        out.push(view);
+    }
+    out
+}
+
+pub fn compose_args(project: &str, config_files: &[String], extra: &[String]) -> Vec<String> {
+    let mut args = vec!["-p".to_string(), project.to_string()];
+    for file in config_files {
+        args.push("-f".to_string());
+        args.push(file.clone());
+    }
+    args.extend_from_slice(extra);
+    args
+}
+
+fn compose_log_time(line: &str) -> Option<(i64, i64)> {
+    let end = line.find(' ')?;
+    if end == 0 {
+        return None;
+    }
+    let stamp = &line[..end];
+    let bytes = stamp.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || !matches!(bytes.last(), Some(b'Z' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let seconds = rfc3339_unix(stamp);
+    let fraction = stamp[19..]
+        .trim_start_matches('.')
+        .split(['Z', '+', '-'])
+        .next()
+        .unwrap_or_default();
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some((seconds, 0));
+    }
+    let padded = format!("{fraction:0<9}");
+    Some((seconds, padded[..9].parse().unwrap_or(0)))
+}
+
+pub fn merge_compose_logs(parts: &[ComposeLogPart], limit: usize) -> String {
+    let mut all: Vec<(i64, i64, usize, String, String)> = Vec::new();
+    let mut sequence = 0usize;
+    for part in parts {
+        let mut last: Option<(i64, i64)> = None;
+        let normalized = part.text.replace("\r\n", "\n");
+        for line in normalized.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(time) = compose_log_time(line) {
+                last = Some(time);
+            }
+            let (seconds, nanos) = last.unwrap_or((0, 0));
+            all.push((
+                seconds,
+                nanos,
+                sequence,
+                part.label.clone(),
+                line.to_string(),
+            ));
+            sequence += 1;
+        }
+    }
+    all.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    if limit > 0 && all.len() > limit {
+        let skip = all.len() - limit;
+        all.drain(..skip);
+    }
+    let mut out = String::new();
+    for (_, _, _, label, line) in all {
+        out.push_str(&label);
+        out.push_str(" | ");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn clean_local_path(path: &str) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => out.push(component.as_os_str()),
+        }
+    }
+    let text = out.to_string_lossy().into_owned();
+    if text.is_empty() {
+        ".".to_string()
+    } else {
+        text
+    }
+}
+
+pub fn pick_compose_config_file(files: &[String], want: &str) -> Result<String, DockerError> {
+    let Some(first) = files.first() else {
+        return Err(DockerError::new("项目没有记录配置文件"));
+    };
+    if want.is_empty() {
+        return Ok(clean_local_path(first));
+    }
+    let wanted = clean_local_path(want);
+    for file in files {
+        if clean_local_path(file) == wanted {
+            return Ok(wanted);
+        }
+    }
+    Err(DockerError::new("该路径不是项目的配置文件"))
+}
+
+pub fn clean_compose_project_dir(dir: &str) -> Result<String, DockerError> {
+    if dir.contains('\0') || !std::path::Path::new(dir).is_absolute() {
+        return Err(DockerError::new("项目目录必须是绝对路径"));
+    }
+    let cleaned = clean_local_path(dir);
+    let path = std::path::Path::new(&cleaned);
+    if path.parent().is_none() || path.parent() == Some(path) {
+        return Err(DockerError::new("项目目录不能是根目录"));
+    }
+    Ok(cleaned)
+}
+
+pub fn is_managed_compose_project(name: &str, files: &[String], root: &str) -> bool {
+    if !valid_compose_name(name) || root.is_empty() {
+        return false;
+    }
+    let dir = clean_local_path(&std::path::Path::new(root).join(name).to_string_lossy());
+    if !std::path::Path::new(&dir).is_dir() {
+        return false;
+    }
+    let prefix = format!("{dir}{}", std::path::MAIN_SEPARATOR);
+    files
+        .iter()
+        .all(|file| clean_local_path(file).starts_with(&prefix))
+}
+
+pub fn compose_docker_host(host: &str) -> String {
+    let normalized = normalize_docker_host(host).unwrap_or_else(|_| host.trim().to_string());
+    match normalized.strip_prefix("http://") {
+        Some(rest) => format!("tcp://{rest}"),
+        None => normalized,
     }
 }
 
@@ -4313,6 +4642,135 @@ mod tests {
         assert_eq!(negotiate_version("1.45", "1.24"), "1.41");
         assert_eq!(negotiate_version("1.40", "1.12"), "1.40");
         assert_eq!(negotiate_version("", ""), "1.41");
+    }
+
+    #[test]
+    fn compose_project_rules_match_go_contract() {
+        assert_eq!(
+            split_compose_config_files(" a.yml, , b.yml "),
+            vec!["a.yml", "b.yml"]
+        );
+        let mk = |id: &str, project: &str, service: &str, state: &str, number: i64| {
+            json!({
+                "Id": id,
+                "Names": [format!("/{project}-{service}-{number}")],
+                "Image": format!("{service}:1"),
+                "State": state,
+                "Labels": {
+                    LABEL_COMPOSE_PROJECT: project,
+                    LABEL_COMPOSE_SERVICE: service,
+                    LABEL_COMPOSE_NUMBER: number.to_string(),
+                    LABEL_COMPOSE_WORKING_DIR: format!("/srv/{project}"),
+                    LABEL_COMPOSE_CONFIG: format!("/srv/{project}/a.yml,/srv/{project}/b.yml"),
+                },
+            })
+        };
+        let mut oneoff = mk("6", "solo", "run", "exited", 1);
+        oneoff["Labels"][LABEL_COMPOSE_ONEOFF] = Value::String("True".into());
+        let mut app = mk("3", "web", "app", "running", 1);
+        app["Ports"] = json!([{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}]);
+        let items = vec![
+            mk("1", "web", "db", "running", 1),
+            mk("2", "web", "app", "exited", 2),
+            app,
+            mk("4", "z", "q", "running", 1),
+            mk("5", "solo", "x", "exited", 1),
+            oneoff,
+            json!({"Id": "9", "Labels": {}}),
+        ];
+        let projects = aggregate_compose_projects(&items, &|id| id == "4");
+        assert_eq!(
+            projects
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["solo", "web", "z"]
+        );
+        assert_eq!(projects[0]["total"], 1);
+        assert_eq!(projects[0]["status"], "stopped");
+        assert_eq!(projects[1]["status"], "partial");
+        assert_eq!(projects[1]["total"], 3);
+        assert_eq!(projects[1]["running"], 2);
+        assert_eq!(projects[1]["configFiles"].as_array().map(Vec::len), Some(2));
+        assert_eq!(projects[1]["services"][0]["name"], "app");
+        assert_eq!(projects[1]["services"][0]["containerId"], "3");
+        assert_eq!(projects[1]["services"][0]["ports"][0], "8080→80/tcp");
+        assert_eq!(projects[1]["services"][2]["name"], "db");
+        assert_eq!(projects[2]["self"], true);
+
+        let ids = |items: &[Value]| -> Vec<String> {
+            items.iter().map(|item| field_string(item, "Id")).collect()
+        };
+        let input = vec![
+            json!({"Id": "a1", "Labels": {LABEL_COMPOSE_SERVICE: "app", LABEL_COMPOSE_NUMBER: "1"}}),
+            json!({"Id": "a2", "Labels": {LABEL_COMPOSE_SERVICE: "app", LABEL_COMPOSE_NUMBER: "2"}}),
+            json!({"Id": "d1", "Labels": {LABEL_COMPOSE_SERVICE: "db", LABEL_COMPOSE_NUMBER: "1"}}),
+        ];
+        assert_eq!(
+            ids(&sort_compose_containers(&input, false)),
+            vec!["a1", "a2", "d1"]
+        );
+        assert_eq!(
+            ids(&sort_compose_containers(&input, true)),
+            vec!["d1", "a2", "a1"]
+        );
+
+        let parts = [
+            ComposeLogPart {
+                label: "web".into(),
+                text: "2024-01-01T00:00:01.000000000Z w1\n2024-01-01T00:00:03.000000000Z w3\ncontinued\n".into(),
+            },
+            ComposeLogPart {
+                label: "db".into(),
+                text: "2024-01-01T00:00:02.000000000Z d2\n2024-01-01T00:00:04.000000000Z d4\n".into(),
+            },
+        ];
+        let want = concat!(
+            "web | 2024-01-01T00:00:01.000000000Z w1\n",
+            "db | 2024-01-01T00:00:02.000000000Z d2\n",
+            "web | 2024-01-01T00:00:03.000000000Z w3\n",
+            "web | continued\n",
+            "db | 2024-01-01T00:00:04.000000000Z d4\n"
+        );
+        assert_eq!(merge_compose_logs(&parts, 0), want);
+        assert_eq!(
+            merge_compose_logs(&parts, 2),
+            "web | continued\ndb | 2024-01-01T00:00:04.000000000Z d4\n"
+        );
+
+        let files = vec![
+            clean_local_path("/a/compose.yaml"),
+            clean_local_path("/a/override.yaml"),
+        ];
+        assert_eq!(
+            pick_compose_config_file(&files, "").expect("first"),
+            files[0]
+        );
+        assert_eq!(
+            pick_compose_config_file(&files, &files[1]).expect("override"),
+            files[1]
+        );
+        assert!(pick_compose_config_file(&files, &clean_local_path("/etc/passwd")).is_err());
+        assert_eq!(
+            compose_args("web", &files, &["up".into(), "-d".into(), "--build".into()]),
+            vec![
+                "-p".to_string(),
+                "web".to_string(),
+                "-f".to_string(),
+                files[0].clone(),
+                "-f".to_string(),
+                files[1].clone(),
+                "up".to_string(),
+                "-d".to_string(),
+                "--build".to_string(),
+            ]
+        );
+        assert!(clean_compose_project_dir("relative/dir").is_err());
+        assert!(clean_compose_project_dir("/").is_err());
+        assert_eq!(
+            compose_docker_host("http://127.0.0.1:2375"),
+            "tcp://127.0.0.1:2375"
+        );
     }
 
     #[test]

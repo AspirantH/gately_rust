@@ -170,7 +170,11 @@ impl Client {
 
     fn full_path(&self, path: &str) -> Result<String, ApiError> {
         let endpoint = self.endpoint()?;
-        if path.starts_with("/v") || path.starts_with("/_") {
+        let versioned = path
+            .strip_prefix("/v")
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| ch.is_ascii_digit());
+        if versioned || path.starts_with("/_") {
             Ok(path.to_string())
         } else {
             Ok(format!("{endpoint}{path}"))
@@ -442,7 +446,7 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         thread::spawn(move || {
-            for stream in listener.incoming().take(3) {
+            for stream in listener.incoming().take(4) {
                 let Ok(mut stream) = stream else { continue };
                 let mut raw = Vec::new();
                 let mut byte = [0u8; 1];
@@ -487,10 +491,12 @@ mod tests {
         assert_eq!(containers[0]["Id"], "abc");
         assert_eq!(client.version(), DEFAULT_API_VERSION);
         client.get_json("/images/json").expect("images");
+        client.get_json("/volumes").expect("volumes");
         let seen = requests.lock().expect("requests");
         assert!(seen[0].contains("GET /version HTTP/1.1"));
         assert!(seen[1].contains("GET /v1.41/containers/json?all=1 HTTP/1.1"));
         assert!(seen[2].contains("GET /v1.41/images/json HTTP/1.1"));
+        assert!(seen[3].contains("GET /v1.41/volumes HTTP/1.1"));
     }
 
     #[test]

@@ -9,7 +9,12 @@ use gately_module::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +32,30 @@ struct BuildRequest {
 #[serde(rename_all = "camelCase", default)]
 struct UpgradeBatchRequest {
     ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ComposeCreateRequest {
+    name: String,
+    content: String,
+    dir: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ComposeConfigRequest {
+    content: String,
+    path: String,
+}
+
+#[derive(Debug, Clone)]
+struct ComposeProject {
+    name: String,
+    working_dir: String,
+    config_files: Vec<String>,
+    containers: Vec<Value>,
+    managed: bool,
 }
 
 struct ContainerGuard {
@@ -60,6 +89,8 @@ struct State {
     updates: BTreeMap<String, UpdateInfo>,
     busy: BTreeSet<String>,
     compose_cache: Option<(bool, String, SystemTime)>,
+    compose_cli_override: Option<ComposeCli>,
+    compose_cli_forced_missing: bool,
     client: Option<Client>,
     initialized: bool,
     started: bool,
@@ -187,6 +218,29 @@ impl Module {
                 self.cancel_task(request)
             }
             ("GET", "/containers") => self.container_list(),
+            ("GET", "/compose/projects") => self.compose_list(),
+            ("POST", "/compose/projects") => self.compose_create(request),
+            ("POST", p) if p.starts_with("/compose/") && p.ends_with("/up") => {
+                self.compose_up(request)
+            }
+            ("POST", p) if p.starts_with("/compose/") && p.ends_with("/pull") => {
+                self.compose_pull(request)
+            }
+            ("GET", p) if p.starts_with("/compose/") && p.ends_with("/config") => {
+                self.compose_config_get(request)
+            }
+            ("PUT", p) if p.starts_with("/compose/") && p.ends_with("/config") => {
+                self.compose_config_put(request)
+            }
+            ("GET", p) if p.starts_with("/compose/") && p.ends_with("/logs") => {
+                self.compose_logs(request)
+            }
+            ("POST", p) if p.starts_with("/compose/") && p.split('/').count() == 4 => {
+                self.compose_action(request)
+            }
+            ("DELETE", p) if p.starts_with("/compose/") && p.split('/').count() == 3 => {
+                self.compose_delete(request)
+            }
             ("GET", p) if p.ends_with("/files/list") => self.file_list(request),
             ("GET", p) if p.ends_with("/files/read") => self.file_read(request),
             ("GET", p) if p.ends_with("/files/download") => self.file_download(request),
@@ -1139,6 +1193,663 @@ impl Module {
         let mut state = Self::lock(&self.state);
         state.compose_cache = Some((result.0, result.1.clone(), SystemTime::now()));
         result
+    }
+
+    fn compose_root(&self) -> Option<PathBuf> {
+        let state = Self::lock(&self.state);
+        state
+            .store
+            .as_ref()
+            .map(|store| store.dir().join("compose"))
+    }
+
+    fn compose_dir(&self, name: &str) -> Option<PathBuf> {
+        if !valid_compose_name(name) {
+            return None;
+        }
+        self.compose_root().map(|root| root.join(name))
+    }
+
+    fn find_project_file(dir: &Path) -> Option<PathBuf> {
+        for name in COMPOSE_FILE_NAMES {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn check_project_files(project: &ComposeProject) -> Result<(), Response> {
+        if project.config_files.is_empty() {
+            return Err(json_error(400, "项目没有记录配置文件，无法执行该操作"));
+        }
+        if !project.working_dir.is_empty() {
+            let dir = Path::new(&project.working_dir);
+            if !dir.is_dir() {
+                return Err(json_error(
+                    400,
+                    &format!(
+                        "项目目录 {} 不存在或无法访问（容器可能在其他主机创建，或该路径未挂载进 Gately）",
+                        project.working_dir
+                    ),
+                ));
+            }
+        }
+        for file in &project.config_files {
+            if !Path::new(file).exists() {
+                return Err(json_error(
+                    400,
+                    &format!("配置文件 {file} 不存在或无法访问"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn project_has_self(project: &ComposeProject) -> bool {
+        project
+            .containers
+            .iter()
+            .any(|item| is_self_id(&field_string(item, "Id")))
+    }
+
+    fn project_containers_value(name: &str) -> String {
+        json!({"label": [format!("{LABEL_COMPOSE_PROJECT}={name}")]}).to_string()
+    }
+
+    fn load_project(&self, name: &str) -> Result<ComposeProject, Response> {
+        let filters = Self::project_containers_value(name);
+        let list = self.daemon_value(
+            "GET",
+            &format!("/containers/json?all=1&filters={}", query_escape(&filters)),
+            None,
+        )?;
+        let mut project = ComposeProject {
+            name: name.to_string(),
+            working_dir: String::new(),
+            config_files: Vec::new(),
+            containers: Vec::new(),
+            managed: false,
+        };
+        for item in array_items(Some(&list)) {
+            let labels = field_string_map(item.get("Labels"));
+            let Some(found) = labels.get(LABEL_COMPOSE_PROJECT) else {
+                continue;
+            };
+            if found != name
+                || labels
+                    .get(LABEL_COMPOSE_ONEOFF)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            if project.working_dir.is_empty() {
+                project.working_dir = labels
+                    .get(LABEL_COMPOSE_WORKING_DIR)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if project.config_files.is_empty() {
+                project.config_files = labels
+                    .get(LABEL_COMPOSE_CONFIG)
+                    .map(|value| split_compose_config_files(value))
+                    .unwrap_or_default();
+            }
+            project.containers.push(item.clone());
+        }
+        if project.containers.is_empty() {
+            let dir = self
+                .compose_dir(name)
+                .ok_or_else(|| json_error(404, "Compose 项目不存在"))?;
+            let file = Self::find_project_file(&dir)
+                .ok_or_else(|| json_error(404, "Compose 项目不存在"))?;
+            project.working_dir = dir.to_string_lossy().into_owned();
+            project.config_files = vec![file.to_string_lossy().into_owned()];
+        }
+        let root = self
+            .compose_root()
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        project.managed = is_managed_compose_project(name, &project.config_files, &root);
+        Ok(project)
+    }
+
+    fn compose_list(&self) -> Result<Response, Response> {
+        let list = self.daemon_value("GET", "/containers/json?all=1", None)?;
+        let mut projects =
+            aggregate_compose_projects(array_items(Some(&list)), &|id| is_self_id(id));
+        let root = self
+            .compose_root()
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for project in &mut projects {
+            let name = project["name"].as_str().unwrap_or_default().to_string();
+            let files: Vec<String> = project["configFiles"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            project["managed"] = Value::Bool(is_managed_compose_project(&name, &files, &root));
+        }
+        if let Some(root) = self.compose_root() {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !valid_compose_name(&name)
+                        || projects
+                            .iter()
+                            .any(|item| item["name"].as_str() == Some(name.as_str()))
+                    {
+                        continue;
+                    }
+                    let Some(file) = Self::find_project_file(&path) else {
+                        continue;
+                    };
+                    projects.push(json!({
+                        "name": name,
+                        "workingDir": path.to_string_lossy(),
+                        "configFiles": [file.to_string_lossy()],
+                        "status": "stopped",
+                        "total": 0,
+                        "running": 0,
+                        "services": [],
+                        "managed": true,
+                    }));
+                }
+            }
+        }
+        projects.sort_by(|left, right| {
+            left["name"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(right["name"].as_str().unwrap_or_default())
+        });
+        Ok(json_response(Value::Array(projects)))
+    }
+
+    fn compose_container_op(&self, id: &str, op: &str) -> Result<(), Response> {
+        self.daemon_request(
+            "POST",
+            &format!("/containers/{}/{}", esc_path(id), op),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    fn compose_remove_container(&self, id: &str) -> Result<(), Response> {
+        self.daemon_request("DELETE", &format!("/containers/{}", esc_path(id)), None)
+            .map(|_| ())
+    }
+
+    fn compose_apply_to_containers(&self, containers: &[Value], op: &str) -> Result<(), Response> {
+        let mut errors = Vec::new();
+        for item in containers {
+            let id = field_string(item, "Id");
+            if let Err(error) = self.compose_container_op(&id, op) {
+                errors.push(format!(
+                    "{}: {}",
+                    container_name(item),
+                    error_message(&error)
+                ));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(json_error(502, &errors.join("；")))
+        }
+    }
+
+    fn compose_down(&self, project: &ComposeProject, remove_volumes: bool) -> Result<(), Response> {
+        let mut errors = Vec::new();
+        for item in sort_compose_containers(&project.containers, true) {
+            let id = field_string(&item, "Id");
+            let state = field_string(&item, "State");
+            if matches!(state.as_str(), "running" | "paused" | "restarting") {
+                if state == "paused" {
+                    let _ = self.compose_container_op(&id, "unpause");
+                }
+                if let Err(error) = self.compose_container_op(&id, "stop") {
+                    errors.push(format!(
+                        "{}: {}",
+                        container_name(&item),
+                        error_message(&error)
+                    ));
+                    continue;
+                }
+            }
+            if let Err(error) = self.compose_remove_container(&id) {
+                errors.push(format!(
+                    "{}: {}",
+                    container_name(&item),
+                    error_message(&error)
+                ));
+            }
+        }
+        let filters = Self::project_containers_value(&project.name);
+        let encoded = query_escape(&filters);
+        if let Ok(value) = self.daemon_value("GET", &format!("/networks?filters={encoded}"), None) {
+            for network in array_items(Some(&value)) {
+                let name = field_string(network, "Name");
+                if matches!(name.as_str(), "bridge" | "host" | "none") {
+                    continue;
+                }
+                if let Err(error) = self.daemon_request(
+                    "DELETE",
+                    &format!("/networks/{}", esc_path(&field_string(network, "Id"))),
+                    None,
+                ) {
+                    errors.push(format!("网络 {name}: {}", error_message(&error)));
+                }
+            }
+        }
+        if remove_volumes {
+            if let Ok(value) =
+                self.daemon_value("GET", &format!("/volumes?filters={encoded}"), None)
+            {
+                for volume in array_items(value.get("Volumes")) {
+                    let name = field_string(volume, "Name");
+                    if let Err(error) = self.daemon_request(
+                        "DELETE",
+                        &format!("/volumes/{}", esc_path(&name)),
+                        None,
+                    ) {
+                        errors.push(format!("卷 {name}: {}", error_message(&error)));
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(json_error(502, &errors.join("；")))
+        }
+    }
+
+    fn compose_action(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let name = request.param("project").unwrap_or_default();
+        let action = request.param("action").unwrap_or_default();
+        if !matches!(
+            action,
+            "start" | "stop" | "restart" | "down" | "pause" | "unpause"
+        ) {
+            return Err(json_error(400, &format!("不支持的操作 {action:?}")));
+        }
+        let project = self.load_project(name)?;
+        if matches!(action, "stop" | "pause" | "down") && Self::project_has_self(&project) {
+            return Err(json_error(
+                400,
+                &format!("项目 {name} 包含 Gately 自身所在的容器，不能执行 {action}"),
+            ));
+        }
+        if project.containers.is_empty() {
+            return Err(json_error(400, "项目还没有容器，请先执行 up"));
+        }
+        let result = match action {
+            "down" => self.compose_down(
+                &project,
+                query_value(request, "volumes").as_deref() == Some("1"),
+            ),
+            "stop" | "pause" => self.compose_apply_to_containers(
+                &sort_compose_containers(&project.containers, true),
+                action,
+            ),
+            "restart" => {
+                let mut items = sort_compose_containers(&project.containers, false);
+                let mut rest = Vec::new();
+                let mut own = Vec::new();
+                for item in items.drain(..) {
+                    if is_self_id(&field_string(&item, "Id")) {
+                        own.push(item);
+                    } else {
+                        rest.push(item);
+                    }
+                }
+                rest.extend(own);
+                self.compose_apply_to_containers(&rest, action)
+            }
+            _ => self.compose_apply_to_containers(
+                &sort_compose_containers(&project.containers, false),
+                action,
+            ),
+        };
+        result?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn require_cli(&self) -> Result<ComposeCli, Response> {
+        {
+            let state = Self::lock(&self.state);
+            if state.compose_cli_forced_missing {
+                return Err(json_error(501, COMPOSE_CLI_ERROR));
+            }
+            if let Some(cli) = state.compose_cli_override.clone() {
+                return Ok(cli);
+            }
+        }
+        find_compose_cli().ok_or_else(|| json_error(501, COMPOSE_CLI_ERROR))
+    }
+
+    fn start_compose_task(
+        &self,
+        title: impl Into<String>,
+        cli: &ComposeCli,
+        project: &ComposeProject,
+        extra: &[String],
+    ) -> String {
+        let cli = cli.clone();
+        let dir = PathBuf::from(&project.working_dir);
+        let args = compose_args(&project.name, &project.config_files, extra);
+        let host = {
+            let state = Self::lock(&self.state);
+            compose_docker_host(&state.settings.host)
+        };
+        self.start_task_with("compose", title, move |cancel, progress| {
+            run_compose(&cli, &dir, &args, &host, cancel.as_ref(), progress.as_ref())
+        })
+    }
+
+    fn compose_up(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let project = self.load_project(request.param("project").unwrap_or_default())?;
+        let cli = self.require_cli()?;
+        Self::check_project_files(&project)?;
+        if Self::project_has_self(&project) {
+            return Err(json_error(
+                400,
+                &format!(
+                    "项目 {} 包含 Gately 自身所在的容器，不能在 Gately 内执行 up，请在宿主机上执行 docker compose up -d",
+                    project.name
+                ),
+            ));
+        }
+        let mut extra = vec!["up".to_string(), "-d".to_string()];
+        if query_value(request, "build").as_deref() == Some("1") {
+            extra.push("--build".to_string());
+        }
+        if query_value(request, "pull").as_deref() == Some("1") && !cli.prefix.is_empty() {
+            extra.extend(["--pull".to_string(), "always".to_string()]);
+        }
+        let id = self.start_compose_task(
+            format!("Compose up {}", project.name),
+            &cli,
+            &project,
+            &extra,
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn compose_pull(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let project = self.load_project(request.param("project").unwrap_or_default())?;
+        let cli = self.require_cli()?;
+        Self::check_project_files(&project)?;
+        let id = self.start_compose_task(
+            format!("Compose pull {}", project.name),
+            &cli,
+            &project,
+            &["pull".to_string()],
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn compose_config_get(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let project = self.load_project(request.param("project").unwrap_or_default())?;
+        let wanted = query_value_decoded(request, "path").unwrap_or_default();
+        let path = pick_compose_config_file(&project.config_files, &wanted)
+            .map_err(|error| json_error(400, &error.0))?;
+        let meta = fs::metadata(&path).map_err(|_| {
+            json_error(
+                400,
+                &format!(
+                    "配置文件 {path} 不存在或无法访问（该路径可能在其他主机上，或未挂载进 Gately）"
+                ),
+            )
+        })?;
+        if meta.is_dir() {
+            return Err(json_error(400, &format!("配置文件 {path} 不是文件")));
+        }
+        if meta.len() > MAX_COMPOSE_FILE as u64 {
+            return Err(json_error(400, "配置文件过大"));
+        }
+        let bytes =
+            fs::read(&path).map_err(|error| json_error(400, &format!("读取失败: {error}")))?;
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
+        Ok(json_response(json!({
+            "path": path,
+            "content": String::from_utf8_lossy(&bytes).into_owned(),
+            "writable": writable,
+        })))
+    }
+
+    fn compose_config_put(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<ComposeConfigRequest>(request)?;
+        if body.content.trim().is_empty() {
+            return Err(json_error(400, "配置内容不能为空"));
+        }
+        if body.content.len() > MAX_COMPOSE_FILE {
+            return Err(json_error(400, "配置内容过大"));
+        }
+        let project = self.load_project(request.param("project").unwrap_or_default())?;
+        let path = pick_compose_config_file(&project.config_files, &body.path)
+            .map_err(|error| json_error(400, &error.0))?;
+        let apply = query_value(request, "apply").as_deref() == Some("1");
+        let cli = if apply {
+            Some(self.require_cli()?)
+        } else {
+            None
+        };
+        if let Ok(old) = fs::read(&path) {
+            fs::write(format!("{path}.bak"), old)
+                .map_err(|error| json_error(400, &format!("保存备份失败: {error}")))?;
+        }
+        fs::write(&path, body.content.as_bytes())
+            .map_err(|error| json_error(400, &format!("写入配置失败: {error}")))?;
+        let Some(cli) = cli else {
+            return Ok(json_response(json!({"ok": true})));
+        };
+        Self::check_project_files(&project)?;
+        let id = self.start_compose_task(
+            format!("Compose up {}", project.name),
+            &cli,
+            &project,
+            &["up".to_string(), "-d".to_string()],
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn compose_logs(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let project = self.load_project(request.param("project").unwrap_or_default())?;
+        let mut tail = query_value(request, "tail")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(300);
+        if tail == 0 || tail > 5000 {
+            tail = 300;
+        }
+        let mut per_service: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &project.containers {
+            let service = field_string_map(item.get("Labels"))
+                .get(LABEL_COMPOSE_SERVICE)
+                .cloned()
+                .unwrap_or_default();
+            *per_service.entry(service).or_default() += 1;
+        }
+        let mut parts = Vec::new();
+        for item in sort_compose_containers(&project.containers, false) {
+            let id = field_string(&item, "Id");
+            let labels = field_string_map(item.get("Labels"));
+            let service = labels
+                .get(LABEL_COMPOSE_SERVICE)
+                .cloned()
+                .unwrap_or_default();
+            let label = if service.is_empty() || per_service.get(&service).copied().unwrap_or(0) > 1
+            {
+                container_name(&item)
+            } else {
+                service
+            };
+            let path = format!(
+                "/containers/{}/logs?stdout=1&stderr=1&tail={tail}&timestamps=1",
+                esc_path(&id)
+            );
+            let text = match self.daemon_request("GET", &path, None) {
+                Ok(bytes) => demux(&bytes),
+                Err(error) => format!(
+                    "{} 读取日志失败: {}",
+                    rfc3339(SystemTime::now()),
+                    error_message(&error)
+                ),
+            };
+            parts.push(ComposeLogPart { label, text });
+        }
+        Ok(json_response(
+            json!({"logs": merge_compose_logs(&parts, tail)}),
+        ))
+    }
+
+    fn compose_create(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<ComposeCreateRequest>(request)?;
+        let name = body.name.trim().to_string();
+        let custom = !body.dir.trim().is_empty();
+        if !valid_compose_name(&name) {
+            return Err(json_error(
+                400,
+                "项目名只能包含小写字母、数字、下划线和连字符，且以字母或数字开头",
+            ));
+        }
+        if body.content.trim().is_empty() {
+            return Err(json_error(400, "配置内容不能为空"));
+        }
+        let dir = if custom {
+            PathBuf::from(
+                clean_compose_project_dir(body.dir.trim())
+                    .map_err(|error| json_error(400, &error.0))?,
+            )
+        } else {
+            self.compose_dir(&name)
+                .ok_or_else(|| json_error(500, "配置目录不可用"))?
+        };
+        let cli = self.require_cli()?;
+        let mut dir_existed = false;
+        if let Ok(meta) = fs::metadata(&dir) {
+            if !custom {
+                return Err(json_error(409, &format!("项目 {name} 已存在")));
+            }
+            if !meta.is_dir() {
+                return Err(json_error(
+                    400,
+                    &format!("项目目录 {} 不是目录", dir.to_string_lossy()),
+                ));
+            }
+            if let Some(file) = Self::find_project_file(&dir) {
+                return Err(json_error(
+                    409,
+                    &format!(
+                        "项目目录 {} 已有 compose 文件 {}",
+                        dir.to_string_lossy(),
+                        file.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                ));
+            }
+            dir_existed = true;
+        }
+        let filters = Self::project_containers_value(&name);
+        let list = self.daemon_value(
+            "GET",
+            &format!("/containers/json?all=1&filters={}", query_escape(&filters)),
+            None,
+        )?;
+        if array_items(Some(&list)).iter().any(|item| {
+            field_string_map(item.get("Labels"))
+                .get(LABEL_COMPOSE_PROJECT)
+                .is_some_and(|project| project == &name)
+        }) {
+            return Err(json_error(409, &format!("已有同名 Compose 项目 {name}")));
+        }
+        fs::create_dir_all(&dir)
+            .map_err(|error| json_error(500, &format!("创建项目目录失败: {error}")))?;
+        let file = dir.join("compose.yaml");
+        if let Err(error) = fs::write(&file, body.content.as_bytes()) {
+            if !dir_existed {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            return Err(json_error(500, &format!("写入配置失败: {error}")));
+        }
+        let project = ComposeProject {
+            name: name.clone(),
+            working_dir: dir.to_string_lossy().into_owned(),
+            config_files: vec![file.to_string_lossy().into_owned()],
+            containers: Vec::new(),
+            managed: !custom,
+        };
+        if !custom {
+            let id = self.start_compose_task(
+                format!("Compose up {name}"),
+                &cli,
+                &project,
+                &["up".to_string(), "-d".to_string()],
+            );
+            return Ok(json_response(json!({"task": id})));
+        }
+        let title = format!("Compose up {name}");
+        let cli = cli.clone();
+        let task_dir = project.working_dir.clone();
+        let task_files = project.config_files.clone();
+        let task_extra = vec!["up".to_string(), "-d".to_string()];
+        let host = {
+            let state = Self::lock(&self.state);
+            compose_docker_host(&state.settings.host)
+        };
+        let id = self.start_task_with("compose", title.clone(), move |cancel, progress| {
+            let result = run_compose(
+                &cli,
+                Path::new(&task_dir),
+                &compose_args(&name, &task_files, &task_extra),
+                &host,
+                cancel.as_ref(),
+                progress.as_ref(),
+            );
+            if result.is_err() {
+                for file in &task_files {
+                    let _ = fs::remove_file(file);
+                }
+                if !dir_existed {
+                    let _ = fs::remove_dir(&task_dir);
+                }
+            }
+            result
+        });
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn compose_delete(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let name = request.param("project").unwrap_or_default();
+        let project = self.load_project(name)?;
+        let dir = self.compose_dir(name);
+        if !project.managed || dir.is_none() {
+            return Err(json_error(400, "只能删除由 Gately 创建的项目"));
+        }
+        if Self::project_has_self(&project) {
+            return Err(json_error(
+                400,
+                &format!("项目 {name} 包含 Gately 自身所在的容器，不能执行 delete"),
+            ));
+        }
+        self.compose_down(
+            &project,
+            query_value(request, "volumes").as_deref() == Some("1"),
+        )?;
+        fs::remove_dir_all(dir.expect("checked"))
+            .map_err(|error| json_error(500, &format!("删除项目目录失败: {error}")))?;
+        Ok(json_response(json!({"ok": true})))
     }
 
     fn load_container_detail(&self, id: &str) -> Result<Value, Response> {
@@ -2170,21 +2881,131 @@ fn detect_self_prefixes() -> BTreeSet<String> {
 }
 
 fn probe_compose_cli() -> (bool, String) {
-    let candidates = [
-        ("docker", &["compose", "version", "--short"][..]),
-        ("docker-compose", &["version", "--short"][..]),
+    match find_compose_cli() {
+        Some(cli) => (true, cli.version),
+        None => (false, String::new()),
+    }
+}
+
+fn find_compose_cli() -> Option<ComposeCli> {
+    let candidates: [(&str, &[&str]); 2] = [
+        ("docker", &["compose", "version", "--short"]),
+        ("docker-compose", &["version", "--short"]),
     ];
     for (program, args) in candidates {
-        if let Ok(output) = std::process::Command::new(program).args(args).output() {
+        if let Ok(output) = Command::new(program).args(args).output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout);
                 if !text.trim().is_empty() {
-                    return (true, compose_version_from_output(&text));
+                    return Some(ComposeCli {
+                        bin: program.to_string(),
+                        prefix: if program == "docker" {
+                            vec!["compose".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        version: compose_version_from_output(&text),
+                    });
                 }
             }
         }
     }
-    (false, String::new())
+    None
+}
+
+fn run_compose(
+    cli: &ComposeCli,
+    dir: &Path,
+    args: &[String],
+    host: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> Result<(), DockerError> {
+    let full: Vec<String> = cli
+        .prefix
+        .iter()
+        .cloned()
+        .chain(args.iter().cloned())
+        .collect();
+    let mut command = Command::new(&cli.bin);
+    command.args(&full).current_dir(dir);
+    if !host.is_empty() {
+        command.env("DOCKER_HOST", host);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let program = Path::new(&cli.bin)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    progress(format!("$ {program} {}", full.join(" ")));
+    let mut child = command
+        .spawn()
+        .map_err(|error| DockerError::new(format!("启动 compose 失败: {error}")))?;
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (sender, receiver) = mpsc::channel::<String>();
+    for pipe in [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr),
+    ] {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut buffer = Vec::new();
+            loop {
+                buffer.clear();
+                let Ok(size) = reader.read_until(b'\n', &mut buffer) else {
+                    break;
+                };
+                if size == 0 {
+                    break;
+                }
+                for segment in buffer.split(|byte| matches!(byte, b'\r' | b'\n')) {
+                    let line = String::from_utf8_lossy(segment).trim_end().to_string();
+                    if !line.trim().is_empty() {
+                        let _ = sender.send(line);
+                    }
+                }
+            }
+        });
+    }
+    drop(sender);
+    let mut last = String::new();
+    loop {
+        while let Ok(line) = receiver.try_recv() {
+            last = line.clone();
+            progress(line);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                return Err(DockerError::new(format!("等待 compose 失败: {error}")));
+            }
+        }
+    }
+    while let Ok(line) = receiver.recv() {
+        last = line.clone();
+        progress(line);
+    }
+    let status = child
+        .wait()
+        .map_err(|error| DockerError::new(format!("等待 compose 失败: {error}")))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DockerError::new("任务已中断"));
+    }
+    if status.success() {
+        Ok(())
+    } else if last.is_empty() {
+        Err(DockerError::new(format!("compose 执行失败: {}", status)))
+    } else {
+        Err(DockerError::new(format!("compose 执行失败: {last}")))
+    }
 }
 
 #[cfg(unix)]
@@ -2331,6 +3152,18 @@ fn json_response(value: Value) -> Response {
 
 fn json_error(status: u16, message: &str) -> Response {
     Response::json(status, json!({"error": message}).to_string())
+}
+
+fn error_message(response: &Response) -> String {
+    serde_json::from_slice::<Value>(&response.body)
+        .ok()
+        .and_then(|value| {
+            value["error"]
+                .as_str()
+                .map(str::to_string)
+                .filter(|message| !message.is_empty())
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(&response.body).into_owned())
 }
 
 fn not_implemented() -> Response {
@@ -3957,5 +4790,477 @@ mod tests {
         );
         drop(requests);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn compose_req(method: &str, path: &str, params: &[(&str, &str)]) -> HttpRequest {
+        let mut request = HttpRequest::new(method, path);
+        for (key, value) in params {
+            request
+                .params
+                .push(((*key).to_string(), (*value).to_string()));
+        }
+        request
+    }
+
+    fn compose_containers_json(dir: &Path) -> Value {
+        let file = dir.join("compose.yaml").to_string_lossy().into_owned();
+        let labels = |service: &str, number: i64| {
+            json!({
+                LABEL_COMPOSE_PROJECT: "web",
+                LABEL_COMPOSE_SERVICE: service,
+                LABEL_COMPOSE_NUMBER: number.to_string(),
+                LABEL_COMPOSE_WORKING_DIR: dir.to_string_lossy(),
+                LABEL_COMPOSE_CONFIG: file,
+            })
+        };
+        json!([
+            {
+                "Id": "app1",
+                "Names": ["/web-app-1"],
+                "Image": "app",
+                "State": "running",
+                "Labels": labels("app", 1),
+                "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}],
+            },
+            {
+                "Id": "db1",
+                "Names": ["/web-db-1"],
+                "Image": "db",
+                "State": "exited",
+                "Labels": labels("db", 1),
+            },
+        ])
+    }
+
+    fn log_frame(text: &str) -> String {
+        let mut bytes = vec![1u8, 0, 0, 0];
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        String::from_utf8(bytes).expect("frame")
+    }
+
+    fn spawn_compose_daemon(containers: Value) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let Some(request) = record_request(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.starts_with("GET /v1.41/containers/json") {
+                    http_response(&containers.to_string())
+                } else if request.starts_with("GET /v1.41/networks") {
+                    http_response(r#"[{"Id":"net1","Name":"web_default"}]"#)
+                } else if request.starts_with("GET /v1.41/volumes") {
+                    http_response(r#"{"Volumes":[{"Name":"web_data"}]}"#)
+                } else if request.contains("/containers/app1/logs?") {
+                    http_response(&log_frame("2024-01-01T00:00:02Z app log\n"))
+                } else if request.contains("/containers/db1/logs?") {
+                    http_response(&log_frame("2024-01-01T00:00:01Z db log\n"))
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (addr, seen)
+    }
+
+    fn install_fake_compose_cli(dir: &Path, fail: bool) -> ComposeCli {
+        let (program, script) = if cfg!(windows) {
+            (
+                dir.join("docker.bat"),
+                if fail {
+                    "@echo off\r\nif \"%1\"==\"compose\" if \"%2\"==\"version\" (echo 2.30.0 & exit /b 0)\r\necho boom 1>&2\r\nexit /b 3\r\n".to_string()
+                } else {
+                    "@echo off\r\nif \"%1\"==\"compose\" if \"%2\"==\"version\" (echo 2.30.0 & exit /b 0)\r\necho ARGS: %*\r\necho PWD: %CD%\r\necho HOST: %DOCKER_HOST%\r\nexit /b 0\r\n".to_string()
+                },
+            )
+        } else {
+            (
+                dir.join("docker"),
+                if fail {
+                    "#!/bin/sh\nif [ \"$1\" = compose ] && [ \"$2\" = version ]; then echo 2.30.0; exit 0; fi\necho boom >&2\nexit 3\n".to_string()
+                } else {
+                    "#!/bin/sh\nif [ \"$1\" = compose ] && [ \"$2\" = version ]; then echo 2.30.0; exit 0; fi\necho \"ARGS: $@\"\necho \"PWD: $(pwd)\"\necho \"HOST: $DOCKER_HOST\"\nexit 0\n".to_string()
+                },
+            )
+        };
+        fs::write(&program, script).expect("fake cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        ComposeCli {
+            bin: program.to_string_lossy().into_owned(),
+            prefix: vec!["compose".to_string()],
+            version: "2.30.0".to_string(),
+        }
+    }
+
+    fn set_compose_cli(module: &Module, cli: ComposeCli) {
+        let mut state = Module::lock(&module.state);
+        state.compose_cli_forced_missing = false;
+        state.compose_cli_override = Some(cli);
+    }
+
+    fn force_missing_compose_cli(module: &Module) {
+        let mut state = Module::lock(&module.state);
+        state.compose_cli_override = None;
+        state.compose_cli_forced_missing = true;
+    }
+
+    fn task_lines(task: &Value) -> String {
+        task["lines"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn compose_project_routes_follow_go_contract() {
+        let dir = temp_dir("compose-engine");
+        fs::create_dir_all(&dir).expect("module dir");
+        let file = dir.join("compose.yaml");
+        fs::write(&file, "old\n").expect("compose file");
+        let (addr, seen) = spawn_compose_daemon(compose_containers_json(&dir));
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let idle = dir.join("compose").join("idle");
+        fs::create_dir_all(&idle).expect("idle dir");
+        fs::write(idle.join("compose.yaml"), "services: {}\n").expect("idle file");
+
+        let list = module.handle(&compose_req("GET", "/api/docker/compose/projects", &[]));
+        assert_eq!(list.status, 200);
+        let projects = json_body(&list).as_array().expect("list").clone();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0]["name"], "idle");
+        assert_eq!(projects[0]["managed"], true);
+        assert_eq!(projects[0]["status"], "stopped");
+        assert_eq!(projects[1]["name"], "web");
+        assert_eq!(projects[1]["status"], "partial");
+        assert_eq!(projects[1]["services"][0]["ports"][0], "8080→80/tcp");
+        assert_eq!(projects[1]["managed"], false);
+
+        let stop = module.handle(&compose_req(
+            "POST",
+            "/api/docker/compose/web/stop",
+            &[("project", "web"), ("action", "stop")],
+        ));
+        assert_eq!(stop.status, 200);
+        let requests = seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let db_stop = requests
+            .iter()
+            .position(|request| request.contains("POST /v1.41/containers/db1/stop "))
+            .expect("db stop");
+        let app_stop = requests
+            .iter()
+            .position(|request| request.contains("POST /v1.41/containers/app1/stop "))
+            .expect("app stop");
+        assert!(db_stop < app_stop);
+
+        assert_eq!(
+            module
+                .handle(&compose_req(
+                    "POST",
+                    "/api/docker/compose/web/bogus",
+                    &[("project", "web"), ("action", "bogus")]
+                ))
+                .status,
+            400
+        );
+        assert_eq!(
+            module
+                .handle(&compose_req(
+                    "POST",
+                    "/api/docker/compose/nope/start",
+                    &[("project", "nope"), ("action", "start")]
+                ))
+                .status,
+            404
+        );
+
+        let mut down_request = compose_req(
+            "POST",
+            "/api/docker/compose/web/down",
+            &[("project", "web"), ("action", "down")],
+        );
+        down_request.query = "volumes=1".to_string();
+        let down = module.handle(&down_request);
+        assert_eq!(down.status, 200);
+        let requests = seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        for expected in [
+            "DELETE /v1.41/containers/app1 ",
+            "DELETE /v1.41/containers/db1 ",
+            "DELETE /v1.41/networks/net1 ",
+            "DELETE /v1.41/volumes/web_data ",
+            "GET /v1.41/networks?filters=",
+        ] {
+            assert!(
+                requests.iter().any(|request| request.contains(expected)),
+                "missing {expected}: {requests:#?}"
+            );
+        }
+
+        let mut logs_request =
+            compose_req("GET", "/api/docker/compose/web/logs", &[("project", "web")]);
+        logs_request.query = "tail=50".to_string();
+        let logs = module.handle(&logs_request);
+        assert_eq!(logs.status, 200);
+        assert_eq!(
+            json_body(&logs)["logs"],
+            "db | 2024-01-01T00:00:01Z db log\napp | 2024-01-01T00:00:02Z app log\n"
+        );
+
+        let config = module.handle(&compose_req(
+            "GET",
+            "/api/docker/compose/web/config",
+            &[("project", "web")],
+        ));
+        assert_eq!(config.status, 200);
+        assert_eq!(json_body(&config)["content"], "old\n");
+        assert_eq!(
+            json_body(&config)["path"].as_str(),
+            Some(file.to_string_lossy().as_ref())
+        );
+        assert_eq!(json_body(&config)["writable"], true);
+        let mut rejected = compose_req(
+            "GET",
+            "/api/docker/compose/web/config",
+            &[("project", "web")],
+        );
+        rejected.query = format!("path={}", query_escape("/etc/passwd"));
+        assert_eq!(module.handle(&rejected).status, 400);
+
+        let mut put = compose_req(
+            "PUT",
+            "/api/docker/compose/web/config",
+            &[("project", "web")],
+        );
+        put.body = json!({"content": "new\n"}).to_string().into_bytes();
+        assert_eq!(module.handle(&put).status, 200);
+        assert_eq!(fs::read_to_string(&file).expect("config"), "new\n");
+        assert_eq!(
+            fs::read_to_string(format!("{}.bak", file.to_string_lossy())).expect("backup"),
+            "old\n"
+        );
+        put.body = json!({"content": "x", "path": "/tmp/evil"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(module.handle(&put).status, 400);
+
+        assert_eq!(
+            module
+                .handle(&compose_req(
+                    "DELETE",
+                    "/api/docker/compose/web",
+                    &[("project", "web")]
+                ))
+                .status,
+            400
+        );
+        assert_eq!(
+            module
+                .handle(&compose_req(
+                    "DELETE",
+                    "/api/docker/compose/idle",
+                    &[("project", "idle")]
+                ))
+                .status,
+            200
+        );
+        assert!(!idle.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_cli_tasks_up_pull_create_and_missing_cli() {
+        let cli_dir = temp_dir("compose-cli");
+        fs::create_dir_all(&cli_dir).expect("cli dir");
+        let cli = install_fake_compose_cli(&cli_dir, false);
+        let dir = temp_dir("compose-tasks");
+        fs::create_dir_all(&dir).expect("module dir");
+        let file = dir.join("compose.yaml");
+        fs::write(&file, "services: {}\n").expect("compose file");
+        let (addr, _) = spawn_compose_daemon(compose_containers_json(&dir));
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        set_compose_cli(&module, cli);
+
+        let mut up_request =
+            compose_req("POST", "/api/docker/compose/web/up", &[("project", "web")]);
+        up_request.query = "build=1&pull=1".to_string();
+        let up = module.handle(&up_request);
+        assert_eq!(up.status, 200, "{}", String::from_utf8_lossy(&up.body));
+        let id = json_body(&up)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        let lines = task_lines(&task);
+        assert!(lines.contains(&format!(
+            "ARGS: compose -p web -f {} up -d --build --pull always",
+            file.to_string_lossy()
+        )));
+        assert!(lines.contains(&format!("HOST: tcp://{addr}")));
+
+        let pull = module.handle(&compose_req(
+            "POST",
+            "/api/docker/compose/web/pull",
+            &[("project", "web")],
+        ));
+        assert_eq!(pull.status, 200);
+        let id = json_body(&pull)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        assert!(task_lines(&task).contains(" pull"));
+
+        let mut invalid = compose_req("POST", "/api/docker/compose/projects", &[]);
+        invalid.body = json!({"name": "My App", "content": "x"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(module.handle(&invalid).status, 400);
+
+        let mut create = compose_req("POST", "/api/docker/compose/projects", &[]);
+        create.body = json!({"name": "blog", "content": "services: {}\n"})
+            .to_string()
+            .into_bytes();
+        let response = module.handle(&create);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        let created = dir.join("compose").join("blog").join("compose.yaml");
+        assert!(
+            task_lines(&task).contains(&format!("-p blog -f {} up -d", created.to_string_lossy()))
+        );
+        assert_eq!(
+            fs::read_to_string(&created).expect("created file"),
+            "services: {}\n"
+        );
+        assert_eq!(module.handle(&create).status, 409);
+
+        let custom = temp_dir("compose-custom").join("redis");
+        let mut custom_create = compose_req("POST", "/api/docker/compose/projects", &[]);
+        custom_create.body = json!({
+            "name": "cache",
+            "content": "services: {}\n",
+            "dir": custom.to_string_lossy(),
+        })
+        .to_string()
+        .into_bytes();
+        let response = module.handle(&custom_create);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        assert!(task_lines(&task).contains(&format!(
+            "-p cache -f {} up -d",
+            custom.join("compose.yaml").to_string_lossy()
+        )));
+        assert!(!dir.join("compose").join("cache").exists());
+        assert_eq!(module.handle(&custom_create).status, 409);
+
+        force_missing_compose_cli(&module);
+        assert_eq!(
+            module
+                .handle(&compose_req(
+                    "POST",
+                    "/api/docker/compose/web/up",
+                    &[("project", "web")]
+                ))
+                .status,
+            501
+        );
+        assert_eq!(module.handle(&create).status, 501);
+        let mut apply = compose_req(
+            "PUT",
+            "/api/docker/compose/web/config",
+            &[("project", "web")],
+        );
+        apply.query = "apply=1".to_string();
+        apply.body = json!({"content": "x"}).to_string().into_bytes();
+        assert_eq!(module.handle(&apply).status, 501);
+
+        let _ = fs::remove_dir_all(&cli_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_custom_project_cleans_up_when_cli_fails() {
+        let cli_dir = temp_dir("compose-fail-cli");
+        fs::create_dir_all(&cli_dir).expect("cli dir");
+        let cli = install_fake_compose_cli(&cli_dir, true);
+        let dir = temp_dir("compose-fail");
+        fs::create_dir_all(&dir).expect("module dir");
+        let file = dir.join("compose.yaml");
+        fs::write(&file, "services: {}\n").expect("compose file");
+        let (addr, _) = spawn_compose_daemon(compose_containers_json(&dir));
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        set_compose_cli(&module, cli);
+
+        let fresh = temp_dir("compose-fresh").join("fresh");
+        let existing_root = temp_dir("compose-existing");
+        let existing = existing_root.join("existing");
+        fs::create_dir_all(&existing).expect("existing dir");
+        for (name, target) in [("bad1", &fresh), ("bad2", &existing)] {
+            let mut request = compose_req("POST", "/api/docker/compose/projects", &[]);
+            request.body = json!({
+                "name": name,
+                "content": "services: {}\n",
+                "dir": target.to_string_lossy(),
+            })
+            .to_string()
+            .into_bytes();
+            let response = module.handle(&request);
+            assert_eq!(response.status, 200);
+            let id = json_body(&response)["task"]
+                .as_str()
+                .expect("task id")
+                .to_string();
+            let task = wait_task(&module, &id);
+            assert_eq!(task["status"], TASK_ERROR);
+            assert!(task_lines(&task).contains("boom"));
+        }
+        assert!(!fresh.exists());
+        assert!(existing.is_dir());
+        assert!(!existing.join("compose.yaml").exists());
+
+        let _ = fs::remove_dir_all(&cli_dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&existing_root);
     }
 }
