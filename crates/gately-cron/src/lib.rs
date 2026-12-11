@@ -1,13 +1,25 @@
-//! Go 版 `internal/modules/cron` 的可测试纯函数边界与模块骨架。
+//! Go 版 `internal/modules/cron` 的 DTO、调度运行时与 HTTP 路由。
 //!
-//! 已迁移：任务字段校验、重试边界、cron 表达式解析与下次执行时间、Webhook 配置
-//! 校验、URL 错误脱敏、输出摘要和模块路由表。调度器、命令执行与 HTTP 处理器
-//! 将在 HTTP 服务阶段接入。
+//! 任务配置持久化到 `cron.json`，执行历史只保存在内存；任务可通过 cron 表达式
+//! 或手动触发执行，支持重试、webhook 与命令两种执行方式和失败事件发布。
 
-use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime};
+use gately_config::Store;
+use gately_events::{self, Notice};
+use gately_logbuf::LogBuffer;
+use gately_module::{
+    Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Route, Runtime,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ID: &str = "cron";
 pub const TITLE: &str = "计划任务";
@@ -359,7 +371,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct HttpConfig {
     pub enable: bool,
     pub url: String,
@@ -416,6 +429,8 @@ impl HttpConfig {
 struct UrlParts {
     scheme: String,
     host: String,
+    hostname: String,
+    port: Option<u16>,
     path: String,
     query: String,
     fragment: String,
@@ -491,6 +506,8 @@ fn parse_url_parts(raw: &str) -> Option<UrlParts> {
     Some(UrlParts {
         scheme: scheme.to_ascii_lowercase(),
         host: hostport.to_string(),
+        hostname,
+        port,
         path,
         query,
         fragment,
@@ -535,13 +552,15 @@ pub fn validate_proxy(setting: &str) -> Result<(), CronError> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Task {
     pub key: String,
     pub name: String,
     pub group: String,
     pub enable: bool,
     pub spec: String,
+    #[serde(rename = "type")]
     pub task_type: String,
     pub command: String,
     pub http: HttpConfig,
@@ -667,12 +686,134 @@ pub fn summarize(value: &str, limit: usize) -> String {
     value.to_string()
 }
 
-/// 计划任务模块的 Rust 骨架；调度器与执行器在后续阶段接入。
-pub struct Module {
-    config_dir: PathBuf,
-    initialized: bool,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Run {
+    pub start: String,
+    pub duration_ms: i64,
+    pub ok: bool,
+    pub output: String,
+    pub manual: bool,
+    pub attempts: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskView {
+    #[serde(flatten)]
+    pub task: Task,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run: Option<String>,
+    pub history: Vec<Run>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookVar {
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub sample: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookTrial {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub status: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub response: String,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptTrial {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub exit_code: i32,
+    pub output: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub timed_out: bool,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookResult {
+    pub vars: Vec<HookVar>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_stun_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookTrial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptTrial>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u16(value: &u16) -> bool {
+    *value == 0
+}
+
+struct ModuleState {
+    store: Option<Store>,
+    logs: Option<Arc<LogBuffer>>,
+    tasks: Vec<Task>,
+    history: HashMap<String, Vec<Run>>,
+    running: HashSet<String>,
+    aborts: HashMap<String, Arc<AtomicBool>>,
+    next_runs: HashMap<String, SystemTime>,
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+    scheduler: Option<thread::JoinHandle<()>>,
+    workers: Vec<thread::JoinHandle<()>>,
     started: bool,
     stopped: bool,
+}
+
+impl Default for ModuleState {
+    fn default() -> Self {
+        Self {
+            store: None,
+            logs: None,
+            tasks: Vec::new(),
+            history: HashMap::new(),
+            running: HashSet::new(),
+            aborts: HashMap::new(),
+            next_runs: HashMap::new(),
+            seq: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scheduler: None,
+            workers: Vec::new(),
+            started: false,
+            stopped: false,
+        }
+    }
+}
+
+pub struct Module {
+    state: Arc<Mutex<ModuleState>>,
 }
 
 impl Default for Module {
@@ -684,11 +825,929 @@ impl Default for Module {
 impl Module {
     pub fn new() -> Self {
         Self {
-            config_dir: PathBuf::new(),
-            initialized: false,
-            started: false,
-            stopped: false,
+            state: Arc::new(Mutex::new(ModuleState::default())),
         }
+    }
+
+    fn lock(state: &Arc<Mutex<ModuleState>>) -> std::sync::MutexGuard<'_, ModuleState> {
+        state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn save_locked(state: &ModuleState) -> Result<(), String> {
+        let store = state
+            .store
+            .as_ref()
+            .ok_or_else(|| "配置存储未初始化".to_string())?;
+        let config = FileConfig {
+            tasks: state.tasks.clone(),
+        };
+        let text = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
+        );
+        store
+            .save_raw(ID, text.as_bytes())
+            .map_err(|error| error.to_string())
+    }
+
+    fn format_time(time: SystemTime) -> String {
+        let seconds = time
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+        let rest = seconds.rem_euclid(86_400);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            rest / 3600,
+            rest / 60 % 60,
+            rest % 60
+        )
+    }
+
+    fn display_time(time: SystemTime) -> String {
+        let text = Self::format_time(time);
+        format!("{} {}", &text[..10], &text[11..19])
+    }
+
+    fn new_key(state: &mut ModuleState) -> String {
+        state.seq = state.seq.wrapping_add(1);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        format!("{:012x}", stamp ^ state.seq)
+    }
+
+    fn normalize_group(group: &str) -> Result<String, String> {
+        let group = group.trim();
+        if group.chars().count() > MAX_GROUP_LEN {
+            return Err(format!("分组名称不能超过 {MAX_GROUP_LEN} 个字符"));
+        }
+        Ok(group.to_string())
+    }
+
+    fn batch_keys(keys: &[String]) -> Result<Vec<String>, String> {
+        if keys.len() > 1000 {
+            return Err("一次最多操作 500 个条目".to_string());
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for key in keys {
+            if !key.is_empty() && seen.insert(key.clone()) {
+                out.push(key.clone());
+            }
+        }
+        if out.is_empty() {
+            return Err("请选择要操作的条目".to_string());
+        }
+        if out.len() > 500 {
+            return Err("一次最多操作 500 个条目".to_string());
+        }
+        Ok(out)
+    }
+
+    fn view_locked(state: &ModuleState, task: &Task) -> TaskView {
+        TaskView {
+            task: task.clone(),
+            running: state.running.contains(&task.key),
+            next_run: state
+                .next_runs
+                .get(&task.key)
+                .copied()
+                .map(Self::format_time),
+            history: state.history.get(&task.key).cloned().unwrap_or_default(),
+        }
+    }
+
+    fn abort_locked(state: &mut ModuleState, key: &str) {
+        if let Some(abort) = state.aborts.remove(key) {
+            abort.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn changed_locked(state: &mut ModuleState, key: &str) {
+        Self::abort_locked(state, key);
+        let next = state
+            .tasks
+            .iter()
+            .find(|task| task.key == key && task.enable)
+            .and_then(|task| Schedule::parse(&task.spec).ok())
+            .and_then(|schedule| schedule.next_after(SystemTime::now()));
+        match next {
+            Some(next) => {
+                state.next_runs.insert(key.to_string(), next);
+            }
+            None => {
+                state.next_runs.remove(key);
+            }
+        }
+    }
+
+    fn removed_locked(state: &mut ModuleState, key: &str) {
+        Self::abort_locked(state, key);
+        state.next_runs.remove(key);
+        state.history.remove(key);
+        state.running.remove(key);
+    }
+
+    fn execute_task(state: &Arc<Mutex<ModuleState>>, key: String, manual: bool) -> bool {
+        let (task, abort, cancel, logs) = {
+            let mut state = Self::lock(state);
+            let Some(task) = state.tasks.iter().find(|task| task.key == key).cloned() else {
+                return false;
+            };
+            if state.running.contains(&key) {
+                return false;
+            }
+            let abort = Arc::new(AtomicBool::new(false));
+            state.running.insert(key.clone());
+            state.aborts.insert(key.clone(), Arc::clone(&abort));
+            (task, abort, Arc::clone(&state.cancel), state.logs.clone())
+        };
+        let source = task.name.clone();
+        let clone = Arc::clone(state);
+        let handle = thread::spawn(move || {
+            let start = SystemTime::now();
+            let begun = Instant::now();
+            let total = 1 + task.retries.max(0);
+            let mut attempts = 0;
+            let mut out = String::new();
+            let mut error: Option<String> = None;
+            let mut notes = Vec::new();
+            let mut canceled = false;
+            while attempts < total {
+                attempts += 1;
+                let (text, err) = Self::attempt(&task, start);
+                out = text;
+                error = err;
+                let Some(err) = error.clone() else {
+                    break;
+                };
+                if attempts >= total {
+                    break;
+                }
+                let wait = Duration::from_secs(task.retry_interval.max(0) as u64);
+                if let Some(logs) = &logs {
+                    logs.push(
+                        "error",
+                        &source,
+                        format!(
+                            "第 {attempts} 次尝试失败: {err}，{:?} 后重试（{}/{}）",
+                            wait, attempts, task.retries
+                        ),
+                    );
+                }
+                notes.push(format!(
+                    "第 {} 次尝试失败：{}",
+                    attempts,
+                    first_line(&format!("{err}\n{out}"))
+                ));
+                if !Self::wait_retry(&cancel, &abort, wait) {
+                    notes.push("重试已取消".to_string());
+                    canceled = true;
+                    break;
+                }
+            }
+            let duration_ms = begun.elapsed().as_millis() as i64;
+            let mut output = summarize(&out, 4000);
+            if let Some(err) = &error {
+                output = format!("{err}\n{output}");
+                output = output.trim().to_string();
+                if let Some(logs) = &logs {
+                    logs.push(
+                        "error",
+                        &source,
+                        format!("执行失败（{duration_ms}ms，共尝试 {attempts} 次）: {err}"),
+                    );
+                }
+            } else if attempts > 1 {
+                if let Some(logs) = &logs {
+                    logs.push(
+                        "info",
+                        &source,
+                        format!("执行完成（{duration_ms}ms，第 {attempts} 次尝试成功）"),
+                    );
+                }
+            } else if let Some(logs) = &logs {
+                logs.push("info", &source, format!("执行完成（{duration_ms}ms）"));
+            }
+            if !notes.is_empty() {
+                notes.push(output);
+                output = notes.join("\n").trim().to_string();
+            }
+            let run = Run {
+                start: Self::format_time(start),
+                duration_ms,
+                ok: error.is_none(),
+                output,
+                manual,
+                attempts,
+            };
+            {
+                let mut state = Self::lock(&clone);
+                state.running.remove(&key);
+                if state
+                    .aborts
+                    .get(&key)
+                    .is_some_and(|value| Arc::ptr_eq(value, &abort))
+                {
+                    state.aborts.remove(&key);
+                }
+                if state.tasks.iter().any(|task| task.key == key) {
+                    let history = state.history.entry(key.clone()).or_default();
+                    history.push(run.clone());
+                    if history.len() > HISTORY_SIZE {
+                        history.drain(..history.len() - HISTORY_SIZE);
+                    }
+                }
+            }
+            if error.is_some() && !manual && !canceled && !task.mute_fail {
+                let mut fields = HashMap::new();
+                fields.insert("task".to_string(), task.name.clone());
+                fields.insert("attempts".to_string(), attempts.to_string());
+                fields.insert("error".to_string(), summarize(&run.output, 500));
+                gately_events::publish_notice(Notice {
+                    typ: "cron.failed".to_string(),
+                    source: task.name.clone(),
+                    level: "error".to_string(),
+                    title: format!("计划任务执行失败：{}", task.name),
+                    message: format!(
+                        "计划任务 {} 执行失败（共尝试 {} 次）：{}",
+                        task.name,
+                        attempts,
+                        first_line(&run.output)
+                    ),
+                    fields,
+                    time: run.start.clone(),
+                });
+            }
+        });
+        let mut state = Self::lock(state);
+        state.workers.push(handle);
+        true
+    }
+
+    fn wait_retry(cancel: &AtomicBool, abort: &AtomicBool, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Relaxed) || abort.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        !cancel.load(Ordering::Relaxed) && !abort.load(Ordering::Relaxed)
+    }
+
+    fn attempt(task: &Task, start: SystemTime) -> (String, Option<String>) {
+        if task.task_type == TYPE_HTTP {
+            let mut vars = HashMap::new();
+            vars.insert("time".to_string(), Self::display_time(start));
+            vars.insert("taskName".to_string(), task.name.clone());
+            match Self::webhook_send(&task.http, &vars) {
+                Ok((status, body)) => (format!("HTTP {status} {body}"), None),
+                Err(error) => (String::new(), Some(redact_url_in_text(&error))),
+            }
+        } else {
+            let outcome = Self::run_command(&task.command, &task.name, Duration::from_secs(120));
+            (outcome.output, outcome.error)
+        }
+    }
+
+    fn run_command(command: &str, task_name: &str, timeout: Duration) -> CommandOutcome {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(command);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command);
+            cmd
+        };
+        cmd.env("taskName", task_name)
+            .env("GATELY_TASKNAME", task_name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return CommandOutcome {
+                    output: String::new(),
+                    error: Some(error.to_string()),
+                    exit_code: -1,
+                    timed_out: false,
+                }
+            }
+        };
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let out_thread = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stream) = stdout.take() {
+                let _ = stream.read_to_string(&mut text);
+            }
+            text
+        });
+        let err_thread = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stream) = stderr.take() {
+                let _ = stream.read_to_string(&mut text);
+            }
+            text
+        });
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(value)) => break value.code().unwrap_or(-1),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break -1;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(error) => {
+                    return CommandOutcome {
+                        output: String::new(),
+                        error: Some(error.to_string()),
+                        exit_code: -1,
+                        timed_out: false,
+                    }
+                }
+            }
+        };
+        let mut output = out_thread.join().unwrap_or_default();
+        output.push_str(&err_thread.join().unwrap_or_default());
+        let error = if timed_out {
+            Some("命令执行超时".to_string())
+        } else if code != 0 {
+            Some(format!("命令退出码 {code}"))
+        } else {
+            None
+        };
+        CommandOutcome {
+            output,
+            error,
+            exit_code: code,
+            timed_out,
+        }
+    }
+
+    fn render(raw: &str, vars: &HashMap<String, String>, style: RenderStyle) -> String {
+        let mut out = String::new();
+        let mut rest = raw;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('}') else {
+                out.push('{');
+                rest = after;
+                continue;
+            };
+            let key = &after[..end];
+            match vars.get(key) {
+                Some(value) => match style {
+                    RenderStyle::Url => out.push_str(&url_escape(value)),
+                    RenderStyle::Json => out.push_str(&json_escape(value)),
+                    RenderStyle::Raw => out.push_str(value),
+                },
+                None => out.push_str(&rest[start..start + end + 2]),
+            }
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn webhook_send(
+        config: &HttpConfig,
+        vars: &HashMap<String, String>,
+    ) -> Result<(u16, String), String> {
+        let parts = parse_url_parts(&config.url).ok_or_else(|| "Webhook 地址无效".to_string())?;
+        let method = if config.method.trim().is_empty() {
+            "POST".to_string()
+        } else {
+            config.method.trim().to_ascii_uppercase()
+        };
+        let url = Self::render(config.url.trim(), vars, RenderStyle::Url);
+        let body = Self::render(&config.body, vars, RenderStyle::Json);
+        let headers = config
+            .headers
+            .iter()
+            .map(|header| Self::render(header, vars, RenderStyle::Raw))
+            .collect::<Vec<_>>();
+        let timeout = Duration::from_secs(config.timeout.clamp(1, 300).max(20) as u64);
+        let (status, response) = Self::http_exchange(
+            &parts.scheme,
+            &method,
+            &url,
+            &headers,
+            &body,
+            timeout,
+            &config.proxy,
+            config.insecure_skip_verify,
+        )?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", shorten(&response, 200)));
+        }
+        if !config.success_content.is_empty()
+            && !config
+                .success_content
+                .iter()
+                .any(|needle| response.contains(needle))
+        {
+            return Err(format!("响应中未包含成功标识: {}", shorten(&response, 200)));
+        }
+        Ok((status, response))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn http_exchange(
+        scheme: &str,
+        method: &str,
+        url: &str,
+        headers: &[String],
+        body: &str,
+        timeout: Duration,
+        proxy: &str,
+        insecure: bool,
+    ) -> Result<(u16, String), String> {
+        if scheme == "https" || (!proxy.is_empty() && proxy != "direct" && proxy != "update") {
+            let mut command = Command::new("curl");
+            command
+                .args(["-sS", "-i", "--max-time", &timeout.as_secs().to_string()])
+                .arg("-X")
+                .arg(method)
+                .arg("-H")
+                .arg("Connection: close");
+            for header in headers {
+                command.arg("-H").arg(header);
+            }
+            if !body.is_empty() {
+                command.arg("--data-binary").arg(body);
+            }
+            if insecure {
+                command.arg("-k");
+            }
+            if proxy.is_empty() || proxy == "direct" || proxy == "update" {
+                command.arg("--noproxy").arg("*");
+            } else {
+                command.arg("--proxy").arg(proxy);
+            }
+            let output = command
+                .arg(url)
+                .output()
+                .map_err(|error| format!("无法执行 curl: {error}"))?;
+            return parse_http_response(&output.stdout);
+        }
+        let parts = parse_url_parts(url).ok_or_else(|| "Webhook 地址无效".to_string())?;
+        let port = parts.port.unwrap_or(80);
+        let address = (parts.hostname.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|error| error.to_string())?
+            .next()
+            .ok_or_else(|| "Webhook 地址没有解析结果".to_string())?;
+        let mut stream =
+            TcpStream::connect_timeout(&address, timeout).map_err(|error| error.to_string())?;
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        let target = match parts.query.is_empty() {
+            true => parts.path.clone(),
+            false => format!("{}?{}", parts.path, parts.query),
+        };
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            method, target, parts.host
+        );
+        for header in headers {
+            request.push_str(header.trim());
+            request.push_str("\r\n");
+        }
+        if !body.is_empty() {
+            request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .map_err(|error| error.to_string())?;
+        parse_http_response(&response)
+    }
+
+    fn handle_list(&self) -> Response {
+        let state = Self::lock(&self.state);
+        let views = state
+            .tasks
+            .iter()
+            .map(|task| Self::view_locked(&state, task))
+            .collect::<Vec<_>>();
+        json_response(serde_json::to_value(views).unwrap_or(Value::Null))
+    }
+
+    fn handle_create(&self, request: &HttpRequest) -> Response {
+        let mut task: Task = match parse_body(request) {
+            Ok(task) => task,
+            Err(response) => return response,
+        };
+        task.key.clear();
+        if let Err(error) = task.validate() {
+            return json_error(400, &error.0);
+        }
+        let mut state = Self::lock(&self.state);
+        let key = Self::new_key(&mut state);
+        task.key = key.clone();
+        let at = state.tasks.len();
+        state.tasks.push(task);
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks.remove(at);
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::changed_locked(&mut state, &key);
+        let view = state
+            .tasks
+            .iter()
+            .find(|task| task.key == key)
+            .map(|task| Self::view_locked(&state, task))
+            .unwrap_or(TaskView {
+                task: Task::default(),
+                running: false,
+                next_run: None,
+                history: Vec::new(),
+            });
+        json_response(serde_json::to_value(view).unwrap_or(Value::Null))
+    }
+
+    fn handle_copy(&self, request: &HttpRequest, source_key: &str) -> Response {
+        let mut task: Task = match parse_body(request) {
+            Ok(task) => task,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == source_key) else {
+            return json_error(404, "条目不存在");
+        };
+        task.key.clear();
+        if let Err(error) = task.validate() {
+            return json_error(400, &error.0);
+        }
+        let key = Self::new_key(&mut state);
+        task.key = key.clone();
+        state.tasks.insert(position + 1, task);
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks.remove(position + 1);
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::changed_locked(&mut state, &key);
+        let view = state
+            .tasks
+            .iter()
+            .find(|task| task.key == key)
+            .map(|task| Self::view_locked(&state, task))
+            .unwrap_or(TaskView {
+                task: Task::default(),
+                running: false,
+                next_run: None,
+                history: Vec::new(),
+            });
+        json_response(serde_json::to_value(view).unwrap_or(Value::Null))
+    }
+
+    fn handle_update(&self, request: &HttpRequest, key: &str) -> Response {
+        let mut task: Task = match parse_body(request) {
+            Ok(task) => task,
+            Err(response) => return response,
+        };
+        task.key = key.to_string();
+        if let Err(error) = task.validate() {
+            return json_error(400, &error.0);
+        }
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let old = state.tasks[position].clone();
+        state.tasks[position] = task;
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks[position] = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::changed_locked(&mut state, key);
+        let view = Self::view_locked(&state, &state.tasks[position]);
+        json_response(serde_json::to_value(view).unwrap_or(Value::Null))
+    }
+
+    fn handle_remove(&self, key: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let old = state.tasks.clone();
+        state.tasks.remove(position);
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::removed_locked(&mut state, key);
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_enable(&self, request: &HttpRequest, key: &str) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            enable: bool,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let previous = state.tasks[position].enable;
+        state.tasks[position].enable = body.enable;
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks[position].enable = previous;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::changed_locked(&mut state, key);
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_order(&self, request: &HttpRequest) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            keys: Vec<String>,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        if body.keys.len() != state.tasks.len() {
+            return json_error(400, "排序列表与条目数量不一致");
+        }
+        let mut seen = HashSet::new();
+        let mut reordered = Vec::with_capacity(body.keys.len());
+        for key in &body.keys {
+            let Some(task) = state.tasks.iter().find(|task| &task.key == key) else {
+                return json_error(400, format!("排序列表包含未知或重复条目 {key}"));
+            };
+            if !seen.insert(key) {
+                return json_error(400, format!("排序列表包含未知或重复条目 {key}"));
+            }
+            reordered.push(task.clone());
+        }
+        let old = state.tasks.clone();
+        state.tasks = reordered;
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_batch_enable(&self, request: &HttpRequest) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            keys: Vec<String>,
+            #[serde(default)]
+            enable: bool,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let keys = match Self::batch_keys(&body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, &error),
+        };
+        let mut state = Self::lock(&self.state);
+        let mut indexes = Vec::new();
+        for key in &keys {
+            let Some(index) = state.tasks.iter().position(|task| &task.key == key) else {
+                return json_error(404, format!("条目 {key} 不存在"));
+            };
+            indexes.push(index);
+        }
+        let mut changed = Vec::new();
+        let mut previous = Vec::new();
+        for index in &indexes {
+            if state.tasks[*index].enable != body.enable {
+                previous.push(state.tasks[*index].enable);
+                state.tasks[*index].enable = body.enable;
+                changed.push(state.tasks[*index].key.clone());
+            }
+        }
+        let old = state.tasks.clone();
+        if !changed.is_empty() {
+            if let Err(error) = Self::save_locked(&state) {
+                state.tasks = old;
+                return json_error(500, format!("保存失败: {error}"));
+            }
+            for key in &changed {
+                Self::changed_locked(&mut state, key);
+            }
+        }
+        let _ = previous;
+        json_response(json!({"changed": changed.len()}))
+    }
+
+    fn handle_batch_delete(&self, request: &HttpRequest) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            keys: Vec<String>,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let keys = match Self::batch_keys(&body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, &error),
+        };
+        let mut state = Self::lock(&self.state);
+        let drop: HashSet<&String> = keys.iter().collect();
+        for key in &keys {
+            if !state.tasks.iter().any(|task| &task.key == key) {
+                return json_error(404, format!("条目 {key} 不存在"));
+            }
+        }
+        let old = state.tasks.clone();
+        state.tasks.retain(|task| !drop.contains(&task.key));
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        for key in &keys {
+            Self::removed_locked(&mut state, key);
+        }
+        json_response(json!({"deleted": keys.len()}))
+    }
+
+    fn handle_group(&self, request: &HttpRequest) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            keys: Vec<String>,
+            #[serde(default)]
+            group: String,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let keys = match Self::batch_keys(&body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, &error),
+        };
+        let group = match Self::normalize_group(&body.group) {
+            Ok(group) => group,
+            Err(error) => return json_error(400, &error),
+        };
+        let mut state = Self::lock(&self.state);
+        let mut indexes = Vec::new();
+        for key in &keys {
+            let Some(index) = state.tasks.iter().position(|task| &task.key == key) else {
+                return json_error(404, format!("条目 {key} 不存在"));
+            };
+            indexes.push(index);
+        }
+        let old = state.tasks.clone();
+        for index in indexes {
+            state.tasks[index].group = group.clone();
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_run(&self, key: &str) -> Response {
+        {
+            let state = Self::lock(&self.state);
+            if state.running.contains(key) {
+                return json_error(409, "任务正在执行");
+            }
+        }
+        Self::execute_task(&self.state, key.to_string(), true);
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_test(&self, request: &HttpRequest) -> Response {
+        let task: Task = match parse_body(request) {
+            Ok(task) => task,
+            Err(response) => return response,
+        };
+        let now = SystemTime::now();
+        let mut result = HookResult::default();
+        if task.task_type == TYPE_HTTP {
+            let mut config = task.http.clone();
+            config.enable = true;
+            if let Err(error) = config.validate() {
+                return json_error(400, &error.0);
+            }
+            let mut vars = HashMap::new();
+            vars.insert("time".to_string(), Self::display_time(now));
+            vars.insert("taskName".to_string(), task.name.clone());
+            result.vars = hook_vars(&["taskName", "time"], &vars);
+            let method = if config.method.trim().is_empty() {
+                "POST".to_string()
+            } else {
+                config.method.trim().to_ascii_uppercase()
+            };
+            let begun = Instant::now();
+            let trial = match Self::webhook_send(&config, &vars) {
+                Ok((status, response)) => WebhookTrial {
+                    ok: true,
+                    method: method.clone(),
+                    url: Self::render(&config.url, &vars, RenderStyle::Url),
+                    headers: config
+                        .headers
+                        .iter()
+                        .map(|header| Self::render(header, &vars, RenderStyle::Raw))
+                        .collect(),
+                    body: Self::render(&config.body, &vars, RenderStyle::Json),
+                    status,
+                    response,
+                    duration_ms: begun.elapsed().as_millis() as i64,
+                    ..WebhookTrial::default()
+                },
+                Err(error) => WebhookTrial {
+                    ok: false,
+                    error: redact_url_in_text(&error),
+                    method,
+                    url: Self::render(&config.url, &vars, RenderStyle::Url),
+                    duration_ms: begun.elapsed().as_millis() as i64,
+                    ..WebhookTrial::default()
+                },
+            };
+            result.webhook = Some(trial);
+        } else {
+            if task.command.trim().is_empty() {
+                return json_error(400, "命令为空");
+            }
+            let mut vars = HashMap::new();
+            vars.insert("taskName".to_string(), task.name.clone());
+            result.vars = hook_vars(&["taskName"], &vars);
+            let begun = Instant::now();
+            let outcome = Self::run_command(&task.command, &task.name, Duration::from_secs(60));
+            let mut output = outcome.output;
+            let truncated = output.len() > 64 * 1024;
+            if truncated {
+                output.truncate(64 * 1024);
+            }
+            result.script = Some(ScriptTrial {
+                ok: outcome.error.is_none(),
+                error: outcome.error.unwrap_or_default(),
+                exit_code: outcome.exit_code,
+                output,
+                truncated,
+                timed_out: outcome.timed_out,
+                duration_ms: begun.elapsed().as_millis() as i64,
+            });
+        }
+        json_response(serde_json::to_value(result).unwrap_or(Value::Null))
+    }
+
+    fn handle_parse(&self, request: &HttpRequest) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            spec: String,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let schedule = match Schedule::parse(body.spec.trim()) {
+            Ok(schedule) => schedule,
+            Err(error) => return json_error(400, &error.0),
+        };
+        let mut current = SystemTime::now();
+        let mut next = Vec::new();
+        for _ in 0..5 {
+            match schedule.next_after(current) {
+                Some(value) => {
+                    next.push(Self::format_time(value));
+                    current = value;
+                }
+                None => break,
+            }
+        }
+        json_response(json!({"next": next}))
     }
 }
 
@@ -702,8 +1761,17 @@ impl ModuleTrait for Module {
     }
 
     fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
-        self.config_dir = env.config_dir.clone();
-        self.initialized = true;
+        let store = Store::open(&env.config_dir)
+            .map_err(|error| ModuleError(error.to_string()))?
+            .with_history(30);
+        let bytes = store
+            .load_or_empty(ID)
+            .map_err(|error| ModuleError(error.to_string()))?;
+        let config = serde_json::from_slice::<FileConfig>(&bytes).unwrap_or_default();
+        let mut state = Self::lock(&self.state);
+        state.store = Some(store);
+        state.logs = Some(Arc::clone(&env.logs));
+        state.tasks = config.tasks;
         Ok(())
     }
 
@@ -711,14 +1779,87 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Err(ModuleError("runtime cancelled".into()));
         }
-        self.started = true;
-        self.stopped = false;
+        let state = Arc::clone(&self.state);
+        {
+            let mut state = Self::lock(&state);
+            state.cancel.store(false, Ordering::Relaxed);
+            state.started = true;
+            state.stopped = false;
+            let now = SystemTime::now();
+            let tasks = state.tasks.clone();
+            for task in tasks {
+                if task.enable {
+                    if let Ok(schedule) = Schedule::parse(&task.spec) {
+                        if let Some(next) = schedule.next_after(now) {
+                            state.next_runs.insert(task.key.clone(), next);
+                        }
+                    }
+                }
+            }
+        }
+        let cancel = {
+            let state = Self::lock(&state);
+            Arc::clone(&state.cancel)
+        };
+        let scheduler = thread::spawn(move || loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            let now = SystemTime::now();
+            let due = {
+                let mut state = Self::lock(&state);
+                let tasks = state.tasks.clone();
+                let mut due = Vec::new();
+                for task in tasks {
+                    if !task.enable {
+                        continue;
+                    }
+                    let Some(next) = state.next_runs.get(&task.key).copied() else {
+                        continue;
+                    };
+                    if next <= now {
+                        let schedule = Schedule::parse(&task.spec).ok();
+                        let following = schedule.and_then(|value| value.next_after(now));
+                        match following {
+                            Some(value) => {
+                                state.next_runs.insert(task.key.clone(), value);
+                            }
+                            None => {
+                                state.next_runs.remove(&task.key);
+                            }
+                        }
+                        due.push(task.key.clone());
+                    }
+                }
+                due
+            };
+            for key in due {
+                Self::execute_task(&state, key, false);
+            }
+        });
+        let mut state = Self::lock(&self.state);
+        state.scheduler = Some(scheduler);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), ModuleError> {
-        self.started = false;
-        self.stopped = true;
+        let (scheduler, workers) = {
+            let mut state = Self::lock(&self.state);
+            state.cancel.store(true, Ordering::Relaxed);
+            for abort in state.aborts.values() {
+                abort.store(true, Ordering::Relaxed);
+            }
+            state.started = false;
+            state.stopped = true;
+            (state.scheduler.take(), std::mem::take(&mut state.workers))
+        };
+        if let Some(handle) = scheduler {
+            let _ = handle.join();
+        }
+        for handle in workers {
+            let _ = handle.join();
+        }
         Ok(())
     }
 
@@ -739,6 +1880,141 @@ impl ModuleTrait for Module {
             Route::new("POST", "parse"),
         ]
     }
+
+    fn handle(&self, request: &HttpRequest) -> Option<Response> {
+        let path = request.path.strip_prefix("/api/cron")?;
+        let method = request.method.to_ascii_uppercase();
+        match (method.as_str(), path) {
+            ("GET", "/tasks") => Some(self.handle_list()),
+            ("POST", "/tasks") => Some(self.handle_create(request)),
+            ("PUT", "/tasks-order") => Some(self.handle_order(request)),
+            ("PUT", "/tasks-enable") => Some(self.handle_batch_enable(request)),
+            ("POST", "/tasks-delete") => Some(self.handle_batch_delete(request)),
+            ("PUT", "/tasks-group") => Some(self.handle_group(request)),
+            ("POST", "/test") => Some(self.handle_test(request)),
+            ("POST", "/parse") => Some(self.handle_parse(request)),
+            ("POST", path) if path.starts_with("/tasks/") && path.ends_with("/copy") => {
+                let key = request.param("key").unwrap_or_default();
+                Some(self.handle_copy(request, key))
+            }
+            ("POST", path) if path.starts_with("/tasks/") && path.ends_with("/run") => {
+                let key = request.param("key").unwrap_or_default();
+                Some(self.handle_run(key))
+            }
+            ("PUT", path) if path.starts_with("/tasks/") && path.ends_with("/enable") => {
+                let key = request.param("key").unwrap_or_default();
+                Some(self.handle_enable(request, key))
+            }
+            ("PUT", path) if path.starts_with("/tasks/") => {
+                let key = request.param("key").unwrap_or_default();
+                Some(self.handle_update(request, key))
+            }
+            ("DELETE", path) if path.starts_with("/tasks/") => {
+                let key = request.param("key").unwrap_or_default();
+                Some(self.handle_remove(key))
+            }
+            _ => None,
+        }
+    }
+}
+
+struct CommandOutcome {
+    output: String,
+    error: Option<String>,
+    exit_code: i32,
+    timed_out: bool,
+}
+
+enum RenderStyle {
+    Url,
+    Json,
+    Raw,
+}
+
+fn json_response(value: Value) -> Response {
+    Response::json(200, value.to_string())
+}
+
+fn json_error(status: u16, message: impl Into<String>) -> Response {
+    Response::json(status, json!({"error": message.into()}).to_string())
+}
+
+fn parse_body<T: DeserializeOwned>(request: &HttpRequest) -> Result<T, Response> {
+    if request.body.is_empty() {
+        return Err(json_error(400, "请求体不能为空"));
+    }
+    serde_json::from_slice(&request.body).map_err(|error| json_error(400, error.to_string()))
+}
+
+fn hook_vars(order: &[&str], vars: &HashMap<String, String>) -> Vec<HookVar> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for name in order {
+        if let Some(value) = vars.get(*name) {
+            out.push(HookVar {
+                name: (*name).to_string(),
+                value: value.clone(),
+                sample: false,
+            });
+            seen.insert(*name);
+        }
+    }
+    let mut rest = vars
+        .keys()
+        .filter(|key| !seen.contains(key.as_str()))
+        .collect::<Vec<_>>();
+    rest.sort();
+    for name in rest {
+        out.push(HookVar {
+            name: name.clone(),
+            value: vars[name].clone(),
+            sample: false,
+        });
+    }
+    out
+}
+
+fn url_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn json_escape(value: &str) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    text[1..text.len() - 1].to_string()
+}
+
+fn shorten(value: &str, limit: usize) -> String {
+    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars = collapsed.chars().collect::<Vec<_>>();
+    if chars.len() > limit {
+        format!("{}...", chars[..limit].iter().collect::<String>())
+    } else {
+        collapsed
+    }
+}
+
+fn parse_http_response(bytes: &[u8]) -> Result<(u16, String), String> {
+    let split = bytes
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or_else(|| "测速响应无效".to_string())?;
+    let head = String::from_utf8_lossy(&bytes[..split]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = String::from_utf8_lossy(&bytes[split + 4..]).to_string();
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -893,5 +2169,266 @@ mod tests {
         assert!(first_line(&"x".repeat(201)).ends_with('…'));
         assert_eq!(summarize("  abc  ", 10), "abc");
         assert_eq!(summarize("abcdef", 3), "abc...");
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-cron-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn request(method: &str, path: &str, body: Value, params: Vec<(&str, &str)>) -> HttpRequest {
+        let mut request = HttpRequest::new(method, path);
+        request.body = serde_json::to_vec(&body).unwrap();
+        request.params = params
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        request
+    }
+
+    fn body(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    fn wait_history(module: &Module, key: &str) -> Vec<Run> {
+        for _ in 0..60 {
+            let response = module
+                .handle(&request("GET", "/api/cron/tasks", json!({}), Vec::new()))
+                .unwrap();
+            let value = body(&response);
+            let history = value
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|task| task["key"] == key))
+                .and_then(|task| task["history"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !history.is_empty() {
+                return history
+                    .iter()
+                    .map(|item| serde_json::from_value(item.clone()).unwrap())
+                    .collect();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn task_json_uses_go_field_names() {
+        let task = Task {
+            task_type: TYPE_HTTP.into(),
+            retries: 2,
+            retry_interval: 45,
+            mute_fail: true,
+            http: HttpConfig {
+                success_content: vec!["ok".into()],
+                insecure_skip_verify: true,
+                ..HttpConfig::default()
+            },
+            ..Task::default()
+        };
+        let value = serde_json::to_value(&task).unwrap();
+        assert_eq!(value["type"], "http");
+        assert_eq!(value["retryInterval"], 45);
+        assert_eq!(value["muteFail"], true);
+        assert_eq!(value["http"]["successContent"][0], "ok");
+        assert_eq!(value["http"]["insecureSkipVerify"], true);
+        let parsed: Task = serde_json::from_value(json!({
+            "name": "demo",
+            "type": "http",
+            "retryInterval": 7,
+            "http": {"url": "http://127.0.0.1/hook", "enable": true}
+        }))
+        .unwrap();
+        assert_eq!(parsed.task_type, TYPE_HTTP);
+        assert_eq!(parsed.retry_interval, 7);
+        assert!(parsed.http.enable);
+    }
+
+    #[test]
+    fn module_persists_tasks_and_serves_routes() {
+        let dir = temp_dir();
+        let env = Env::new(&dir, Arc::new(LogBuffer::new(200)));
+        let mut module = Module::new();
+        module.init(&env).unwrap();
+        module.start(&Runtime::default()).unwrap();
+
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/cron/tasks",
+                json!({
+                    "name": "nightly",
+                    "spec": "@daily",
+                    "command": "true",
+                    "enable": false
+                }),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let key = body(&response)["key"].as_str().unwrap().to_string();
+        assert!(!key.is_empty());
+
+        let list = module
+            .handle(&request("GET", "/api/cron/tasks", json!({}), Vec::new()))
+            .unwrap();
+        assert_eq!(body(&list).as_array().unwrap().len(), 1);
+        assert_eq!(body(&list)[0]["name"], "nightly");
+
+        let enabled = module
+            .handle(&request(
+                "PUT",
+                "/api/cron/tasks/enable",
+                json!({"enable": true}),
+                vec![("key", &key)],
+            ))
+            .unwrap();
+        assert_eq!(enabled.status, 200);
+        let list = module
+            .handle(&request("GET", "/api/cron/tasks", json!({}), Vec::new()))
+            .unwrap();
+        assert_eq!(body(&list)[0]["enable"], true);
+        assert!(body(&list)[0]["nextRun"].is_string());
+
+        let ordered = module
+            .handle(&request(
+                "PUT",
+                "/api/cron/tasks-order",
+                json!({"keys": [key]}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(ordered.status, 200);
+
+        let parsed = module
+            .handle(&request(
+                "POST",
+                "/api/cron/parse",
+                json!({"spec": "@daily"}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(body(&parsed)["next"].as_array().unwrap().len(), 5);
+
+        let text = std::fs::read_to_string(dir.join("cron.json")).unwrap();
+        let persisted: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(persisted["tasks"][0]["key"], key);
+
+        let deleted = module
+            .handle(&request(
+                "DELETE",
+                "/api/cron/tasks/key",
+                json!({}),
+                vec![("key", &key)],
+            ))
+            .unwrap();
+        assert_eq!(deleted.status, 200);
+        let list = module
+            .handle(&request("GET", "/api/cron/tasks", json!({}), Vec::new()))
+            .unwrap();
+        assert_eq!(body(&list).as_array().unwrap().len(), 0);
+        module.stop().unwrap();
+    }
+
+    #[test]
+    fn manual_run_records_command_history() {
+        let dir = temp_dir();
+        let env = Env::new(&dir, Arc::new(LogBuffer::new(200)));
+        let mut module = Module::new();
+        module.init(&env).unwrap();
+        module.start(&Runtime::default()).unwrap();
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/cron/tasks",
+                json!({
+                    "name": "echo",
+                    "spec": "@daily",
+                    "command": "echo cron-ok",
+                    "enable": false
+                }),
+                Vec::new(),
+            ))
+            .unwrap();
+        let key = body(&response)["key"].as_str().unwrap().to_string();
+        let run = module
+            .handle(&request(
+                "POST",
+                "/api/cron/tasks/key/run",
+                json!({}),
+                vec![("key", &key)],
+            ))
+            .unwrap();
+        assert_eq!(run.status, 200);
+        let history = wait_history(&module, &key);
+        assert_eq!(history.len(), 1);
+        assert!(history[0].ok);
+        assert!(history[0].manual);
+        assert_eq!(history[0].attempts, 1);
+        assert!(history[0].output.contains("cron-ok"));
+        module.stop().unwrap();
+    }
+
+    #[test]
+    fn webhook_task_counts_http_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let dir = temp_dir();
+        let env = Env::new(&dir, Arc::new(LogBuffer::new(200)));
+        let mut module = Module::new();
+        module.init(&env).unwrap();
+        module.start(&Runtime::default()).unwrap();
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/cron/tasks",
+                json!({
+                    "name": "hook",
+                    "spec": "@daily",
+                    "type": "http",
+                    "http": {
+                        "enable": true,
+                        "url": format!("http://127.0.0.1:{port}/hook"),
+                        "method": "GET",
+                        "timeout": 2,
+                        "successContent": ["ok"]
+                    },
+                    "enable": false
+                }),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let key = body(&response)["key"].as_str().unwrap().to_string();
+        let run = module
+            .handle(&request(
+                "POST",
+                "/api/cron/tasks/key/run",
+                json!({}),
+                vec![("key", &key)],
+            ))
+            .unwrap();
+        assert_eq!(run.status, 200);
+        let history = wait_history(&module, &key);
+        assert_eq!(history.len(), 1);
+        assert!(history[0].ok);
+        assert!(history[0].output.contains("HTTP 200"));
+        server.join().unwrap();
+        module.stop().unwrap();
     }
 }
