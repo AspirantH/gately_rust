@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default, Deserialize)]
@@ -2978,6 +2980,25 @@ fn run_compose(
             progress(line);
         }
         if cancel.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                let _ = Command::new("kill")
+                    .arg("-INT")
+                    .arg(pid.to_string())
+                    .status();
+                let deadline = Instant::now() + COMPOSE_STOP_GRACE;
+                while Instant::now() < deadline {
+                    while let Ok(line) = receiver.try_recv() {
+                        last = line.clone();
+                        progress(line);
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+            }
             let _ = child.kill();
             break;
         }
@@ -5262,5 +5283,70 @@ mod tests {
         let _ = fs::remove_dir_all(&cli_dir);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&existing_root);
+    }
+
+    #[cfg(unix)]
+    fn install_signal_compose_cli(dir: &Path) -> ComposeCli {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("docker");
+        let script = "#!/bin/sh\n\
+if [ \"$1\" = compose ] && [ \"$2\" = version ]; then echo 2.30.0; exit 0; fi\n\
+trap 'echo got-int; kill $p 2>/dev/null; exit 130' INT\n\
+echo started\n\
+sleep 5 &\n\
+p=$!\n\
+wait $p\n\
+echo finished\n";
+        fs::write(&program, script).expect("signal cli");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+        ComposeCli {
+            bin: program.to_string_lossy().into_owned(),
+            prefix: vec!["compose".to_string()],
+            version: "2.30.0".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compose_cancel_interrupts_cli() {
+        let cli_dir = temp_dir("compose-signal-cli");
+        fs::create_dir_all(&cli_dir).expect("cli dir");
+        let dir = temp_dir("compose-signal");
+        fs::create_dir_all(&dir).expect("module dir");
+        fs::write(dir.join("compose.yaml"), "services: {}\n").expect("compose file");
+        let (addr, _) = spawn_compose_daemon(compose_containers_json(&dir));
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        set_compose_cli(&module, install_signal_compose_cli(&cli_dir));
+
+        let up = module.handle(&compose_req(
+            "POST",
+            "/api/docker/compose/web/up",
+            &[("project", "web")],
+        ));
+        assert_eq!(up.status, 200);
+        let id = json_body(&up)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        for _ in 0..500 {
+            if task_lines(&json_body(&task_response(&module, &id))).contains("started") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(task_lines(&json_body(&task_response(&module, &id))).contains("started"));
+        let cancel = module.handle(&compose_req(
+            "POST",
+            &format!("/api/docker/tasks/{id}/cancel"),
+            &[("id", &id)],
+        ));
+        assert_eq!(cancel.status, 200);
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_CANCELLED);
+        assert!(task_lines(&task).contains("got-int"));
+        assert!(!task_lines(&task).contains("finished"));
+        let _ = fs::remove_dir_all(&cli_dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
