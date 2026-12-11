@@ -300,6 +300,131 @@ pub mod crypto {
         sha256(&outer)
     }
 
+    const SHA1_H0: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+
+    pub fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut message = data.to_vec();
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        message.push(0x80);
+        while message.len() % 64 != 56 {
+            message.push(0);
+        }
+        message.extend_from_slice(&bit_len.to_be_bytes());
+
+        let mut state = SHA1_H0;
+        for chunk in message.as_chunks::<64>().0 {
+            let mut words = [0u32; 80];
+            for (i, word) in words[..16].iter_mut().enumerate() {
+                *word = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..80 {
+                words[i] =
+                    (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = state;
+            for (i, word) in words.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5a827999),
+                    20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                    _ => (b ^ c ^ d, 0xca62c1d6),
+                };
+                let next = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(*word);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = next;
+            }
+            state[0] = state[0].wrapping_add(a);
+            state[1] = state[1].wrapping_add(b);
+            state[2] = state[2].wrapping_add(c);
+            state[3] = state[3].wrapping_add(d);
+            state[4] = state[4].wrapping_add(e);
+        }
+
+        let mut out = [0u8; 20];
+        for (i, word) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+        let mut key = if key.len() > 64 {
+            sha1(key).to_vec()
+        } else {
+            key.to_vec()
+        };
+        key.resize(64, 0);
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for (i, byte) in key.iter().enumerate() {
+            ipad[i] ^= byte;
+            opad[i] ^= byte;
+        }
+        let mut inner = Vec::with_capacity(64 + data.len());
+        inner.extend_from_slice(&ipad);
+        inner.extend_from_slice(data);
+        let inner_hash = sha1(&inner);
+        let mut outer = Vec::with_capacity(84);
+        outer.extend_from_slice(&opad);
+        outer.extend_from_slice(&inner_hash);
+        sha1(&outer)
+    }
+
+    const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+    pub fn base32_encode(data: &[u8]) -> String {
+        let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+        let mut bits = 0u32;
+        let mut count = 0u32;
+        for byte in data {
+            bits = (bits << 8) | *byte as u32;
+            count += 8;
+            while count >= 5 {
+                count -= 5;
+                out.push(B32[((bits >> count) & 31) as usize] as char);
+            }
+            bits &= (1u32 << count) - 1;
+        }
+        if count > 0 {
+            out.push(B32[((bits << (5 - count)) & 31) as usize] as char);
+        }
+        out
+    }
+
+    pub fn base32_decode(value: &str) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(value.len() * 5 / 8);
+        let mut bits = 0u32;
+        let mut count = 0u32;
+        for byte in value.bytes() {
+            let digit = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'2'..=b'7' => byte - b'2' + 26,
+                _ => return None,
+            } as u32;
+            bits = (bits << 5) | digit;
+            count += 5;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+                bits &= (1u32 << count) - 1;
+            }
+        }
+        (bits == 0).then_some(out)
+    }
+
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     pub fn base64url_encode(data: &[u8]) -> String {
@@ -362,7 +487,10 @@ pub mod crypto {
 
     #[cfg(test)]
     mod tests {
-        use super::{base64url_decode, base64url_encode, hmac_sha256, sha256_hex};
+        use super::{
+            base32_decode, base32_encode, base64url_decode, base64url_encode, hmac_sha1,
+            hmac_sha256, sha1, sha256_hex,
+        };
 
         #[test]
         fn sha256_known_vectors() {
@@ -400,6 +528,38 @@ pub mod crypto {
             }
             assert_eq!(base64url_decode("a"), None);
             assert_eq!(base64url_decode("a+b"), None);
+        }
+
+        #[test]
+        fn sha1_and_hmac_sha1_known_vectors() {
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            assert_eq!(
+                hex(&sha1(b"abc")),
+                "a9993e364706816aba3e25717850c26c9cd0d89d"
+            );
+            assert_eq!(
+                hex(&hmac_sha1(
+                    b"key",
+                    b"The quick brown fox jumps over the lazy dog"
+                )),
+                "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"
+            );
+        }
+
+        #[test]
+        fn base32_round_trip() {
+            for bytes in [
+                b"".as_slice(),
+                b"f".as_slice(),
+                b"fo".as_slice(),
+                b"foo".as_slice(),
+                b"12345678901234567890".as_slice(),
+            ] {
+                let encoded = base32_encode(bytes);
+                assert!(!encoded.contains('='));
+                assert_eq!(base32_decode(&encoded).as_deref(), Some(bytes));
+            }
+            assert_eq!(base32_decode("MZXW6==="), None);
         }
     }
 }

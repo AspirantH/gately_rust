@@ -68,7 +68,8 @@ pub fn is_default_or_weak(password: &str) -> bool {
 use std::collections::HashSet;
 
 use gately_core::crypto::{
-    base64url_decode, base64url_encode, constant_time_eq, hmac_sha256, sha256,
+    base32_decode, base32_encode, base64url_decode, base64url_encode, constant_time_eq, hmac_sha1,
+    hmac_sha256, sha256,
 };
 
 pub const WEAK_TOO_SHORT: &str = "tooShort";
@@ -363,6 +364,93 @@ fn is_common_password(lower: &str) -> bool {
         }
     }
     false
+}
+
+pub const TOTP_PERIOD: i64 = 30;
+pub const TOTP_DIGITS: usize = 6;
+pub const TOTP_SKEW: i64 = 1;
+
+fn normalized_totp_secret(secret: &str) -> String {
+    secret.to_uppercase().replace(' ', "")
+}
+
+/// 生成 160 位随机密钥，编码方式与 Go `base32.StdEncoding.WithPadding(NoPadding)` 一致。
+pub fn new_totp_secret() -> String {
+    base32_encode(&secure_random(20))
+}
+
+pub fn new_session_secret() -> String {
+    base64url_encode(&secure_random(32))
+        .chars()
+        .take(32)
+        .collect()
+}
+
+pub fn valid_totp_secret(secret: &str) -> bool {
+    base32_decode(&normalized_totp_secret(secret)).is_some_and(|key| key.len() >= 10)
+}
+
+pub fn totp_code(secret: &str, step: i64) -> Result<String, AuthError> {
+    let key = base32_decode(&normalized_totp_secret(secret))
+        .ok_or_else(|| AuthError::InvalidInput("invalid TOTP secret".into()))?;
+    let message = (step as u64).to_be_bytes();
+    let sum = hmac_sha1(&key, &message);
+    let offset = (sum[sum.len() - 1] & 0x0f) as usize;
+    let value = u32::from_be_bytes([
+        sum[offset],
+        sum[offset + 1],
+        sum[offset + 2],
+        sum[offset + 3],
+    ]) & 0x7fff_ffff;
+    Ok(format!(
+        "{:0width$}",
+        value % 1_000_000,
+        width = TOTP_DIGITS
+    ))
+}
+
+/// 校验验证码并返回匹配的时间步；允许前后各一个时间窗口。
+pub fn match_totp(secret: &str, code: &str, now_unix: i64) -> Option<i64> {
+    let code = code.trim();
+    if code.len() != TOTP_DIGITS {
+        return None;
+    }
+    let step = now_unix / TOTP_PERIOD;
+    for delta in -TOTP_SKEW..=TOTP_SKEW {
+        let candidate = step + delta;
+        let want = totp_code(secret, candidate).ok()?;
+        if constant_time_eq(want.as_bytes(), code.as_bytes()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn validate_totp(secret: &str, code: &str, now_unix: i64) -> bool {
+    match_totp(secret, code, now_unix).is_some()
+}
+
+fn percent_encode(value: &str, space_as_plus: bool) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            b':' if !space_as_plus => out.push(':'),
+            b' ' if space_as_plus => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+pub fn totp_url(secret: &str, account: &str) -> String {
+    format!(
+        "otpauth://totp/{}?digits=6&issuer=Gately&period=30&secret={}",
+        percent_encode(&format!("Gately:{account}"), false),
+        percent_encode(secret, true)
+    )
 }
 
 pub const COOKIE_NAME: &str = "gately_token";
@@ -744,6 +832,7 @@ pub enum AuthError {
     InvalidCredentials,
     Locked,
     Busy,
+    TotpRequired,
     InvalidInput(String),
     WeakPassword { code: &'static str, message: String },
     Config(String),
@@ -755,6 +844,7 @@ impl std::fmt::Display for AuthError {
             Self::InvalidCredentials => f.write_str("用户名或密码错误"),
             Self::Locked => f.write_str("登录失败次数过多，请稍后再试"),
             Self::Busy => f.write_str("来自陌生地址的登录暂时受限"),
+            Self::TotpRequired => f.write_str("请输入两步验证码"),
             Self::InvalidInput(text)
             | Self::WeakPassword { message: text, .. }
             | Self::Config(text) => f.write_str(text),
@@ -776,7 +866,7 @@ impl From<LoginError> for AuthError {
             LoginError::InvalidCredentials => Self::InvalidCredentials,
             LoginError::Locked => Self::Locked,
             LoginError::Busy => Self::Busy,
-            LoginError::TotpRequired => Self::InvalidInput("请输入两步验证码".into()),
+            LoginError::TotpRequired => Self::TotpRequired,
         }
     }
 }
@@ -848,7 +938,7 @@ pub struct Session {
 type AuthNowFn = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
 type AuthRngFn = std::sync::Arc<dyn Fn(usize) -> Vec<u8> + Send + Sync>;
 
-/// Go `auth.Manager` 的账号/会话部分；TOTP 与 Passkey 运行时留待后续切片。
+/// Go `auth.Manager` 的账号/会话/TOTP 部分；Passkey 运行时留待后续切片。
 pub struct AccountManager {
     store: Store,
     account: Account,
@@ -857,6 +947,7 @@ pub struct AccountManager {
     rng: AuthRngFn,
     password_cost: u32,
     guard: LoginGuard,
+    last_totp_step: i64,
 }
 
 impl AccountManager {
@@ -882,6 +973,7 @@ impl AccountManager {
             rng,
             password_cost: DEFAULT_BCRYPT_COST,
             guard: LoginGuard::with_clock(move || guard_clock()),
+            last_totp_step: 0,
             account,
         };
         manager.rebuild_revoked();
@@ -952,6 +1044,16 @@ impl AccountManager {
         username: &str,
         password: &str,
     ) -> Result<Session, AuthError> {
+        self.login_with_code(ip, username, password, None)
+    }
+
+    pub fn login_with_code(
+        &mut self,
+        ip: &str,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<Session, AuthError> {
         self.guard.reserve(ip)?;
         let (hash, role, user_found) = self.credentials(username);
         let password_ok = bcrypt::verify(password, &hash).unwrap_or(false);
@@ -963,6 +1065,18 @@ impl AccountManager {
             // 附加账号登录不计成功，避免用只读登录穿插猜测管理员密码来清零失败计数。
             self.guard.cancel(ip);
             return Ok(self.issue(username, &role, &hash));
+        }
+
+        let totp_secret = self.account.totp_secret.clone();
+        if !totp_secret.is_empty() {
+            let Some(code) = code.filter(|value| !value.is_empty()) else {
+                self.guard.cancel(ip);
+                return Err(AuthError::TotpRequired);
+            };
+            if !self.consume_totp(&totp_secret, code) {
+                self.guard.release(ip, false);
+                return Err(AuthError::InvalidInput("两步验证码错误".into()));
+            }
         }
 
         let weak = check_password_strength(&self.account.username, password).is_err();
@@ -1074,6 +1188,48 @@ impl AccountManager {
             return Ok(());
         }
         self.account.token_ttl_hours = hours;
+        self.save()
+    }
+
+    pub fn totp_enabled(&self) -> bool {
+        !self.account.totp_secret.is_empty()
+    }
+
+    pub fn totp_url(&self, account: &str) -> String {
+        totp_url(&self.account.totp_secret, account)
+    }
+
+    fn consume_totp(&mut self, secret: &str, code: &str) -> bool {
+        let Some(step) = match_totp(secret, code, (self.now)()) else {
+            return false;
+        };
+        if step <= self.last_totp_step {
+            return false;
+        }
+        self.last_totp_step = step;
+        true
+    }
+
+    fn verify_account_password(&mut self, password: &str) -> Result<(), AuthError> {
+        self.guard.reserve_account()?;
+        let ok = bcrypt::verify(password, &self.account.password_hash).unwrap_or(false);
+        self.guard.release_account(ok);
+        if ok {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidInput("原密码错误".into()))
+        }
+    }
+
+    /// 启用或关闭两步验证；关闭时必须提供当前验证码，成功后旧会话全部失效。
+    pub fn set_totp(&mut self, password: &str, code: &str, secret: &str) -> Result<(), AuthError> {
+        self.verify_account_password(password)?;
+        let current = self.account.totp_secret.clone();
+        if secret.is_empty() && !current.is_empty() && !self.consume_totp(&current, code) {
+            return Err(AuthError::InvalidInput("两步验证码错误".into()));
+        }
+        self.account.totp_secret = secret.to_owned();
+        self.account.session_secret = self.random_string(32);
         self.save()
     }
 
@@ -2024,6 +2180,93 @@ mod account_manager_tests {
         assert_eq!(
             manager.set_user_password("viewer", "OceanWave73!"),
             Err(AuthError::InvalidInput("账号不存在".into()))
+        );
+    }
+
+    #[test]
+    fn totp_matches_rfc_vectors() {
+        let secret = base32_encode(b"12345678901234567890");
+        assert!(valid_totp_secret(&secret));
+        for (unix, want) in [
+            (59, "287082"),
+            (1_111_111_109, "081804"),
+            (1_111_111_111, "050471"),
+            (1_234_567_890, "005924"),
+            (2_000_000_000, "279037"),
+        ] {
+            assert_eq!(totp_code(&secret, unix / TOTP_PERIOD).unwrap(), want);
+            assert!(validate_totp(&secret, want, unix));
+        }
+        assert!(!validate_totp(&secret, "000000", 59));
+        assert!(totp_url(&secret, "admin").starts_with("otpauth://totp/Gately:admin?"));
+        assert_eq!(base32_decode("MZXW6==="), None);
+    }
+
+    #[test]
+    fn totp_login_requires_code_and_prevents_replay() {
+        let clock = clock_at(1000);
+        let mut manager = manager_at(temp_store(), Arc::clone(&clock));
+        manager.ensure_initialized(None).unwrap();
+        let secret = new_totp_secret();
+        assert!(manager.set_totp(DEFAULT_PASSWORD, "", &secret).is_ok());
+        assert!(manager.totp_enabled());
+        assert!(manager.totp_url("admin").contains("secret="));
+        assert_eq!(
+            manager.login_with_code("1.2.3.4", "admin", DEFAULT_PASSWORD, None),
+            Err(AuthError::TotpRequired)
+        );
+
+        let code = totp_code(&secret, 1000 / TOTP_PERIOD).unwrap();
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        assert!(manager
+            .login_with_code("1.2.3.4", "admin", DEFAULT_PASSWORD, Some(wrong))
+            .is_err());
+        let session = manager
+            .login_with_code("1.2.3.4", "admin", DEFAULT_PASSWORD, Some(&code))
+            .unwrap();
+        assert_eq!(
+            manager
+                .identify(&session.token)
+                .map(|identity| identity.role),
+            Some(Role::Admin)
+        );
+        assert!(manager
+            .login_with_code("5.6.7.8", "admin", DEFAULT_PASSWORD, Some(&code))
+            .is_err());
+
+        assert!(manager.set_totp(DEFAULT_PASSWORD, "", "").is_err());
+        clock.store(1030, Ordering::Relaxed);
+        let next = totp_code(&secret, 1030 / TOTP_PERIOD).unwrap();
+        manager.set_totp(DEFAULT_PASSWORD, &next, "").unwrap();
+        assert!(!manager.totp_enabled());
+        assert!(manager.identify(&session.token).is_none());
+        assert!(manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).is_ok());
+    }
+
+    #[test]
+    fn codeless_totp_attempt_keeps_admin_failures() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        manager
+            .set_totp(DEFAULT_PASSWORD, "", &new_totp_secret())
+            .unwrap();
+        for _ in 0..(MAX_FAILURES - 1) {
+            assert_eq!(
+                manager.login("9.9.9.9", "admin", "wrong-password"),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+        assert_eq!(
+            manager.login_with_code("9.9.9.9", "admin", DEFAULT_PASSWORD, None),
+            Err(AuthError::TotpRequired)
+        );
+        assert_eq!(
+            manager.login("9.9.9.9", "admin", "wrong-password"),
+            Err(AuthError::InvalidCredentials)
+        );
+        assert_eq!(
+            manager.login("9.9.9.9", "admin", "wrong-password"),
+            Err(AuthError::Locked)
         );
     }
 }
