@@ -249,6 +249,7 @@ impl AppHandler {
                 return Ok(request.clone().with_identity(Identity {
                     user,
                     role: String::new(),
+                    scopes: token.scopes.clone(),
                 }));
             }
         }
@@ -269,6 +270,11 @@ impl AppHandler {
         let authenticated = request.clone().with_identity(Identity {
             user: identity.user,
             role: role.to_owned(),
+            scopes: if role == ROLE_ADMIN {
+                vec!["*".to_string()]
+            } else {
+                Vec::new()
+            },
         });
         if role == ROLE_READONLY && !readonly_allowed(&authenticated) {
             return Err(json_error(403, "只读账号不能执行此操作"));
@@ -1245,6 +1251,7 @@ impl AppHandler {
         let identity = request.identity.clone().unwrap_or(Identity {
             user: "admin".into(),
             role: ROLE_ADMIN.into(),
+            scopes: vec!["*".to_string()],
         });
         let issue = if identity.role == ROLE_ADMIN {
             self.account_snapshot().password_issue

@@ -18,6 +18,9 @@ struct State {
     settings: Settings,
     tasks: BTreeMap<String, Task>,
     sequence: u64,
+    updates: BTreeMap<String, UpdateInfo>,
+    busy: BTreeSet<String>,
+    compose_cache: Option<(bool, String, SystemTime)>,
     client: Option<Client>,
     initialized: bool,
     started: bool,
@@ -85,12 +88,12 @@ impl Module {
             ("POST", p) if p.starts_with("/tasks/") && p.ends_with("/cancel") => {
                 self.cancel_task(request)
             }
-            ("GET", "/containers") => self.daemon_json("/containers/json?all=1"),
-            ("GET", "/images") => self.daemon_json("/images/json"),
-            ("GET", "/networks") => self.daemon_json("/networks"),
-            ("GET", "/volumes") => self.daemon_json("/volumes"),
-            ("GET", "/info") => self.daemon_json("/info"),
-            ("GET", "/disk-usage") => self.daemon_json("/system/df"),
+            ("GET", "/containers") => self.container_list(),
+            ("GET", "/images") => self.image_list(),
+            ("GET", "/networks") => self.network_list(),
+            ("GET", "/volumes") => self.volume_list(),
+            ("GET", "/info") => self.info(),
+            ("GET", "/disk-usage") => self.disk_usage(),
             ("POST", "/prune") => self.prune(request),
             ("POST", "/images/search") => self.search_images(request),
             ("POST", "/networks") => self.create_network(request),
@@ -128,24 +131,21 @@ impl Module {
             ("DELETE", p) if p.starts_with("/volumes/") && p.split('/').count() == 3 => {
                 self.delete_volume(request)
             }
-            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/logs") => {
-                self.daemon_logs(request)
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/secrets") => {
+                self.container_secrets(request)
             }
-            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/stats") => self
-                .daemon_json(&format!(
-                    "/containers/{}/stats?stream=false",
-                    request.param("id").unwrap_or_default()
-                )),
-            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/processes") => self
-                .daemon_json(&format!(
-                    "/containers/{}/top?ps_args=aux",
-                    request.param("id").unwrap_or_default()
-                )),
-            ("GET", p) if p.starts_with("/containers/") && p.split('/').count() == 3 => self
-                .daemon_json(&format!(
-                    "/containers/{}/json",
-                    request.param("id").unwrap_or_default()
-                )),
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/logs") => {
+                self.container_logs(request)
+            }
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/stats") => {
+                self.container_stats(request)
+            }
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/processes") => {
+                self.container_processes(request)
+            }
+            ("GET", p) if p.starts_with("/containers/") && p.split('/').count() == 3 => {
+                self.container_detail(request)
+            }
             _ => Ok(not_implemented()),
         };
         result.unwrap_or_else(|response| response)
@@ -214,10 +214,6 @@ impl Module {
         json_response(json!({"ok": true}))
     }
 
-    fn daemon_json(&self, path: &str) -> Result<Response, Response> {
-        Ok(json_response(self.daemon_value("GET", path, None)?))
-    }
-
     fn daemon_value(
         &self,
         method: &str,
@@ -241,11 +237,218 @@ impl Module {
             .map_err(api_error_response)
     }
 
-    fn daemon_logs(&self, request: &HttpRequest) -> Result<Response, Response> {
+    fn container_list(&self) -> Result<Response, Response> {
+        let list = self.daemon_value("GET", "/containers/json?all=1", None)?;
+        let mut started = BTreeMap::new();
+        for item in array_items(Some(&list)) {
+            let id = item.get("Id").and_then(Value::as_str).unwrap_or_default();
+            let state = item
+                .get("State")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if id.is_empty() || !matches!(state, "running" | "paused" | "restarting") {
+                continue;
+            }
+            if let Ok(info) =
+                self.daemon_value("GET", &format!("/containers/{}/json", esc_path(id)), None)
+            {
+                let value = info
+                    .get("State")
+                    .and_then(|state| state.get("StartedAt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                started.insert(id.to_string(), clean_time(value));
+            }
+        }
+        let (busy, updates) = {
+            let state = Self::lock(&self.state);
+            (state.busy.clone(), state.updates.clone())
+        };
+        let self_prefixes = detect_self_prefixes();
+        Ok(json_response(Value::Array(build_container_views(
+            &list,
+            &started,
+            &busy,
+            &self_prefixes,
+            &updates,
+        ))))
+    }
+
+    fn image_list(&self) -> Result<Response, Response> {
+        let images = self.daemon_value("GET", "/images/json", None)?;
+        let containers = self.daemon_value("GET", "/containers/json?all=1", None)?;
+        Ok(json_response(Value::Array(build_image_views(
+            &images,
+            &containers,
+        ))))
+    }
+
+    fn network_list(&self) -> Result<Response, Response> {
+        let networks = self.daemon_value("GET", "/networks", None)?;
+        let containers = self.daemon_value("GET", "/containers/json?all=1", None)?;
+        Ok(json_response(Value::Array(build_network_views(
+            &networks,
+            &containers,
+        ))))
+    }
+
+    fn volume_list(&self) -> Result<Response, Response> {
+        let volumes = self.daemon_value("GET", "/volumes", None)?;
+        let containers = self.daemon_value("GET", "/containers/json?all=1", None)?;
+        let usage = self
+            .daemon_value("GET", "/system/df", None)
+            .map(|value| parse_volume_usage(&value))
+            .unwrap_or_default();
+        Ok(json_response(Value::Array(build_volume_views(
+            &volumes,
+            &usage,
+            &containers,
+        ))))
+    }
+
+    fn info(&self) -> Result<Response, Response> {
+        let info = self.daemon_value("GET", "/info", None)?;
+        let version = self
+            .daemon_value("GET", "/version", None)
+            .unwrap_or(Value::Null);
+        Ok(json_response(build_info_view(
+            &info,
+            &version,
+            self.compose_cli(),
+        )))
+    }
+
+    fn disk_usage(&self) -> Result<Response, Response> {
+        let value = self.daemon_value("GET", "/system/df", None)?;
+        let usage = disk_usage_from(&parse_disk_usage_input(&value));
+        let disk = self.docker_root_disk();
+        Ok(json_response(disk_usage_view(&usage, disk.as_ref())))
+    }
+
+    fn docker_root_disk(&self) -> Option<Value> {
+        let host = {
+            let state = Self::lock(&self.state);
+            normalize_docker_host(&state.settings.host).ok()?
+        };
+        if !host.starts_with("unix://") {
+            return None;
+        }
+        let info = self.daemon_value("GET", "/info", None).ok()?;
+        let root = info.get("DockerRootDir")?.as_str()?;
+        let path = std::path::Path::new(root);
+        if !path.is_absolute() || !path.is_dir() {
+            return None;
+        }
+        local_disk_value(root)
+    }
+
+    fn compose_cli(&self) -> (bool, String) {
+        {
+            let state = Self::lock(&self.state);
+            if let Some((ok, version, at)) = &state.compose_cache {
+                if at.elapsed().unwrap_or(std::time::Duration::from_secs(60))
+                    < std::time::Duration::from_secs(60)
+                {
+                    return (*ok, version.clone());
+                }
+            }
+        }
+        let result = probe_compose_cli();
+        let mut state = Self::lock(&self.state);
+        state.compose_cache = Some((result.0, result.1.clone(), SystemTime::now()));
+        result
+    }
+
+    fn load_container_detail(&self, id: &str) -> Result<Value, Response> {
+        let info = self.daemon_value("GET", &format!("/containers/{}/json", esc_path(id)), None)?;
+        let image_id = field_string(&info, "Image");
+        let defaults = if image_id.is_empty() {
+            ImageDefaults::default()
+        } else {
+            self.daemon_value(
+                "GET",
+                &format!("/images/{}/json", esc_path(&image_id)),
+                None,
+            )
+            .map(|value| image_defaults_from_inspect(&value))
+            .unwrap_or_default()
+        };
+        let full = field_string(&info, "Id");
+        let status = if full.is_empty() {
+            String::new()
+        } else {
+            let filter = json!({"id": [full]}).to_string();
+            self.daemon_value(
+                "GET",
+                &format!("/containers/json?all=1&filters={}", query_escape(&filter)),
+                None,
+            )
+            .ok()
+            .and_then(|value| {
+                value
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .map(|item| field_string(item, "Status"))
+            })
+            .unwrap_or_default()
+        };
+        Ok(container_detail_from_inspect(&info, &defaults, &status))
+    }
+
+    fn container_detail(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let mut detail = self.load_container_detail(request.param("id").unwrap_or_default())?;
+        if !can_view_secrets(request) {
+            mask_detail_view(&mut detail);
+        }
+        Ok(json_response(detail))
+    }
+
+    fn container_secrets(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let detail = self.load_container_detail(request.param("id").unwrap_or_default())?;
+        Ok(json_response(container_secrets_view(&detail)))
+    }
+
+    fn container_logs(&self, request: &HttpRequest) -> Result<Response, Response> {
         let id = request.param("id").unwrap_or_default();
-        let path = format!("/containers/{id}/logs?stdout=1&stderr=1&tail=100");
+        let mut tail = query_value(request, "tail")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(300);
+        if tail <= 0 || tail > 5000 {
+            tail = 300;
+        }
+        let timestamps = !matches!(
+            query_value(request, "timestamps")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no"
+        );
+        let path = format!(
+            "/containers/{id}/logs?stdout=1&stderr=1&tail={tail}&timestamps={}",
+            if timestamps { 1 } else { 0 }
+        );
         let body = self.daemon_request("GET", &path, None)?;
-        Ok(Response::text(200, demux(&body)))
+        Ok(json_response(json!({"logs": demux(&body)})))
+    }
+
+    fn container_stats(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let value = self.daemon_value(
+            "GET",
+            &format!("/containers/{}/stats?stream=false", esc_path(id)),
+            None,
+        )?;
+        let stats = compute_stats(&parse_raw_stats(&value));
+        Ok(json_response(stats_view_value(&stats)))
+    }
+
+    fn container_processes(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let value = self.daemon_value("GET", &format!("/containers/{}/top", esc_path(id)), None)?;
+        Ok(json_response(parse_process_view(
+            &value,
+            !can_view_secrets(request),
+        )))
     }
 
     fn daemon_ok(&self, method: &str, path: &str) -> Result<Response, Response> {
@@ -469,38 +672,14 @@ impl Module {
         let id = request.param("id").unwrap_or_default();
         let image = esc_path(id);
         let inspect = self.daemon_value("GET", &format!("/images/{image}/json"), None)?;
-        let history = self.daemon_value("GET", &format!("/images/{image}/history"), None)?;
-        let config = inspect.get("Config");
-        let layers: Vec<Value> = history
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| {
-                json!({
-                    "createdBy": item.get("CreatedBy").and_then(Value::as_str).unwrap_or_default(),
-                    "size": item.get("Size").and_then(Value::as_i64).unwrap_or(0),
-                    "created": item.get("Created").and_then(Value::as_str).unwrap_or_default(),
-                })
-            })
-            .collect();
-        Ok(json_response(json!({
-            "id": inspect.get("Id").and_then(Value::as_str).unwrap_or_default(),
-            "tags": inspect.get("RepoTags").cloned().unwrap_or(Value::Null),
-            "size": inspect.get("Size").and_then(Value::as_i64).unwrap_or(0),
-            "created": inspect.get("Created").and_then(Value::as_str).unwrap_or_default(),
-            "os": inspect.get("Os").and_then(Value::as_str).unwrap_or_default(),
-            "arch": inspect.get("Architecture").and_then(Value::as_str).unwrap_or_default(),
-            "author": inspect.get("Author").and_then(Value::as_str).unwrap_or_default(),
-            "cmd": config.and_then(|value| value.get("Cmd")).cloned().unwrap_or(Value::Null),
-            "entrypoint": config.and_then(|value| value.get("Entrypoint")).cloned().unwrap_or(Value::Null),
-            "env": config.and_then(|value| value.get("Env")).cloned().unwrap_or(Value::Null),
-            "exposedPorts": config.and_then(|value| value.get("ExposedPorts")).cloned().unwrap_or(Value::Null),
-            "workdir": config.and_then(|value| value.get("WorkingDir")).and_then(Value::as_str).unwrap_or_default(),
-            "user": config.and_then(|value| value.get("User")).and_then(Value::as_str).unwrap_or_default(),
-            "labels": config.and_then(|value| value.get("Labels")).cloned().unwrap_or(Value::Null),
-            "layers": layers,
-        })))
+        let history = self
+            .daemon_value("GET", &format!("/images/{image}/history"), None)
+            .unwrap_or(Value::Null);
+        let mut view = build_image_detail(&inspect, &history);
+        if !can_view_secrets(request) {
+            mask_image_view(&mut view);
+        }
+        Ok(json_response(view))
     }
 
     fn tag_image(&self, request: &HttpRequest) -> Result<Response, Response> {
@@ -535,6 +714,84 @@ fn api_error_response(error: ApiError) -> Response {
         Some(status @ (400 | 404 | 409)) => json_error(status, &error.message),
         _ => json_error(502, &error.message),
     }
+}
+
+fn can_view_secrets(request: &HttpRequest) -> bool {
+    match &request.identity {
+        Some(identity) => {
+            identity.role == ROLE_ADMIN
+                || identity
+                    .scopes
+                    .iter()
+                    .any(|scope| matches!(scope.as_str(), "*" | "*:write" | "docker:write"))
+        }
+        None => false,
+    }
+}
+
+fn detect_self_prefixes() -> BTreeSet<String> {
+    let mut prefixes = BTreeSet::new();
+    for path in ["/proc/self/mountinfo", "/proc/self/cgroup"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(id) = extract_container_id(&text) {
+                prefixes.insert(id);
+                return prefixes;
+            }
+        }
+    }
+    if std::path::Path::new("/.dockerenv").exists() {
+        let host = std::env::var("HOSTNAME").unwrap_or_default();
+        if host.len() >= 12 {
+            prefixes.insert(host);
+        }
+    }
+    prefixes
+}
+
+fn probe_compose_cli() -> (bool, String) {
+    let candidates = [
+        ("docker", &["compose", "version", "--short"][..]),
+        ("docker-compose", &["version", "--short"][..]),
+    ];
+    for (program, args) in candidates {
+        if let Ok(output) = std::process::Command::new(program).args(args).output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if !text.trim().is_empty() {
+                    return (true, compose_version_from_output(&text));
+                }
+            }
+        }
+    }
+    (false, String::new())
+}
+
+#[cfg(unix)]
+fn local_disk_value(path: &str) -> Option<Value> {
+    let output = std::process::Command::new("df")
+        .arg("-PB1")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let columns: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let total: u64 = columns.get(1)?.parse().ok()?;
+    let used: u64 = columns.get(2)?.parse().ok()?;
+    let free: u64 = columns.get(3)?.parse().ok()?;
+    Some(json!({
+        "path": path,
+        "total": total,
+        "used": used,
+        "free": free,
+    }))
+}
+
+#[cfg(not(unix))]
+fn local_disk_value(_path: &str) -> Option<Value> {
+    None
 }
 
 fn query_value(request: &HttpRequest, name: &str) -> Option<String> {
@@ -931,7 +1188,7 @@ mod tests {
 
         let response = module.handle(&HttpRequest::new("GET", "/api/docker/containers"));
         assert_eq!(response.status, 200);
-        assert_eq!(json_body(&response)[0]["Id"], "c1");
+        assert_eq!(json_body(&response)[0]["id"], "c1");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1026,9 +1283,120 @@ mod tests {
     fn unimplemented_container_subroutes_are_not_proxied() {
         let dir = temp_dir("subroute");
         let module = module(&dir);
-        let mut request = HttpRequest::new("GET", "/api/docker/containers/c1/secrets");
+        let mut request = HttpRequest::new("GET", "/api/docker/containers/c1/files/read");
         request.params.push(("id".to_string(), "c1".to_string()));
         assert_eq!(module.handle(&request).status, 501);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_views_mask_secrets_and_preserve_go_shapes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else { continue };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&raw);
+                let body = if request.contains("/version ") {
+                    r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#
+                } else if request.contains("/containers/cccccccccccc1/json ") {
+                    r#"{"Id":"cccccccccccc1","Name":"/web","Image":"sha256:img1","Created":"2026-01-02T03:04:05Z","Path":"/entry.sh","Args":["--password=s3cret"],"State":{"Status":"running","StartedAt":"2026-01-02T03:04:05Z","Running":true,"Health":{"Status":"healthy"}},"Config":{"Image":"nginx","Env":["TOKEN=secret","FLAG"],"Cmd":["sh","-c","secret"],"Entrypoint":["/entry.sh"],"Labels":{"com.docker.compose.project":"demo","com.docker.compose.service":"web"}},"HostConfig":{"NetworkMode":"bridge"},"Mounts":[],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2","Gateway":"172.17.0.1","MacAddress":"02:42:ac:11:00:02","Aliases":[]}}}}"#
+                } else if request.contains("/images/sha256:img1/json ") {
+                    r#"{"Config":{}}"#
+                } else if request.contains("/containers/json?all=1&filters=") {
+                    r#"[{"Status":"Up 2 hours"}]"#
+                } else if request.contains("/containers/c1/logs?") {
+                    "tty log"
+                } else if request.contains("/containers/c1/stats?") {
+                    r#"{"cpu_stats":{"cpu_usage":{"total_usage":12,"percpu_usage":[1,2]},"system_cpu_usage":22,"online_cpus":2},"precpu_stats":{"cpu_usage":{"total_usage":2},"system_cpu_usage":2},"memory_stats":{"usage":100,"limit":200,"stats":{"inactive_file":20}},"pids_stats":{"current":3}}"#
+                } else if request.contains("/containers/c1/top ") {
+                    r#"{"Titles":["PID","CMD"],"Processes":[["1","postgres --password=s3cret"]]}"#
+                } else {
+                    "{}"
+                };
+                let _ = stream.write_all(http_response(body).as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("views");
+        let module = module(&dir);
+        let mut settings = HttpRequest::new("PUT", "/api/docker/settings");
+        settings.body = format!(r#"{{"host":"tcp://{addr}"}}"#).into_bytes();
+        assert_eq!(module.handle(&settings).status, 200);
+
+        let mut detail_request = HttpRequest::new("GET", "/api/docker/containers/{id}");
+        detail_request
+            .params
+            .push(("id".into(), "cccccccccccc1".into()));
+        detail_request = detail_request.with_identity(gately_module::Identity {
+            user: "readonly".into(),
+            role: "readonly".into(),
+            scopes: Vec::new(),
+        });
+        let detail = module.handle(&detail_request);
+        assert_eq!(
+            detail.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&detail.body)
+        );
+        let detail = json_body(&detail);
+        assert_eq!(detail["env"][0], "TOKEN=********");
+        assert_eq!(detail["command"], "********");
+        assert_eq!(detail["entrypoint"], "********");
+        assert_eq!(detail["args"][0], "********");
+        assert_eq!(detail["path"], "/entry.sh");
+        assert_eq!(detail["status"], "Up 2 hours");
+        assert_eq!(detail["healthStatus"], "healthy");
+        assert_eq!(detail["composeProject"], "demo");
+
+        let mut admin_request = HttpRequest::new("GET", "/api/docker/containers/{id}");
+        admin_request
+            .params
+            .push(("id".into(), "cccccccccccc1".into()));
+        admin_request = admin_request.with_identity(gately_module::Identity {
+            user: "admin".into(),
+            role: ROLE_ADMIN.into(),
+            scopes: vec!["*".into()],
+        });
+        let admin_detail = json_body(&module.handle(&admin_request));
+        assert_eq!(admin_detail["env"][0], "TOKEN=secret");
+        assert_eq!(admin_detail["command"], "sh -c secret");
+
+        let mut secrets_request = HttpRequest::new("GET", "/api/docker/containers/{id}/secrets");
+        secrets_request
+            .params
+            .push(("id".into(), "cccccccccccc1".into()));
+        let secrets = json_body(&module.handle(&secrets_request));
+        assert_eq!(secrets["env"][0], "TOKEN=secret");
+        assert_eq!(secrets["command"], "sh -c secret");
+
+        let mut logs = HttpRequest::new("GET", "/api/docker/containers/{id}/logs");
+        logs.params.push(("id".into(), "c1".into()));
+        logs.query = "tail=5&timestamps=0".into();
+        assert_eq!(json_body(&module.handle(&logs))["logs"], "tty log");
+
+        let mut stats = HttpRequest::new("GET", "/api/docker/containers/{id}/stats");
+        stats.params.push(("id".into(), "c1".into()));
+        let stats = json_body(&module.handle(&stats));
+        assert_eq!(stats["cpuPercent"], 100.0);
+        assert_eq!(stats["memUsage"], 80);
+
+        let mut processes = HttpRequest::new("GET", "/api/docker/containers/{id}/processes");
+        processes.params.push(("id".into(), "c1".into()));
+        let processes = json_body(&module.handle(&processes));
+        assert_eq!(processes["titles"][1], "CMD");
+        assert_eq!(processes["processes"][0][1], "postgres ********");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

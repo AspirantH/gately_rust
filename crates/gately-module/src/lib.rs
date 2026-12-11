@@ -70,11 +70,13 @@ impl Route {
     }
 }
 
-/// 认证中间件写入的当前请求身份；API 令牌认证时角色为空。
+/// 认证中间件写入的当前请求身份；API 令牌认证时角色为空、scope 列表非空。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub user: String,
     pub role: String,
+    /// 当前身份拥有的 scope；管理员使用 `"*"`，只读账号为空。
+    pub scopes: Vec<String>,
 }
 
 /// 与 HTTP 框架无关的普通请求，供模块处理函数与传输层共用。

@@ -7,11 +7,11 @@
 
 use gately_module::Route;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod client;
 pub use client::Client;
@@ -21,6 +21,7 @@ pub use runtime::Module;
 
 pub const ID: &str = "docker";
 pub const TITLE: &str = "Docker";
+pub const ROLE_ADMIN: &str = "admin";
 
 pub const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
 pub const DEFAULT_API_VERSION: &str = "1.41";
@@ -1581,6 +1582,8 @@ pub struct DfBuildCache {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiskUsageInput {
+    /// `/system/df` 顶层 `LayersSize`：去掉镜像间共享层后的总大小。
+    pub layers_size: i64,
     pub images: Vec<DfImage>,
     pub containers: Vec<DfContainer>,
     pub volumes: Vec<DfVolume>,
@@ -1593,12 +1596,11 @@ pub fn disk_usage_from(input: &DiskUsageInput) -> DiskUsage {
         ..UsageItem::default()
     };
     let image_size: i64 = input.images.iter().map(|image| pos(image.size)).sum();
-    images.size = input
-        .images
-        .iter()
-        .find(|image| image.layers_size > 0)
-        .map(|image| image.layers_size)
-        .unwrap_or(image_size);
+    images.size = if input.layers_size > 0 {
+        input.layers_size
+    } else {
+        image_size
+    };
     images.reclaimable = input
         .images
         .iter()
@@ -1710,6 +1712,1176 @@ pub fn parse_prune_result(value: &Value) -> (i64, i64) {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     (deleted, space)
+}
+
+// ---- Engine 原始 JSON → Gately 视图投影 ----
+
+fn field_string(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn map_string(value: &Map<String, Value>, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn field_i64(value: &Value, key: &str) -> i64 {
+    value.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn field_bool(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn array_items(value: Option<&Value>) -> &[Value] {
+    value
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn object_items(value: Option<&Value>) -> Vec<(&String, &Value)> {
+    value
+        .and_then(Value::as_object)
+        .map(|object| object.iter().collect())
+        .unwrap_or_default()
+}
+
+fn field_strings(value: Option<&Value>) -> Vec<String> {
+    array_items(value)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn field_string_map(value: Option<&Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, item)| item.as_str().map(|text| (key.clone(), text.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn field_i64_map(value: Option<&Value>) -> BTreeMap<String, i64> {
+    value
+        .and_then(Value::as_object)
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, item)| {
+                    item.as_i64()
+                        .or_else(|| item.as_str().and_then(|text| text.parse().ok()))
+                        .map(|number| (key.clone(), number))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn strings_value(values: Vec<String>) -> Value {
+    Value::Array(values.into_iter().map(Value::String).collect())
+}
+
+fn string_map_value(values: BTreeMap<String, String>) -> Value {
+    Value::Object(
+        values
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect(),
+    )
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = year - if month <= 2 { 1 } else { 0 };
+    let era = if shifted >= 0 {
+        shifted / 400
+    } else {
+        (shifted - 399) / 400
+    };
+    let year_of_era = shifted - era * 400;
+    let month_index = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted / 146_097
+    } else {
+        (shifted - 146_096) / 146_097
+    };
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = month_index + if month_index < 10 { 3 } else { -9 };
+    (year + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+pub fn system_time_rfc3339(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = duration.as_secs() as i64;
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let mut text = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        day_seconds / 3_600,
+        (day_seconds % 3_600) / 60,
+        day_seconds % 60
+    );
+    let nanos = duration.subsec_nanos();
+    if nanos > 0 {
+        let fraction = format!("{nanos:09}").trim_end_matches('0').to_string();
+        text.push('.');
+        text.push_str(&fraction);
+    }
+    text.push('Z');
+    text
+}
+
+fn digits(bytes: &[u8], start: usize, len: usize) -> Option<i64> {
+    let slice = bytes.get(start..start + len)?;
+    if !slice.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let text = std::str::from_utf8(slice).ok()?;
+    text.parse().ok()
+}
+
+/// Go `time.Parse(time.RFC3339Nano, ...).Unix()` 的秒级等价物，失败时为 0。
+pub fn rfc3339_unix(value: &str) -> i64 {
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 {
+        return 0;
+    }
+    let Some(year) = digits(bytes, 0, 4) else {
+        return 0;
+    };
+    let Some(month) = digits(bytes, 5, 2) else {
+        return 0;
+    };
+    let Some(day) = digits(bytes, 8, 2) else {
+        return 0;
+    };
+    let Some(hour) = digits(bytes, 11, 2) else {
+        return 0;
+    };
+    let Some(minute) = digits(bytes, 14, 2) else {
+        return 0;
+    };
+    let Some(second) = digits(bytes, 17, 2) else {
+        return 0;
+    };
+    let mut seconds =
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    if bytes.len() >= 25 && matches!(bytes[19], b'+' | b'-') {
+        if let (Some(offset_hour), Some(offset_minute)) =
+            (digits(bytes, 20, 2), digits(bytes, 23, 2))
+        {
+            let offset = offset_hour * 3_600 + offset_minute * 60;
+            if bytes[19] == b'-' {
+                seconds += offset;
+            } else {
+                seconds -= offset;
+            }
+        }
+    }
+    seconds
+}
+
+pub fn compose_version_from_output(output: &str) -> String {
+    let mut version = output.trim().strip_prefix('v').unwrap_or(output.trim());
+    if let Some(index) = version.find('\n') {
+        version = version[..index].trim();
+    }
+    version.to_string()
+}
+
+/// 从 mountinfo/cgroup 文本中提取 64 位十六进制容器 ID。
+pub fn extract_container_id(text: &str) -> Option<String> {
+    let patterns = ["/containers/", "/docker/", "docker-"];
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        let Some(pattern) = patterns
+            .iter()
+            .find(|pattern| text[index..].starts_with(**pattern))
+        else {
+            continue;
+        };
+        let start = index + pattern.len();
+        let end = start + 64;
+        let Some(id) = bytes.get(start..end) else {
+            continue;
+        };
+        if id.iter().all(u8::is_ascii_hexdigit)
+            && (end == bytes.len() || !bytes[end].is_ascii_hexdigit())
+        {
+            return Some(String::from_utf8_lossy(id).into_owned());
+        }
+    }
+    None
+}
+
+pub fn mask_env(entry: &str) -> String {
+    match entry.split_once('=') {
+        Some((key, value)) if !value.is_empty() => format!("{key}={SECRET_MASK}"),
+        _ => entry.to_string(),
+    }
+}
+
+fn mask_env_value(values: Vec<String>) -> Value {
+    strings_value(values.iter().map(|value| mask_env(value)).collect())
+}
+
+fn mask_string_list(values: Vec<String>) -> Value {
+    if values.is_empty() {
+        strings_value(values)
+    } else {
+        strings_value(vec![SECRET_MASK.to_string()])
+    }
+}
+
+pub fn mask_detail_view(view: &mut Value) {
+    let Some(object) = view.as_object_mut() else {
+        return;
+    };
+    let env = field_strings(object.get("env").cloned().as_ref());
+    object.insert("env".into(), mask_env_value(env));
+    for key in ["command", "entrypoint"] {
+        let value = map_string(object, key);
+        if !value.is_empty() {
+            object.insert(key.into(), Value::String(SECRET_MASK.to_string()));
+        }
+    }
+    let args = field_strings(object.get("args").cloned().as_ref());
+    object.insert("args".into(), mask_string_list(args));
+}
+
+pub fn mask_image_view(view: &mut Value) {
+    let Some(object) = view.as_object_mut() else {
+        return;
+    };
+    let env = field_strings(object.get("env").cloned().as_ref());
+    object.insert("env".into(), mask_env_value(env));
+    for key in ["cmd", "entrypoint"] {
+        let values = field_strings(object.get(key).cloned().as_ref());
+        object.insert(key.into(), mask_string_list(values));
+    }
+    if let Some(layers) = object.get_mut("layers").and_then(Value::as_array_mut) {
+        for layer in layers {
+            if let Some(item) = layer.as_object_mut() {
+                if !map_string(item, "createdBy").is_empty() {
+                    item.insert("createdBy".into(), Value::String(SECRET_MASK.to_string()));
+                }
+            }
+        }
+    }
+}
+
+fn mask_process_commands(titles: Vec<String>, processes: Vec<Vec<String>>) -> Value {
+    let column = titles
+        .iter()
+        .position(|title| title == "CMD" || title == "COMMAND");
+    let mut rows = processes;
+    if let Some(column) = column {
+        for row in &mut rows {
+            if let Some(command) = row.get_mut(column) {
+                let trimmed = command.trim();
+                if let Some((executable, rest)) = trimmed.split_once(' ') {
+                    if !rest.trim().is_empty() {
+                        *command = format!("{executable} {SECRET_MASK}");
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "titles": titles,
+        "processes": rows,
+    })
+}
+
+pub fn container_name(item: &Value) -> String {
+    let names = field_strings(item.get("Names"));
+    names
+        .first()
+        .map(|name| name.trim_start_matches('/').to_string())
+        .unwrap_or_else(|| short_id(&field_string(item, "Id")))
+}
+
+pub fn update_view(info: &UpdateInfo) -> Value {
+    let mut object = Map::new();
+    let checked = info
+        .checked
+        .map(system_time_rfc3339)
+        .unwrap_or_else(|| system_time_rfc3339(UNIX_EPOCH));
+    object.insert("checked".into(), Value::String(checked));
+    object.insert("hasUpdate".into(), Value::Bool(info.has_update));
+    if !info.error.is_empty() {
+        object.insert("error".into(), Value::String(info.error.clone()));
+    }
+    if !info.skipped.is_empty() {
+        object.insert("skipped".into(), Value::String(info.skipped.clone()));
+    }
+    Value::Object(object)
+}
+
+pub fn build_container_views(
+    list: &Value,
+    started: &BTreeMap<String, String>,
+    busy: &BTreeSet<String>,
+    self_prefixes: &BTreeSet<String>,
+    updates: &BTreeMap<String, UpdateInfo>,
+) -> Vec<Value> {
+    let mut views: Vec<(String, String, Value)> = Vec::new();
+    for item in array_items(Some(list)) {
+        let id = field_string(item, "Id");
+        let name = container_name(item);
+        let mut ports = Vec::new();
+        let mut seen = BTreeSet::new();
+        for port in array_items(item.get("Ports")) {
+            let private = field_i64(port, "PrivatePort");
+            let public = field_i64(port, "PublicPort");
+            let protocol = field_string(port, "Type");
+            let mut text = format!("{private}/{protocol}");
+            if public > 0 {
+                text = format!("{public}→{text}");
+            }
+            if seen.insert(text.clone()) {
+                ports.push(text);
+            }
+        }
+        let networks = object_items(item.get("NetworkSettings").and_then(|v| v.get("Networks")))
+            .into_iter()
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let labels = field_string_map(item.get("Labels"));
+        let mut view = Map::new();
+        view.insert("id".into(), Value::String(id.clone()));
+        view.insert("name".into(), Value::String(name.clone()));
+        view.insert("image".into(), Value::String(field_string(item, "Image")));
+        view.insert(
+            "imageId".into(),
+            Value::String(field_string(item, "ImageID")),
+        );
+        view.insert("state".into(), Value::String(field_string(item, "State")));
+        view.insert("status".into(), Value::String(field_string(item, "Status")));
+        view.insert(
+            "created".into(),
+            Value::Number(field_i64(item, "Created").into()),
+        );
+        view.insert(
+            "started".into(),
+            Value::String(started.get(&id).cloned().unwrap_or_default()),
+        );
+        view.insert("ports".into(), strings_value(ports));
+        view.insert("networks".into(), strings_value(networks));
+        view.insert(
+            "mounts".into(),
+            Value::Number(array_items(item.get("Mounts")).len().into()),
+        );
+        view.insert(
+            "project".into(),
+            Value::String(
+                labels
+                    .get("com.docker.compose.project")
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+        view.insert("busy".into(), Value::Bool(busy.contains(&id)));
+        view.insert(
+            "self".into(),
+            Value::Bool(
+                self_prefixes
+                    .iter()
+                    .any(|prefix| !prefix.is_empty() && id.starts_with(prefix)),
+            ),
+        );
+        if let Some(info) = updates.get(&id) {
+            view.insert("update".into(), update_view(info));
+        }
+        views.push((
+            labels
+                .get("com.docker.compose.project")
+                .cloned()
+                .unwrap_or_default(),
+            name,
+            Value::Object(view),
+        ));
+    }
+    views.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    views.into_iter().map(|(_, _, view)| view).collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageDefaults {
+    pub cmd: Vec<String>,
+    pub entrypoint: Vec<String>,
+    pub env: Vec<String>,
+    pub user: String,
+    pub working_dir: String,
+    pub labels: BTreeMap<String, String>,
+}
+
+pub fn image_defaults_from_inspect(value: &Value) -> ImageDefaults {
+    let config = value.get("Config").unwrap_or(value);
+    ImageDefaults {
+        cmd: field_strings(config.get("Cmd")),
+        entrypoint: field_strings(config.get("Entrypoint")),
+        env: field_strings(config.get("Env")),
+        user: field_string(config, "User"),
+        working_dir: field_string(config, "WorkingDir"),
+        labels: field_string_map(config.get("Labels")),
+    }
+}
+
+pub fn spec_view(spec: &ContainerSpec) -> Value {
+    json!({
+        "name": spec.name,
+        "image": spec.image,
+        "pull": spec.pull,
+        "autoStart": spec.auto_start,
+        "command": spec.command,
+        "entrypoint": spec.entrypoint,
+        "env": spec.env,
+        "ports": spec.ports.iter().map(|port| json!({
+            "hostIp": port.host_ip,
+            "host": port.host,
+            "container": port.container,
+            "proto": port.proto,
+        })).collect::<Vec<_>>(),
+        "volumes": spec.volumes.iter().map(|volume| json!({
+            "type": volume.typ,
+            "source": volume.source,
+            "target": volume.target,
+            "readOnly": volume.read_only,
+        })).collect::<Vec<_>>(),
+        "network": spec.network,
+        "networks": spec.networks,
+        "ip": spec.ip,
+        "aliases": spec.aliases,
+        "restart": spec.restart,
+        "restartMaxRetries": spec.restart_max_retries,
+        "privileged": spec.privileged,
+        "capAdd": spec.cap_add,
+        "capDrop": spec.cap_drop,
+        "devices": spec.devices.iter().map(|device| json!({
+            "host": device.host,
+            "container": device.container,
+            "perm": device.perm,
+        })).collect::<Vec<_>>(),
+        "user": spec.user,
+        "workdir": spec.workdir,
+        "hostname": spec.hostname,
+        "dns": spec.dns,
+        "labels": spec.labels,
+        "memoryMB": spec.memory_mb,
+        "cpus": spec.cpus,
+        "tty": spec.tty,
+        "stdinOpen": spec.stdin_open,
+    })
+}
+
+pub fn spec_from_inspect(info: &Value, image: &ImageDefaults) -> ContainerSpec {
+    let config = info.get("Config").unwrap_or(&Value::Null);
+    let host = info.get("HostConfig").unwrap_or(&Value::Null);
+    let id = field_string(info, "Id");
+    let name = field_string(info, "Name")
+        .trim_start_matches('/')
+        .to_string();
+    let mut spec = ContainerSpec {
+        name,
+        image: field_string(config, "Image"),
+        env: field_strings(config.get("Env")),
+        ports: Vec::new(),
+        volumes: Vec::new(),
+        network: String::new(),
+        networks: Vec::new(),
+        ip: String::new(),
+        aliases: Vec::new(),
+        restart: field_string(host.get("RestartPolicy").unwrap_or(&Value::Null), "Name"),
+        restart_max_retries: field_i64(
+            host.get("RestartPolicy").unwrap_or(&Value::Null),
+            "MaximumRetryCount",
+        ) as i32,
+        privileged: field_bool(host, "Privileged"),
+        cap_add: field_strings(host.get("CapAdd")),
+        cap_drop: field_strings(host.get("CapDrop")),
+        devices: Vec::new(),
+        user: field_string(config, "User"),
+        workdir: field_string(config, "WorkingDir"),
+        hostname: field_string(config, "Hostname"),
+        dns: field_strings(host.get("Dns")),
+        labels: field_string_map(config.get("Labels")),
+        tty: field_bool(config, "Tty"),
+        stdin_open: field_bool(config, "OpenStdin"),
+        command: shell_join(&field_strings(config.get("Cmd"))),
+        entrypoint: shell_join(&field_strings(config.get("Entrypoint"))),
+        ..ContainerSpec::default()
+    };
+    if spec.restart.is_empty() {
+        spec.restart = "no".to_string();
+    }
+    if !spec.hostname.is_empty() && !id.is_empty() && id.starts_with(&spec.hostname) {
+        spec.hostname.clear();
+    }
+    if field_i64(host, "Memory") > 0 {
+        spec.memory_mb = (field_i64(host, "Memory") >> 20).max(1);
+    }
+    let nano_cpus = field_i64(host, "NanoCpus");
+    if nano_cpus > 0 {
+        spec.cpus = nano_cpus as f64 / 1e9;
+    }
+    if field_strings(config.get("Cmd")) == image.cmd {
+        spec.command.clear();
+    }
+    if field_strings(config.get("Entrypoint")) == image.entrypoint {
+        spec.entrypoint.clear();
+    }
+    if !image.env.is_empty() {
+        let inherited: BTreeSet<&String> = image.env.iter().collect();
+        spec.env.retain(|entry| !inherited.contains(entry));
+    }
+    for (key, value) in &image.labels {
+        if spec.labels.get(key) == Some(value) {
+            spec.labels.remove(key);
+        }
+    }
+    if spec.user == image.user {
+        spec.user.clear();
+    }
+    if spec.workdir == image.working_dir {
+        spec.workdir.clear();
+    }
+
+    let mut bindings: Vec<(i32, String, String, i32)> = Vec::new();
+    for (key, value) in object_items(host.get("PortBindings")) {
+        let (port, protocol) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
+        let Ok(container) = port.parse::<i32>() else {
+            continue;
+        };
+        let protocol = if protocol.is_empty() {
+            "tcp".to_string()
+        } else {
+            protocol.to_string()
+        };
+        for bind in array_items(Some(value)) {
+            bindings.push((
+                container,
+                protocol.clone(),
+                field_string(bind, "HostIp"),
+                field_i64(bind, "HostPort") as i32,
+            ));
+        }
+    }
+    bindings.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    spec.ports = bindings
+        .into_iter()
+        .map(|(container, protocol, host_ip, host_port)| SpecPort {
+            host_ip,
+            host: host_port,
+            container,
+            proto: protocol,
+        })
+        .collect();
+
+    let mut volumes = Vec::new();
+    for mount in array_items(info.get("Mounts")) {
+        match field_string(mount, "Type").as_str() {
+            "bind" | "volume" => volumes.push(SpecVolume {
+                typ: field_string(mount, "Type"),
+                source: if field_string(mount, "Type") == "volume" {
+                    field_string(mount, "Name")
+                } else {
+                    field_string(mount, "Source")
+                },
+                target: field_string(mount, "Destination"),
+                read_only: !field_bool(mount, "RW"),
+            }),
+            _ => {}
+        }
+    }
+    volumes.sort_by(|left, right| left.target.cmp(&right.target));
+    spec.volumes = volumes;
+    spec.devices = array_items(host.get("Devices"))
+        .iter()
+        .map(|device| SpecDevice {
+            host: field_string(device, "PathOnHost"),
+            container: field_string(device, "PathInContainer"),
+            perm: field_string(device, "CgroupPermissions"),
+        })
+        .collect();
+
+    let networks = info
+        .get("NetworkSettings")
+        .and_then(|value| value.get("Networks"))
+        .and_then(Value::as_object);
+    let mut names = networks
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    names.sort();
+    let network_mode = field_string(host, "NetworkMode");
+    let primary = if network_mode == "default" {
+        "bridge".to_string()
+    } else {
+        network_mode.clone()
+    };
+    let primary = if primary.is_empty() {
+        names.first().cloned().unwrap_or_default()
+    } else {
+        primary
+    };
+    spec.network = primary.clone();
+    spec.networks = names
+        .iter()
+        .filter(|name| *name != &primary && *name != &network_mode)
+        .cloned()
+        .collect();
+    let endpoint = networks
+        .and_then(|object| object.get(&primary))
+        .or_else(|| networks.and_then(|object| object.get(&network_mode)));
+    if let Some(endpoint) = endpoint {
+        spec.aliases = field_strings(endpoint.get("Aliases"))
+            .into_iter()
+            .filter(|alias| !(alias.len() >= 12 && id.starts_with(alias)))
+            .collect();
+        let ipam = endpoint.get("IPAMConfig").unwrap_or(&Value::Null);
+        let ip = field_string(ipam, "IPv4Address");
+        spec.ip = if ip.is_empty() {
+            field_string(ipam, "IPv6Address")
+        } else {
+            ip
+        };
+    }
+    spec
+}
+
+pub fn container_detail_from_inspect(info: &Value, image: &ImageDefaults, status: &str) -> Value {
+    let config = info.get("Config").unwrap_or(&Value::Null);
+    let state = info.get("State").unwrap_or(&Value::Null);
+    let spec = spec_from_inspect(info, image);
+    let mut view = spec_view(&spec);
+    let mut detail_state = field_string(state, "Status");
+    if detail_state.is_empty() {
+        detail_state = if field_bool(state, "Paused") {
+            "paused".to_string()
+        } else if field_bool(state, "Restarting") {
+            "restarting".to_string()
+        } else if field_bool(state, "Running") {
+            "running".to_string()
+        } else {
+            "exited".to_string()
+        };
+    }
+    let detail_status = if status.is_empty() {
+        detail_state.clone()
+    } else {
+        status.to_string()
+    };
+    let health = state.get("Health").unwrap_or(&Value::Null);
+    let labels = field_string_map(config.get("Labels"));
+    let mounts = array_items(info.get("Mounts"))
+        .iter()
+        .map(|mount| {
+            json!({
+                "type": field_string(mount, "Type"),
+                "name": field_string(mount, "Name"),
+                "source": field_string(mount, "Source"),
+                "destination": field_string(mount, "Destination"),
+                "rw": field_bool(mount, "RW"),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut network_names = object_items(
+        info.get("NetworkSettings")
+            .and_then(|value| value.get("Networks")),
+    )
+    .into_iter()
+    .map(|(name, _)| name.clone())
+    .collect::<Vec<_>>();
+    network_names.sort();
+    let network_details = network_names
+        .into_iter()
+        .map(|name| {
+            let endpoint = info
+                .get("NetworkSettings")
+                .and_then(|value| value.get("Networks"))
+                .and_then(|networks| networks.get(&name))
+                .unwrap_or(&Value::Null);
+            json!({
+                "name": name,
+                "ip": field_string(endpoint, "IPAddress"),
+                "gateway": field_string(endpoint, "Gateway"),
+                "mac": field_string(endpoint, "MacAddress"),
+                "aliases": field_strings(endpoint.get("Aliases")),
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(object) = view.as_object_mut() {
+        object.insert("id".into(), Value::String(field_string(info, "Id")));
+        object.insert("state".into(), Value::String(detail_state));
+        object.insert("status".into(), Value::String(detail_status));
+        object.insert(
+            "created".into(),
+            Value::String(field_string(info, "Created")),
+        );
+        object.insert(
+            "started".into(),
+            Value::String(clean_time(&field_string(state, "StartedAt"))),
+        );
+        object.insert("imageId".into(), Value::String(field_string(info, "Image")));
+        object.insert("path".into(), Value::String(field_string(info, "Path")));
+        object.insert(
+            "args".into(),
+            strings_value(field_strings(info.get("Args"))),
+        );
+        object.insert("mounts".into(), Value::Array(mounts));
+        object.insert("networkDetails".into(), Value::Array(network_details));
+        object.insert(
+            "exitCode".into(),
+            Value::Number(field_i64(state, "ExitCode").into()),
+        );
+        object.insert(
+            "restartCount".into(),
+            Value::Number(field_i64(info, "RestartCount").into()),
+        );
+        object.insert(
+            "healthStatus".into(),
+            Value::String(field_string(health, "Status")),
+        );
+        object.insert(
+            "composeProject".into(),
+            Value::String(
+                labels
+                    .get("com.docker.compose.project")
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+        object.insert(
+            "composeService".into(),
+            Value::String(
+                labels
+                    .get("com.docker.compose.service")
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+    }
+    view
+}
+
+pub fn container_secrets_view(detail: &Value) -> Value {
+    let mut secrets = Map::new();
+    for key in ["env", "command", "entrypoint", "args"] {
+        secrets.insert(
+            key.to_string(),
+            detail.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    Value::Object(secrets)
+}
+
+pub fn build_image_views(images: &Value, containers: &Value) -> Vec<Value> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for container in array_items(Some(containers)) {
+        *counts
+            .entry(field_string(container, "ImageID"))
+            .or_insert(0) += 1;
+    }
+    let mut views: Vec<(i64, Value)> = Vec::new();
+    for image in array_items(Some(images)) {
+        let tags = field_strings(image.get("RepoTags"))
+            .into_iter()
+            .filter(|tag| tag != "<none>:<none>")
+            .collect::<Vec<_>>();
+        let digests = field_strings(image.get("RepoDigests"))
+            .into_iter()
+            .filter(|digest| digest != "<none>@<none>")
+            .collect::<Vec<_>>();
+        let id = field_string(image, "Id");
+        let created = field_i64(image, "Created");
+        views.push((
+            created,
+            json!({
+                "id": id.clone(),
+                "tags": tags,
+                "digests": digests,
+                "size": field_i64(image, "Size"),
+                "created": created,
+                "containers": counts.get(&id).copied().unwrap_or(0),
+                "dangling": tags_filtered(image).is_empty(),
+            }),
+        ));
+    }
+    views.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
+    views.into_iter().map(|(_, view)| view).collect()
+}
+
+fn tags_filtered(image: &Value) -> Vec<String> {
+    field_strings(image.get("RepoTags"))
+        .into_iter()
+        .filter(|tag| tag != "<none>:<none>")
+        .collect()
+}
+
+pub fn build_image_detail(inspect: &Value, history: &Value) -> Value {
+    let config = inspect.get("Config").unwrap_or(&Value::Null);
+    let mut exposed = object_items(config.get("ExposedPorts"))
+        .into_iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    exposed.sort();
+    let layers = array_items(Some(history))
+        .iter()
+        .map(|item| {
+            json!({
+                "createdBy": field_string(item, "CreatedBy"),
+                "size": field_i64(item, "Size"),
+                "created": field_i64(item, "Created"),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "id": field_string(inspect, "Id"),
+        "tags": field_strings(inspect.get("RepoTags")),
+        "size": field_i64(inspect, "Size"),
+        "created": rfc3339_unix(&field_string(inspect, "Created")),
+        "os": field_string(inspect, "Os"),
+        "arch": field_string(inspect, "Architecture"),
+        "author": field_string(inspect, "Author"),
+        "cmd": field_strings(config.get("Cmd")),
+        "entrypoint": field_strings(config.get("Entrypoint")),
+        "env": field_strings(config.get("Env")),
+        "exposedPorts": exposed,
+        "workdir": field_string(config, "WorkingDir"),
+        "user": field_string(config, "User"),
+        "labels": string_map_value(field_string_map(config.get("Labels"))),
+        "layers": layers,
+    })
+}
+
+pub fn build_network_views(networks: &Value, containers: &Value) -> Vec<Value> {
+    let mut by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for container in array_items(Some(containers)) {
+        let id = field_string(container, "Id");
+        let name = container_name(container);
+        for (network, endpoint) in object_items(
+            container
+                .get("NetworkSettings")
+                .and_then(|value| value.get("Networks")),
+        ) {
+            by_name.entry(network.clone()).or_default().push(json!({
+                "id": id,
+                "name": name,
+                "ip": field_string(endpoint, "IPAddress"),
+            }));
+        }
+    }
+    let mut views: Vec<(bool, String, Value)> = Vec::new();
+    for network in array_items(Some(networks)) {
+        let name = field_string(network, "Name");
+        let builtin = matches!(name.as_str(), "bridge" | "host" | "none");
+        let mut attached = by_name.remove(&name).unwrap_or_default();
+        attached.sort_by(|left, right| {
+            field_string(left, "name")
+                .cmp(&field_string(right, "name"))
+                .then_with(|| field_string(left, "id").cmp(&field_string(right, "id")))
+        });
+        let ipam = network.get("IPAM").unwrap_or(&Value::Null);
+        let config = array_items(ipam.get("Config"))
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        views.push((
+            builtin,
+            name.clone(),
+            json!({
+                "id": field_string(network, "Id"),
+                "name": name,
+                "driver": field_string(network, "Driver"),
+                "scope": field_string(network, "Scope"),
+                "subnet": field_string(&config, "Subnet"),
+                "gateway": field_string(&config, "Gateway"),
+                "internal": field_bool(network, "Internal"),
+                "ipv6": field_bool(network, "EnableIPv6"),
+                "builtin": builtin,
+                "containers": attached,
+            }),
+        ));
+    }
+    views.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    views.into_iter().map(|(_, _, view)| view).collect()
+}
+
+pub fn parse_volume_usage(value: &Value) -> BTreeMap<String, (i64, i64)> {
+    array_items(value.get("Volumes"))
+        .iter()
+        .filter_map(|volume| {
+            let usage = volume.get("UsageData")?;
+            Some((
+                field_string(volume, "Name"),
+                (field_i64(usage, "Size"), field_i64(usage, "RefCount")),
+            ))
+        })
+        .collect()
+}
+
+pub fn build_volume_views(
+    volumes: &Value,
+    usage: &BTreeMap<String, (i64, i64)>,
+    containers: &Value,
+) -> Vec<Value> {
+    let mut used_by: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for container in array_items(Some(containers)) {
+        let id = field_string(container, "Id");
+        let name = container_name(container);
+        let mut seen = BTreeSet::new();
+        for mount in array_items(container.get("Mounts")) {
+            if field_string(mount, "Type") != "volume" {
+                continue;
+            }
+            let volume = field_string(mount, "Name");
+            if volume.is_empty() || !seen.insert(volume.clone()) {
+                continue;
+            }
+            used_by.entry(volume).or_default().push(json!({
+                "id": id,
+                "name": name,
+            }));
+        }
+    }
+    let mut views = Vec::new();
+    for volume in array_items(volumes.get("Volumes")) {
+        let name = field_string(volume, "Name");
+        let mut refs = used_by.remove(&name).unwrap_or_default();
+        refs.sort_by(|left, right| {
+            field_string(left, "name")
+                .cmp(&field_string(right, "name"))
+                .then_with(|| field_string(left, "id").cmp(&field_string(right, "id")))
+        });
+        let mut ref_count = refs.len() as i64;
+        let mut size = -1;
+        if let Some((usage_size, usage_refs)) = usage.get(&name) {
+            size = *usage_size;
+            if *usage_refs >= 0 && *usage_refs > ref_count {
+                ref_count = *usage_refs;
+            }
+        }
+        views.push((
+            name.clone(),
+            json!({
+                "name": name,
+                "driver": field_string(volume, "Driver"),
+                "mountpoint": field_string(volume, "Mountpoint"),
+                "created": field_string(volume, "CreatedAt"),
+                "size": size,
+                "refCount": ref_count,
+                "usedBy": refs,
+                "labels": string_map_value(field_string_map(volume.get("Labels"))),
+            }),
+        ));
+    }
+    views.sort_by(|left, right| left.0.cmp(&right.0));
+    views.into_iter().map(|(_, view)| view).collect()
+}
+
+pub fn build_info_view(info: &Value, version: &Value, compose: (bool, String)) -> Value {
+    let registry = info.get("RegistryConfig").unwrap_or(&Value::Null);
+    json!({
+        "version": field_string(info, "ServerVersion"),
+        "apiVersion": field_string(version, "ApiVersion"),
+        "os": field_string(info, "OSType"),
+        "arch": field_string(info, "Architecture"),
+        "kernel": field_string(info, "KernelVersion"),
+        "name": field_string(info, "Name"),
+        "cpus": field_i64(info, "NCPU"),
+        "memTotal": field_i64(info, "MemTotal"),
+        "storageDriver": field_string(info, "Driver"),
+        "rootDir": field_string(info, "DockerRootDir"),
+        "containers": {
+            "total": field_i64(info, "Containers"),
+            "running": field_i64(info, "ContainersRunning"),
+            "paused": field_i64(info, "ContainersPaused"),
+            "stopped": field_i64(info, "ContainersStopped"),
+        },
+        "images": field_i64(info, "Images"),
+        "composeCli": compose.0,
+        "composeCliVersion": compose.1,
+        "daemonMirrors": field_strings(registry.get("Mirrors")),
+    })
+}
+
+pub fn parse_raw_stats(value: &Value) -> RawStats {
+    let cpu = value.get("cpu_stats").unwrap_or(&Value::Null);
+    let previous = value.get("precpu_stats").unwrap_or(&Value::Null);
+    let memory = value.get("memory_stats").unwrap_or(&Value::Null);
+    let network = value.get("networks").unwrap_or(&Value::Null);
+    let block = value.get("blkio_stats").unwrap_or(&Value::Null);
+    let pids = value.get("pids_stats").unwrap_or(&Value::Null);
+    let total = cpu.get("cpu_usage").unwrap_or(&Value::Null);
+    let previous_total = previous.get("cpu_usage").unwrap_or(&Value::Null);
+    let mut memory_stats = field_i64_map(memory.get("stats"));
+    memory_stats.insert("usage".to_string(), field_i64(memory, "usage"));
+    RawStats {
+        cpu_delta: field_i64(total, "total_usage") - field_i64(previous_total, "total_usage"),
+        system_cpu_delta: field_i64(cpu, "system_cpu_usage")
+            - field_i64(previous, "system_cpu_usage"),
+        online_cpus: field_i64(cpu, "online_cpus").max(0) as usize,
+        percpu: array_items(total.get("percpu_usage"))
+            .iter()
+            .filter_map(Value::as_i64)
+            .collect(),
+        memory: memory_stats,
+        limit: field_i64(memory, "limit"),
+        networks: object_items(Some(network))
+            .into_iter()
+            .map(|(name, item)| {
+                (
+                    name.clone(),
+                    NetCounter {
+                        rx_bytes: field_i64(item, "rx_bytes"),
+                        tx_bytes: field_i64(item, "tx_bytes"),
+                    },
+                )
+            })
+            .collect(),
+        blocks: array_items(block.get("io_service_bytes_recursive"))
+            .iter()
+            .map(|item| BlockCounter {
+                op: field_string(item, "op"),
+                value: field_i64(item, "value"),
+            })
+            .collect(),
+        pids: field_i64(pids, "current"),
+    }
+}
+
+pub fn stats_view_value(stats: &StatsView) -> Value {
+    json!({
+        "cpuPercent": stats.cpu_percent,
+        "memUsage": stats.mem_usage,
+        "memLimit": stats.mem_limit,
+        "memPercent": stats.mem_percent,
+        "netRx": stats.net_rx,
+        "netTx": stats.net_tx,
+        "blockRead": stats.block_read,
+        "blockWrite": stats.block_write,
+        "pids": stats.pids,
+    })
+}
+
+pub fn parse_process_view(value: &Value, masked: bool) -> Value {
+    let titles = field_strings(value.get("Titles"));
+    let processes = array_items(value.get("Processes"))
+        .iter()
+        .map(|row| {
+            array_items(Some(row))
+                .iter()
+                .map(|item| item.as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    if masked {
+        mask_process_commands(titles, processes)
+    } else {
+        json!({
+            "titles": titles,
+            "processes": processes,
+        })
+    }
+}
+
+pub fn parse_disk_usage_input(value: &Value) -> DiskUsageInput {
+    DiskUsageInput {
+        layers_size: field_i64(value, "LayersSize"),
+        images: array_items(value.get("Images"))
+            .iter()
+            .map(|item| DfImage {
+                containers: field_i64(item, "Containers").max(0) as usize,
+                size: field_i64(item, "Size"),
+                layers_size: 0,
+            })
+            .collect(),
+        containers: array_items(value.get("Containers"))
+            .iter()
+            .map(|item| DfContainer {
+                size_rw: field_i64(item, "SizeRw"),
+                state: field_string(item, "State"),
+            })
+            .collect(),
+        volumes: array_items(value.get("Volumes"))
+            .iter()
+            .map(|item| {
+                let usage = item.get("UsageData").map(|data| VolumeUsage {
+                    size: field_i64(data, "Size"),
+                    ref_count: field_i64(data, "RefCount").max(0) as usize,
+                });
+                DfVolume {
+                    name: field_string(item, "Name"),
+                    labels: field_string_map(item.get("Labels")),
+                    usage,
+                }
+            })
+            .collect(),
+        build_cache: array_items(value.get("BuildCache"))
+            .iter()
+            .map(|item| DfBuildCache {
+                size: field_i64(item, "Size"),
+                in_use: field_bool(item, "InUse"),
+                shared: field_bool(item, "Shared"),
+            })
+            .collect(),
+    }
+}
+
+fn usage_view(item: &UsageItem) -> Value {
+    json!({
+        "count": item.count,
+        "size": item.size,
+        "reclaimable": item.reclaimable,
+    })
+}
+
+pub fn disk_usage_view(usage: &DiskUsage, disk: Option<&Value>) -> Value {
+    let mut view = json!({
+        "images": usage_view(&usage.images),
+        "containers": usage_view(&usage.containers),
+        "volumes": usage_view(&usage.volumes),
+        "buildCache": usage_view(&usage.build_cache),
+        "unusedVolumes": usage.unused_volumes.iter().map(|item| json!({
+            "name": item.name,
+            "size": item.size,
+            "anonymous": item.anonymous,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(disk) = disk {
+        view.as_object_mut()
+            .expect("disk usage object")
+            .insert("disk".into(), disk.clone());
+    }
+    view
 }
 
 fn routes_tasks() -> Vec<Route> {
@@ -2400,6 +3572,175 @@ mod tests {
     }
 
     #[test]
+    fn engine_view_projections_match_go_rules() {
+        let containers = serde_json::json!([
+            {
+                "Id": "cccccccccccc1",
+                "Names": ["/web"],
+                "Image": "nginx:latest",
+                "ImageID": "sha256:img1",
+                "State": "running",
+                "Status": "Up 2 hours",
+                "Created": 1704067200,
+                "Labels": {"com.docker.compose.project": "demo"},
+                "Ports": [
+                    {"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"},
+                    {"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}
+                ],
+                "Mounts": [{"Type": "volume"}],
+                "NetworkSettings": {"Networks": {"custom": {}, "backend": {}}}
+            },
+            {
+                "Id": "cccccccccccc2",
+                "Names": ["/worker"],
+                "Image": "alpine",
+                "ImageID": "sha256:img2",
+                "State": "exited",
+                "Status": "Exited (0)",
+                "Created": 1704067000,
+                "Labels": {"com.docker.compose.project": "demo"},
+                "Ports": [],
+                "Mounts": [],
+                "NetworkSettings": {"Networks": {}}
+            }
+        ]);
+        let started = BTreeMap::from([(
+            "cccccccccccc1".to_string(),
+            "2026-01-02T03:04:05Z".to_string(),
+        )]);
+        let busy = BTreeSet::from(["cccccccccccc2".to_string()]);
+        let self_prefixes = BTreeSet::from(["cccccccccccc1".to_string()]);
+        let updates = BTreeMap::from([(
+            "cccccccccccc1".to_string(),
+            UpdateInfo {
+                checked: Some(UNIX_EPOCH),
+                has_update: true,
+                ..UpdateInfo::default()
+            },
+        )]);
+        let views = build_container_views(&containers, &started, &busy, &self_prefixes, &updates);
+        assert_eq!(views[0]["name"], "web");
+        assert_eq!(views[0]["ports"][0], "8080→80/tcp");
+        assert_eq!(views[0]["ports"].as_array().map(Vec::len), Some(1));
+        assert_eq!(views[0]["networks"][0], "backend");
+        assert_eq!(views[0]["mounts"], 1);
+        assert_eq!(views[0]["self"], true);
+        assert_eq!(views[0]["update"]["hasUpdate"], true);
+        assert_eq!(views[1]["started"], "");
+        assert_eq!(views[1]["busy"], true);
+
+        let images = serde_json::json!([
+            {"Id": "sha256:img1", "RepoTags": ["<none>:<none>", "nginx:1"], "RepoDigests": ["nginx@sha256:d"], "Size": 10, "Created": 20},
+            {"Id": "sha256:img2", "RepoTags": [], "RepoDigests": ["<none>@<none>"], "Size": 5, "Created": 30}
+        ]);
+        let image_views = build_image_views(&images, &containers);
+        assert_eq!(image_views[0]["id"], "sha256:img2");
+        assert_eq!(image_views[0]["dangling"], true);
+        assert_eq!(image_views[1]["tags"][0], "nginx:1");
+        assert_eq!(image_views[1]["containers"], 1);
+
+        let networks = serde_json::json!([
+            {
+                "Id": "net1", "Name": "custom", "Driver": "bridge", "Scope": "local",
+                "Internal": false, "EnableIPv6": true,
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"}]}
+            },
+            {"Id": "bridge", "Name": "bridge", "Driver": "bridge", "Scope": "local", "IPAM": {"Config": []}}
+        ]);
+        let network_views = build_network_views(&networks, &containers);
+        assert_eq!(network_views[0]["name"], "bridge");
+        assert_eq!(network_views[0]["builtin"], true);
+        assert_eq!(network_views[1]["subnet"], "172.20.0.0/16");
+        assert_eq!(network_views[1]["containers"][0]["name"], "web");
+
+        let volumes = serde_json::json!({"Volumes": [
+            {"Name": "data", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/data", "CreatedAt": "2026-01-01T00:00:00Z", "Labels": {}}
+        ]});
+        let usage = parse_volume_usage(&serde_json::json!({"Volumes": [
+            {"Name": "data", "UsageData": {"Size": 1024, "RefCount": 3}}
+        ]}));
+        let volume_views = build_volume_views(&volumes, &usage, &containers);
+        assert_eq!(volume_views[0]["refCount"], 3);
+        assert_eq!(volume_views[0]["size"], 1024);
+
+        let unknown_volumes = build_volume_views(&volumes, &BTreeMap::new(), &containers);
+        assert_eq!(unknown_volumes[0]["size"], -1);
+        assert_eq!(
+            unknown_volumes[0]["usedBy"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        let raw = serde_json::json!({
+            "cpu_stats": {
+                "cpu_usage": {"total_usage": 12, "percpu_usage": [1, 2]},
+                "system_cpu_usage": 22, "online_cpus": 2
+            },
+            "precpu_stats": {
+                "cpu_usage": {"total_usage": 2}, "system_cpu_usage": 2
+            },
+            "memory_stats": {"usage": 100, "limit": 200, "stats": {"inactive_file": 20}},
+            "networks": {"eth0": {"rx_bytes": 11, "tx_bytes": 7}},
+            "blkio_stats": {"io_service_bytes_recursive": [{"op": "Read", "value": 101}]},
+            "pids_stats": {"current": 3}
+        });
+        let stats = compute_stats(&parse_raw_stats(&raw));
+        assert_eq!(stats.cpu_percent, 100.0);
+        assert_eq!(stats.mem_usage, 80);
+        assert_eq!(stats.net_rx, 11);
+        assert_eq!(stats.block_read, 101);
+        assert_eq!(stats.pids, 3);
+
+        let df = serde_json::json!({
+            "LayersSize": 1000,
+            "Images": [{"Size": 400, "Containers": 0}],
+            "Containers": [{"SizeRw": 15, "State": "exited"}],
+            "Volumes": [{"Name": "v", "Labels": {}, "UsageData": {"Size": 50, "RefCount": 0}}],
+            "BuildCache": [{"Size": 20, "InUse": false, "Shared": false}]
+        });
+        let usage = disk_usage_from(&parse_disk_usage_input(&df));
+        assert_eq!(usage.images.size, 1000);
+        assert_eq!(usage.containers.reclaimable, 15);
+        assert_eq!(usage.unused_volumes[0].name, "v");
+    }
+
+    #[test]
+    fn secret_masking_and_self_detection_match_go_rules() {
+        assert_eq!(mask_env("TOKEN=secret"), "TOKEN=********");
+        assert_eq!(mask_env("FLAG"), "FLAG");
+        assert_eq!(mask_env("EMPTY="), "EMPTY=");
+        assert_eq!(
+            extract_container_id("upperdir=/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/merged"),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+        );
+        assert_eq!(extract_container_id("no id here"), None);
+
+        let mut detail = serde_json::json!({
+            "env": ["TOKEN=secret", "FLAG"],
+            "command": "sh -c secret",
+            "entrypoint": "/entry.sh",
+            "args": ["--password=s3cret"],
+            "path": "/entry.sh"
+        });
+        mask_detail_view(&mut detail);
+        assert_eq!(detail["env"][0], "TOKEN=********");
+        assert_eq!(detail["env"][1], "FLAG");
+        assert_eq!(detail["command"], "********");
+        assert_eq!(detail["args"][0], "********");
+        assert_eq!(detail["path"], "/entry.sh");
+
+        let mut image = serde_json::json!({
+            "env": ["TOKEN=secret"],
+            "cmd": ["sh", "-c", "secret"],
+            "entrypoint": [],
+            "layers": [{"createdBy": "RUN echo secret"}]
+        });
+        mask_image_view(&mut image);
+        assert_eq!(image["cmd"][0], "********");
+        assert_eq!(image["layers"][0]["createdBy"], "********");
+        assert_eq!(image["entrypoint"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
     fn stats_and_disk_usage_match_go_assertions() {
         let raw = RawStats {
             cpu_delta: 2,
@@ -2447,6 +3788,7 @@ mod tests {
         assert_eq!(pos(-1), 0);
 
         let input = DiskUsageInput {
+            layers_size: 1000,
             images: vec![
                 DfImage {
                     containers: 1,
@@ -2461,7 +3803,7 @@ mod tests {
                 DfImage {
                     containers: 0,
                     size: 300,
-                    layers_size: 1000,
+                    layers_size: 0,
                 },
             ],
             containers: vec![
