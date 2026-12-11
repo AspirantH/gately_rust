@@ -23,6 +23,24 @@ struct BuildRequest {
     build_args: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct UpgradeBatchRequest {
+    ids: Vec<String>,
+}
+
+struct ContainerGuard {
+    state: Arc<Mutex<State>>,
+    id: String,
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let mut state = Module::lock(&self.state);
+        state.busy.remove(&self.id);
+    }
+}
+
 #[derive(Debug, Default)]
 struct CheckOutcome {
     id: String,
@@ -85,6 +103,22 @@ impl Module {
             + Send
             + 'static,
     {
+        self.start_task_with_id(kind, title, move |_, cancel, progress| {
+            job(cancel, progress)
+        })
+    }
+
+    /// 与 `start_task_with` 相同，但把任务 ID 交给执行器，便于更新任务项。
+    pub fn start_task_with_id<F>(&self, kind: &str, title: impl Into<String>, job: F) -> String
+    where
+        F: FnOnce(
+                String,
+                Arc<AtomicBool>,
+                Arc<dyn Fn(String) + Send + Sync>,
+            ) -> Result<(), DockerError>
+            + Send
+            + 'static,
+    {
         let (id, cancel) = {
             let mut state = Self::lock(&self.state);
             state.sequence += 1;
@@ -107,9 +141,10 @@ impl Module {
 
         let state = Arc::clone(&self.state);
         let task_id = id.clone();
+        let job_id = id.clone();
         let finish_cancel = Arc::clone(&cancel);
         thread::spawn(move || {
-            let error = job(cancel, progress).err().map(|error| error.0);
+            let error = job(job_id, cancel, progress).err().map(|error| error.0);
             let cancelled = finish_cancel.load(Ordering::SeqCst);
             let mut state = Self::lock(&state);
             if let Some(task) = state.tasks.get_mut(&task_id) {
@@ -159,6 +194,7 @@ impl Module {
             ("GET", "/disk-usage") => self.disk_usage(),
             ("POST", "/prune") => self.prune(request),
             ("POST", "/containers/check-all") => self.check_all(),
+            ("POST", "/containers/upgrade-batch") => self.upgrade_batch(request),
             ("POST", "/images/upgrade-check") => self.check_all(),
             ("POST", "/images/pull") => self.image_pull(request),
             ("POST", "/images/push") => self.image_push(request),
@@ -175,6 +211,9 @@ impl Module {
             }
             ("POST", p) if p.starts_with("/containers/") && p.ends_with("/check") => {
                 self.container_check(request)
+            }
+            ("POST", p) if p.starts_with("/containers/") && p.ends_with("/upgrade") => {
+                self.upgrade_container(request)
             }
             ("POST", p) if p.starts_with("/containers/") && p.split('/').count() == 4 => {
                 self.container_action(request)
@@ -330,78 +369,17 @@ impl Module {
         let client = Self::client_from_settings(&settings)?;
         let task_settings = settings.clone();
         let task_reference = reference.clone();
-        let mirrors = settings.mirrors.clone();
         let id = self.start_task_with(
             "pull",
             format!("拉取镜像 {reference}"),
             move |cancel, progress| {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(DockerError::new("任务已中断"));
-                }
-                let mut errors = Vec::new();
-                match pull_once(
+                pull_image_with_mirrors(
                     &client,
                     &task_settings,
                     &task_reference,
-                    &cancel,
+                    cancel.as_ref(),
                     progress.as_ref(),
-                ) {
-                    Ok(()) => return Ok(()),
-                    Err(error) => errors.push(error.0.clone()),
-                }
-                if cancel.load(Ordering::SeqCst) {
-                    return Err(DockerError::new(errors[0].clone()));
-                }
-                if mirrors.is_empty() {
-                    return Err(DockerError::new(errors[0].clone()));
-                }
-                for mirror in mirrors {
-                    let (mirrored, ok) = mirror_image_ref(&mirror, &task_reference);
-                    if !ok {
-                        continue;
-                    }
-                    progress(format!(
-                        "直接拉取失败（{}），尝试镜像加速 {}",
-                        errors[0], mirror
-                    ));
-                    match pull_once(
-                        &client,
-                        &task_settings,
-                        &mirrored,
-                        &cancel,
-                        progress.as_ref(),
-                    ) {
-                        Ok(()) => {
-                            let (repo, mut tag) = original_name(&task_reference);
-                            if tag.is_empty() {
-                                tag = "latest".to_string();
-                            }
-                            let tag_path = format!(
-                                "/images/{}/tag?repo={}&tag={}",
-                                esc_path(&mirrored),
-                                query_escape(&repo),
-                                query_escape(&tag)
-                            );
-                            client
-                                .request("POST", &tag_path, None)
-                                .map_err(|error| DockerError::new(error.message))?;
-                            let _ = client.request(
-                                "DELETE",
-                                &format!("/images/{}", esc_path(&mirrored)),
-                                None,
-                            );
-                            progress(format!("已通过镜像加速 {mirror} 获取 {task_reference}"));
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            errors.push(format!("{mirror}: {}", error.0));
-                            if cancel.load(Ordering::SeqCst) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Err(DockerError::new(format!("拉取失败: {}", errors.join("；"))))
+                )
             },
         );
         Ok(json_response(json!({"task": id})))
@@ -555,6 +533,167 @@ impl Module {
             },
         );
         Ok(json_response(json!({"task": id})))
+    }
+
+    fn upgrade_container(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let raw = request
+            .param("id")
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| json_error(400, "容器 ID 不能为空"))?;
+        let settings = state_settings(&self.state)?;
+        let client = Self::client_from_settings(&settings)?;
+        let info = client
+            .get_json(&format!("/containers/{}/json", esc_path(raw)))
+            .map_err(api_error_response)?;
+        let id = {
+            let full = field_string(&info, "Id");
+            if full.is_empty() {
+                raw.to_string()
+            } else {
+                full
+            }
+        };
+        let guard =
+            acquire_container(&self.state, &id).ok_or_else(|| json_error(409, "正在升级"))?;
+        if is_self_id(&id) {
+            return Err(json_error(400, SELF_REBUILD_ERROR));
+        }
+        let cancel = AtomicBool::new(false);
+        let noop: &dyn Fn(String) = &|_| {};
+        let new_id = upgrade_container_inner(&client, &settings, &id, &cancel, noop)
+            .map_err(|error| json_error(502, &error.0))?;
+        drop(guard);
+        {
+            let mut state = Self::lock(&self.state);
+            state.updates.remove(&id);
+        }
+        Ok(json_response(json!({"id": new_id})))
+    }
+
+    fn upgrade_batch(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<UpgradeBatchRequest>(request)?;
+        let ids = dedupe_ids(&body.ids);
+        if ids.is_empty() {
+            return Err(json_error(400, "请选择要升级的容器"));
+        }
+        if ids.len() > MAX_BATCH_UPGRADE {
+            return Err(json_error(
+                400,
+                &format!("一次最多升级 {MAX_BATCH_UPGRADE} 个容器"),
+            ));
+        }
+        let settings = state_settings(&self.state)?;
+        let client = Self::client_from_settings(&settings)?;
+        let resolved = resolve_container_ids(&client, &ids);
+        let task_settings = settings.clone();
+        let state = Arc::clone(&self.state);
+        let task_id = self.start_task_with_id(
+            "upgrade",
+            format!("批量升级 {} 个容器", resolved.len()),
+            move |task_id, cancel, progress| {
+                task_set_items(&state, &task_id, &resolved);
+                let result = (|| -> Result<(), DockerError> {
+                    let mut failed = 0usize;
+                    let mut self_target: Option<(usize, String)> = None;
+                    for (index, cid) in resolved.iter().enumerate() {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(DockerError::new("任务已中断"));
+                        }
+                        let info = client
+                            .get_json(&format!("/containers/{}/json", esc_path(cid)))
+                            .ok();
+                        let label = info
+                            .as_ref()
+                            .map(|value| {
+                                field_string(value, "Name")
+                                    .trim_start_matches('/')
+                                    .to_string()
+                            })
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| short_id(cid));
+                        if is_self_id(cid) {
+                            self_target = Some((index, label));
+                            continue;
+                        }
+                        let Some(guard) = acquire_container(&state, cid) else {
+                            failed += 1;
+                            progress(format!("{label}: 正在被其它操作占用，已跳过"));
+                            task_set_item(
+                                &state,
+                                &task_id,
+                                index,
+                                ITEM_SKIPPED,
+                                Some("正在被其它操作占用"),
+                            );
+                            continue;
+                        };
+                        progress(format!("{label}: 开始升级"));
+                        task_set_item(&state, &task_id, index, ITEM_RUNNING, None);
+                        let upgraded = upgrade_container_inner(
+                            &client,
+                            &task_settings,
+                            cid,
+                            cancel.as_ref(),
+                            progress.as_ref(),
+                        );
+                        drop(guard);
+                        match upgraded {
+                            Ok(new_id) => {
+                                task_set_item(&state, &task_id, index, ITEM_DONE, None);
+                                {
+                                    let mut state = Module::lock(&state);
+                                    state.updates.remove(cid);
+                                }
+                                progress(format!(
+                                    "{label}: 升级完成，新容器 {}",
+                                    short_id(&new_id)
+                                ));
+                            }
+                            Err(error) => {
+                                failed += 1;
+                                progress(format!("{label}: 升级失败 {}", error.0));
+                                task_set_item(&state, &task_id, index, ITEM_FAILED, Some(&error.0));
+                            }
+                        }
+                    }
+                    if let Some((index, label)) = self_target {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err(DockerError::new("任务已中断"));
+                        }
+                        if failed > 0 {
+                            progress(format!(
+                                "{label}: 其它容器升级失败，Gately 自身暂不升级，请处理后单独升级"
+                            ));
+                            task_set_item(
+                                &state,
+                                &task_id,
+                                index,
+                                ITEM_SKIPPED,
+                                Some("其它容器升级失败，Gately 自身暂不升级"),
+                            );
+                        } else {
+                            progress(format!("{label}: Gately 自身升级辅助容器尚未实现，已跳过"));
+                            task_set_item(
+                                &state,
+                                &task_id,
+                                index,
+                                ITEM_SKIPPED,
+                                Some("Gately 自身升级辅助容器尚未实现"),
+                            );
+                            failed += 1;
+                        }
+                    }
+                    if failed > 0 {
+                        Err(DockerError::new(format!("{failed} 个容器升级失败")))
+                    } else {
+                        Ok(())
+                    }
+                })();
+                task_mark_pending_skipped(&state, &task_id, "任务已中断，未升级");
+                result
+            },
+        );
+        Ok(json_response(json!({"task": task_id})))
     }
 
     fn check_all(&self) -> Result<Response, Response> {
@@ -1150,6 +1289,235 @@ fn repo_digests(client: &Client, reference: &str) -> Result<(Vec<String>, bool),
     }
 }
 
+fn acquire_container(state: &Arc<Mutex<State>>, id: &str) -> Option<ContainerGuard> {
+    let mut locked = Module::lock(state);
+    if locked.busy.contains(id) {
+        return None;
+    }
+    locked.busy.insert(id.to_string());
+    drop(locked);
+    Some(ContainerGuard {
+        state: Arc::clone(state),
+        id: id.to_string(),
+    })
+}
+
+fn is_self_id(id: &str) -> bool {
+    detect_self_prefixes()
+        .iter()
+        .any(|prefix| !prefix.is_empty() && id.starts_with(prefix))
+}
+
+fn task_set_items(state: &Arc<Mutex<State>>, task_id: &str, ids: &[String]) {
+    let mut state = Module::lock(state);
+    if let Some(task) = state.tasks.get_mut(task_id) {
+        task.set_items(ids);
+    }
+}
+
+fn task_set_item(
+    state: &Arc<Mutex<State>>,
+    task_id: &str,
+    index: usize,
+    item_state: &str,
+    error: Option<&str>,
+) {
+    let mut state = Module::lock(state);
+    if let Some(task) = state.tasks.get_mut(task_id) {
+        task.set_item(index, item_state, error);
+    }
+}
+
+fn task_mark_pending_skipped(state: &Arc<Mutex<State>>, task_id: &str, reason: &str) {
+    let mut state = Module::lock(state);
+    if let Some(task) = state.tasks.get_mut(task_id) {
+        task.mark_pending_skipped(reason);
+    }
+}
+
+fn resolve_container_ids(client: &Client, ids: &[String]) -> Vec<String> {
+    let resolved = ids
+        .iter()
+        .map(
+            |id| match client.get_json(&format!("/containers/{}/json", esc_path(id))) {
+                Ok(info) => {
+                    let full = field_string(&info, "Id");
+                    if full.is_empty() {
+                        id.clone()
+                    } else {
+                        full
+                    }
+                }
+                Err(_) => id.clone(),
+            },
+        )
+        .collect::<Vec<_>>();
+    dedupe_ids(&resolved)
+}
+
+fn upgrade_container_inner(
+    client: &Client,
+    settings: &Settings,
+    id: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> Result<String, DockerError> {
+    let info = client
+        .get_json(&format!("/containers/{}/json", esc_path(id)))
+        .map_err(|error| DockerError::new(error.message))?;
+    let (reference, _, name) = container_image(&info)?;
+    progress(format!("开始升级，拉取 {reference}"));
+    pull_image_with_mirrors(client, settings, &reference, cancel, progress)
+        .map_err(|error| DockerError::new(format!("拉取镜像失败: {}", error.0)))?;
+    let (body, extra) = recreate_body(&info)?;
+    rebuild_container(
+        client,
+        &info,
+        name.trim_start_matches('/'),
+        name.trim_start_matches('/'),
+        body,
+        extra,
+        progress,
+    )
+}
+
+fn rebuild_container(
+    client: &Client,
+    info: &Value,
+    name: &str,
+    new_name: &str,
+    body: Value,
+    extra: Vec<NetworkAttach>,
+    progress: &dyn Fn(String),
+) -> Result<String, DockerError> {
+    let id = field_string(info, "Id");
+    if id.is_empty() {
+        return Err(DockerError::new("容器 ID 缺失，无法重建"));
+    }
+    let running = info
+        .get("State")
+        .and_then(|state| state.get("Running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let backup = format!(
+        "{}_gately_old_{}",
+        name,
+        compact_timestamp(SystemTime::now())
+    );
+    if running {
+        let path = format!("/containers/{}/stop", esc_path(&id));
+        if let Err(error) = client.request("POST", &path, None) {
+            return Err(DockerError::new(format!(
+                "停止旧容器失败: {}",
+                error.message
+            )));
+        }
+    }
+    let rename_old = |target: &str| {
+        let path = format!(
+            "/containers/{}/rename?name={}",
+            esc_path(&id),
+            query_escape(target)
+        );
+        client.request("POST", &path, None)
+    };
+    if let Err(error) = rename_old(&backup) {
+        if running {
+            let _ = client.request(
+                "POST",
+                &format!("/containers/{}/start", esc_path(&id)),
+                None,
+            );
+        }
+        return Err(DockerError::new(format!(
+            "重命名旧容器失败: {}",
+            error.message
+        )));
+    }
+    let restore = |cause: DockerError| -> DockerError {
+        progress(format!("重建失败，恢复旧容器: {}", cause.0));
+        if let Err(error) = rename_old(name) {
+            progress(format!(
+                "恢复旧容器名称失败，请手动处理 {backup}: {}",
+                error.message
+            ));
+        }
+        if running {
+            if let Err(error) = client.request(
+                "POST",
+                &format!("/containers/{}/start", esc_path(&id)),
+                None,
+            ) {
+                progress(format!("重新启动旧容器失败: {}", error.message));
+            }
+        }
+        cause
+    };
+
+    let payload = body.to_string();
+    let create_path = format!("/containers/create?name={}", query_escape(new_name));
+    let created = client
+        .request("POST", &create_path, Some(payload.as_bytes()))
+        .map_err(|error| {
+            restore(DockerError::new(format!(
+                "创建新容器失败: {}",
+                error.message
+            )))
+        })?;
+    let created = serde_json::from_slice::<Value>(&created).unwrap_or(Value::Null);
+    let new_id = field_string(&created, "Id");
+    if new_id.is_empty() {
+        return Err(restore(DockerError::new("创建新容器失败: 未返回容器 ID")));
+    }
+    let discard = |cause: DockerError| -> DockerError {
+        let _ = client.request(
+            "DELETE",
+            &format!("/containers/{}", esc_path(&new_id)),
+            None,
+        );
+        restore(cause)
+    };
+    for attach in &extra {
+        let endpoint = json!({
+            "Container": new_id,
+            "EndpointConfig": attach.endpoint,
+        })
+        .to_string();
+        let path = format!("/networks/{}/connect", esc_path(&attach.name));
+        if let Err(error) = client.request("POST", &path, Some(endpoint.as_bytes())) {
+            return Err(discard(DockerError::new(format!(
+                "连接网络 {} 失败: {}",
+                attach.name, error.message
+            ))));
+        }
+    }
+    if running {
+        let path = format!("/containers/{}/start", esc_path(&new_id));
+        if let Err(error) = client.request("POST", &path, None) {
+            return Err(discard(DockerError::new(format!(
+                "启动新容器失败: {}",
+                error.message
+            ))));
+        }
+    }
+    let path = format!("/containers/{}", esc_path(&id));
+    if let Err(error) = client.request("DELETE", &path, None) {
+        progress(format!(
+            "删除旧容器 {backup} 失败，请手动清理: {}",
+            error.message
+        ));
+    }
+    progress(format!("重建完成，新容器 {}", short_id(&new_id)));
+    Ok(new_id)
+}
+
+fn compact_timestamp(time: SystemTime) -> String {
+    rfc3339(time)
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect()
+}
+
 fn check_update_once(
     client: &Client,
     settings: &Settings,
@@ -1187,7 +1555,7 @@ fn check_update_once(
     } else {
         let cancel = AtomicBool::new(false);
         let noop: &dyn Fn(String) = &|_| {};
-        if let Err(error) = pull_once(client, settings, &reference, &cancel, noop) {
+        if let Err(error) = pull_image_with_mirrors(client, settings, &reference, &cancel, noop) {
             if is_repo_missing(&error.0) {
                 if let Ok((digests, true)) = repo_digests(client, &reference) {
                     if digests.is_empty() {
@@ -1212,6 +1580,63 @@ fn check_update_once(
     outcome.latest = latest.clone();
     outcome.has_update = !latest.is_empty() && latest != current;
     outcome
+}
+
+fn pull_image_with_mirrors(
+    client: &Client,
+    settings: &Settings,
+    reference: &str,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(String),
+) -> Result<(), DockerError> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DockerError::new("任务已中断"));
+    }
+    let mut errors = Vec::new();
+    match pull_once(client, settings, reference, cancel, progress) {
+        Ok(()) => return Ok(()),
+        Err(error) => errors.push(error.0.clone()),
+    }
+    if cancel.load(Ordering::SeqCst) || settings.mirrors.is_empty() {
+        return Err(DockerError::new(errors[0].clone()));
+    }
+    for mirror in &settings.mirrors {
+        let (mirrored, ok) = mirror_image_ref(mirror, reference);
+        if !ok {
+            continue;
+        }
+        progress(format!(
+            "直接拉取失败（{}），尝试镜像加速 {}",
+            errors[0], mirror
+        ));
+        match pull_once(client, settings, &mirrored, cancel, progress) {
+            Ok(()) => {
+                let (repo, mut tag) = original_name(reference);
+                if tag.is_empty() {
+                    tag = "latest".to_string();
+                }
+                let tag_path = format!(
+                    "/images/{}/tag?repo={}&tag={}",
+                    esc_path(&mirrored),
+                    query_escape(&repo),
+                    query_escape(&tag)
+                );
+                client
+                    .request("POST", &tag_path, None)
+                    .map_err(|error| DockerError::new(error.message))?;
+                let _ = client.request("DELETE", &format!("/images/{}", esc_path(&mirrored)), None);
+                progress(format!("已通过镜像加速 {mirror} 获取 {reference}"));
+                return Ok(());
+            }
+            Err(error) => {
+                errors.push(format!("{mirror}: {}", error.0));
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+    Err(DockerError::new(format!("拉取失败: {}", errors.join("；"))))
 }
 
 fn pull_once(
@@ -2442,6 +2867,266 @@ mod tests {
         assert_eq!(processes["titles"][1], "CMD");
         assert_eq!(processes["processes"][0][1], "postgres ********");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn http_error_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn container_upgrade_recreates_from_inspect_and_clears_update() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(64).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let request = &record.0;
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/c1/json ")
+                    || request.contains("/containers/c1full0000000001/json ")
+                {
+                    http_response(
+                        r#"{"Id":"c1full0000000001","Name":"/web","Image":"sha256:old","State":{"Running":true},"Config":{"Image":"nginx:1.27","Hostname":"c1ful","Env":["A=B"]},"HostConfig":{"NetworkMode":"bridge","Binds":[]},"Mounts":[],"NetworkSettings":{"Networks":{"bridge":{"Aliases":["web"],"IPAMConfig":{"IPv4Address":"172.17.0.2"}}}}}"#,
+                    )
+                } else if request.contains("/images/create?fromImage=nginx&tag=1.27") {
+                    http_response("{\"status\":\"Pull complete\"}\n")
+                } else if request.contains("/containers/c1full0000000001 ") {
+                    http_response("{}")
+                } else {
+                    http_response(r#"{"Id":"newc1full0002"}"#)
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("upgrade");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        {
+            let mut state = Module::lock(&module.state);
+            state.updates.insert(
+                "c1full0000000001".into(),
+                UpdateInfo {
+                    checked: Some(SystemTime::now()),
+                    has_update: true,
+                    error: String::new(),
+                    skipped: String::new(),
+                },
+            );
+        }
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/{id}/upgrade");
+        request.params.push(("id".into(), "c1".into()));
+        let response = module.handle(&request);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(json_body(&response)["id"], "newc1full0002");
+        {
+            let state = Module::lock(&module.state);
+            assert!(state.busy.is_empty());
+            assert!(!state.updates.contains_key("c1full0000000001"));
+        }
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/containers/c1full0000000001/stop ")));
+        let renamed = requests
+            .iter()
+            .find(|request| request.0.contains("/rename?name=web_gately_old_"))
+            .expect("backup rename");
+        assert!(renamed.0.contains("/containers/c1full0000000001/rename"));
+        let created = requests
+            .iter()
+            .find(|request| request.0.contains("/containers/create?name=web "))
+            .expect("create request");
+        let create_body = String::from_utf8_lossy(&created.1);
+        assert!(create_body.contains("\"HostConfig\""));
+        assert!(create_body.contains("\"NetworkingConfig\""));
+        assert!(create_body.contains("\"web\""));
+        assert!(!create_body.contains("\"Hostname\""));
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/containers/newc1full0002/start ")));
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/containers/c1full0000000001 ")));
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_upgrade_restores_old_container_when_start_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(64).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let request = &record.0;
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/c1/json ")
+                    || request.contains("/containers/c1full/json ")
+                {
+                    http_response(
+                        r#"{"Id":"c1full","Name":"/web","Image":"sha256:old","State":{"Running":true},"Config":{"Image":"nginx:1"},"HostConfig":{},"NetworkSettings":{"Networks":{}}}"#,
+                    )
+                } else if request.contains("/images/create?fromImage=nginx&tag=1") {
+                    http_response("{\"status\":\"Pull complete\"}\n")
+                } else if request.contains("/containers/badnew/start ") {
+                    http_error_response(r#"{"message":"port is already allocated"}"#)
+                } else {
+                    http_response(r#"{"Id":"badnew"}"#)
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("upgrade-rollback");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/{id}/upgrade");
+        request.params.push(("id".into(), "c1".into()));
+        let response = module.handle(&request);
+        assert_eq!(response.status, 502);
+        assert!(String::from_utf8_lossy(&response.body).contains("启动新容器失败"));
+        assert!(Module::lock(&module.state).busy.is_empty());
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/containers/badnew ")));
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/rename?name=web ")));
+        assert!(requests
+            .iter()
+            .any(|request| request.0.contains("/containers/c1full/start ")));
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_upgrade_deduplicates_ids_and_reports_task_items() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(64).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let request = &record.0;
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/c1/json ")
+                    || request.contains("/containers/c1full/json ")
+                {
+                    http_response(
+                        r#"{"Id":"c1full","Name":"/web","Image":"sha256:old","State":{"Running":true},"Config":{"Image":"nginx:1"},"HostConfig":{},"NetworkSettings":{"Networks":{}}}"#,
+                    )
+                } else if request.contains("/containers/c2/json ")
+                    || request.contains("/containers/c2full/json ")
+                {
+                    http_response(
+                        r#"{"Id":"c2full","Name":"/db","Image":"sha256:old","State":{"Running":true},"Config":{"Image":"blocked:1"},"HostConfig":{},"NetworkSettings":{"Networks":{}}}"#,
+                    )
+                } else if request.contains("/images/create?fromImage=nginx&tag=1") {
+                    http_response("{\"status\":\"Pull complete\"}\n")
+                } else if request.contains("/images/create?fromImage=blocked&tag=1") {
+                    http_response("{\"error\":\"denied\"}\n")
+                } else {
+                    http_response(r#"{"Id":"newc1"}"#)
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("upgrade-batch");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+
+        let mut empty = HttpRequest::new("POST", "/api/docker/containers/upgrade-batch");
+        empty.body = br#"{"ids":[]}"#.to_vec();
+        assert_eq!(module.handle(&empty).status, 400);
+        let mut too_many = HttpRequest::new("POST", "/api/docker/containers/upgrade-batch");
+        too_many.body = format!(
+            r#"{{"ids":[{}]}}"#,
+            (0..MAX_BATCH_UPGRADE + 1)
+                .map(|index| format!("\"c{index}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .into_bytes();
+        assert_eq!(module.handle(&too_many).status, 400);
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/upgrade-batch");
+        request.body = br#"{"ids":["c1","c1full","c2",""]}"#.to_vec();
+        let response = module.handle(&request);
+        assert_eq!(response.status, 200);
+        let task_id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &task_id);
+        assert_eq!(task["status"], TASK_ERROR);
+        assert_eq!(task["error"], "1 个容器升级失败");
+        let items = task["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "c1full");
+        assert_eq!(items[0]["state"], ITEM_DONE);
+        assert_eq!(items[1]["state"], ITEM_FAILED);
+        let lines = task["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lines.contains("web: 升级完成，新容器 newc1"));
+        assert!(lines.contains("db: 升级失败"));
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        let creates = requests
+            .iter()
+            .filter(|request| request.0.contains("/containers/create?"))
+            .count();
+        assert_eq!(creates, 1);
+        drop(requests);
+        assert!(Module::lock(&module.state).busy.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

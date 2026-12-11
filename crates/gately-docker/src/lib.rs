@@ -46,6 +46,7 @@ pub const MAX_TASK_LINES: usize = 300;
 pub const MAX_TASKS: usize = 50;
 pub const MAX_UPDATE_NAMES: usize = 20;
 pub const MAX_UNUSED_VOLUMES: usize = 200;
+pub const MAX_BATCH_UPGRADE: usize = 200;
 pub const SUMMARY_TTL: Duration = Duration::from_secs(10);
 pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1456,6 +1457,137 @@ pub fn dedupe_ids(ids: &[String]) -> Vec<String> {
         .filter(|id| !id.is_empty() && seen.insert((*id).clone()))
         .cloned()
         .collect()
+}
+
+/// 创建重建容器时需要额外连接的网络及其用户配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAttach {
+    pub name: String,
+    pub endpoint: Value,
+}
+
+/// 用旧容器的 inspect 结果构造 Docker `containers/create` 请求。
+/// 主网络放在 NetworkingConfig，其余网络由调用方在创建后逐个连接。
+pub fn recreate_body(info: &Value) -> Result<(Value, Vec<NetworkAttach>), DockerError> {
+    let mut config = info
+        .get("Config")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| DockerError::new("容器配置缺失，无法重建"))?;
+    let id = field_string(info, "Id");
+    if let Some(host) = config.get("Hostname").and_then(Value::as_str) {
+        if !host.is_empty() && id.starts_with(host) {
+            config.remove("Hostname");
+        }
+    }
+    let mut host_config = info
+        .get("HostConfig")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| DockerError::new("容器 HostConfig 缺失，无法重建"))?;
+    keep_anonymous_volumes(info, &mut host_config);
+
+    let networks = info
+        .get("NetworkSettings")
+        .and_then(|value| value.get("Networks"));
+    let mut names = object_items(networks)
+        .into_iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    if let Some(mode) = host_config
+        .get("NetworkMode")
+        .and_then(Value::as_str)
+        .filter(|mode| !mode.is_empty())
+    {
+        if let Some(index) = names.iter().position(|name| name == mode) {
+            names.swap(0, index);
+        }
+    }
+
+    let mut endpoints = Map::new();
+    let mut extra = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let network = networks
+            .and_then(|value| value.get(name))
+            .unwrap_or(&Value::Null);
+        let mut endpoint = Map::new();
+        let aliases = field_strings(network.get("Aliases"));
+        if !aliases.is_empty() {
+            endpoint.insert("Aliases".into(), strings_value(aliases));
+        }
+        if let Some(ipam) = network
+            .get("IPAMConfig")
+            .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()))
+        {
+            endpoint.insert("IPAMConfig".into(), ipam.clone());
+        }
+        let links = field_strings(network.get("Links"));
+        if !links.is_empty() {
+            endpoint.insert("Links".into(), strings_value(links));
+        }
+        if index == 0 {
+            endpoints.insert(name.clone(), Value::Object(endpoint));
+        } else {
+            extra.push(NetworkAttach {
+                name: name.clone(),
+                endpoint: Value::Object(endpoint),
+            });
+        }
+    }
+
+    let mut body = config;
+    body.insert("HostConfig".into(), Value::Object(host_config));
+    body.insert(
+        "NetworkingConfig".into(),
+        json!({"EndpointsConfig": endpoints}),
+    );
+    Ok((Value::Object(body), extra))
+}
+
+fn keep_anonymous_volumes(info: &Value, host_config: &mut Map<String, Value>) {
+    let mut covered = BTreeSet::new();
+    let mut binds = host_config
+        .get("Binds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for bind in &binds {
+        if let Some(text) = bind.as_str() {
+            let parts = text.split(':').collect::<Vec<_>>();
+            if parts.len() >= 2 {
+                covered.insert(parts[1].to_string());
+            }
+        }
+    }
+    for mount in array_items(host_config.get("Mounts")) {
+        if let Some(target) = mount.get("Target").and_then(Value::as_str) {
+            if !target.is_empty() {
+                covered.insert(target.to_string());
+            }
+        }
+    }
+    let mut added = false;
+    for mount in array_items(info.get("Mounts")) {
+        if field_string(mount, "Type") != "volume" {
+            continue;
+        }
+        let name = field_string(mount, "Name");
+        let destination = field_string(mount, "Destination");
+        if name.is_empty() || destination.is_empty() || covered.contains(&destination) {
+            continue;
+        }
+        let mut bind = format!("{name}:{destination}");
+        if !mount.get("RW").and_then(Value::as_bool).unwrap_or(false) {
+            bind.push_str(":ro");
+        }
+        binds.push(Value::String(bind));
+        covered.insert(destination);
+        added = true;
+    }
+    if added {
+        host_config.insert("Binds".into(), Value::Array(binds));
+    }
 }
 
 pub fn container_event_reason(
@@ -3698,6 +3830,51 @@ mod tests {
             "镜像引用固定了摘要，无法检查更新: nginx@sha256:abc"
         );
         assert!(SELF_REBUILD_ERROR.contains("docker compose pull"));
+    }
+
+    #[test]
+    fn recreate_body_keeps_networks_and_anonymous_volumes() {
+        let info = json!({
+            "Id": "abcdef1234567890",
+            "Config": {
+                "Image": "nginx:1.27",
+                "Hostname": "abcdef123456",
+                "Env": ["A=B"]
+            },
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "Binds": ["/host:/data"]
+            },
+            "Mounts": [
+                {"Type": "volume", "Name": "v1", "Destination": "/cache", "RW": false},
+                {"Type": "volume", "Name": "v2", "Destination": "/data", "RW": true}
+            ],
+            "NetworkSettings": {"Networks": {
+                "other": {"Aliases": ["alt"], "Links": ["svc:alias"]},
+                "bridge": {"Aliases": ["web"], "IPAMConfig": {"IPv4Address": "172.17.0.2"}}
+            }}
+        });
+        let (body, extra) = recreate_body(&info).expect("recreate body");
+        assert!(body.get("Hostname").is_none());
+        assert_eq!(body["Env"][0], "A=B");
+        assert_eq!(
+            body["HostConfig"]["Binds"][0], "/host:/data",
+            "已有挂载不应被重复追加"
+        );
+        assert_eq!(body["HostConfig"]["Binds"][1], "v1:/cache:ro");
+        let endpoints = body["NetworkingConfig"]["EndpointsConfig"]
+            .as_object()
+            .expect("endpoints");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints["bridge"]["Aliases"][0], "web");
+        assert_eq!(
+            endpoints["bridge"]["IPAMConfig"]["IPv4Address"],
+            "172.17.0.2"
+        );
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].name, "other");
+        assert_eq!(extra[0].endpoint["Aliases"][0], "alt");
+        assert_eq!(extra[0].endpoint["Links"][0], "svc:alias");
     }
 
     #[test]
