@@ -1,27 +1,127 @@
 //! 全局设置与 Go 版 `internal/app/settings.go` 的语义。
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
+use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const DEFAULT_LISTEN: &str = ":16680";
+const DEFAULT_LOG_LINES: i32 = 2000;
+const DEFAULT_LOG_FILE_MB: i32 = 2;
+const DEFAULT_ACCESS_LOG_DAYS: i32 = 7;
+const DEFAULT_ACCESS_LOG_MB: i32 = 32;
+const DEFAULT_NET_TRAFFIC_DAYS: i32 = 90;
+const DEFAULT_LOGIN_GLOBAL_LIMIT: i32 = 20;
+const DEFAULT_CONFIRM_TIMEOUT: i32 = 90;
+const DEFAULT_DENY_STATUS: i32 = 200;
+
+/// Go `internal/app.Settings` 的 1:1 字段集合；JSON 名与 Go tag 一致。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub listen: String,
+    #[serde(rename = "httpsListen")]
     pub https_listen: String,
+    #[serde(rename = "forceHTTPS")]
+    pub force_https: bool,
     pub safe_path: String,
+    pub lan_only: bool,
+    pub deny_mode: String,
+    pub deny_status: i32,
+    pub deny_page: String,
+    #[serde(rename = "gatewaySSO")]
+    pub gateway_sso: bool,
+    pub disable_proxy_headers: bool,
+    pub trusted_proxies: Vec<String>,
+    #[serde(rename = "assumeProxyHttps")]
+    pub assume_proxy_https: bool,
+    pub max_login_failures: i32,
+    pub lock_minutes: i32,
+    pub login_global_limit: i32,
+    pub confirm_timeout: i32,
+    #[serde(rename = "apiToken", skip_serializing_if = "String::is_empty")]
+    pub legacy_api_token: String,
     pub language: String,
+    #[serde(rename = "uiLanguage", skip_serializing_if = "String::is_empty")]
+    pub ui_language: String,
+    pub server_name: String,
+    #[serde(rename = "securityAck", skip_serializing_if = "String::is_empty")]
+    pub security_ack: String,
+    pub time_zone: String,
+    pub dns_servers: Vec<String>,
+    pub update_proxy: String,
+    #[serde(rename = "githubToken", skip_serializing_if = "String::is_empty")]
     pub github_token: String,
+    pub restrict_outbound: bool,
+    pub disable_update_check: bool,
+    pub log_level: String,
+    pub log_lines: i32,
+    pub disable_log_persist: bool,
+    #[serde(rename = "logFileMB")]
+    pub log_file_mb: i32,
+    #[serde(rename = "accessLogDays")]
+    pub access_log_days: i32,
+    #[serde(rename = "accessLogMB")]
+    pub access_log_mb: i32,
+    pub disable_net_traffic: bool,
+    pub net_traffic_days: i32,
+    pub log_dir: String,
+    pub gc_percent: i32,
+    pub max_procs: i32,
+    #[serde(default = "empty_third_login")]
+    pub third_login: Value,
     pub disabled_modules: Vec<String>,
+}
+
+fn empty_third_login() -> Value {
+    serde_json::json!({})
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            listen: ":16680".into(),
+            listen: DEFAULT_LISTEN.into(),
             https_listen: String::new(),
+            force_https: false,
             safe_path: String::new(),
+            lan_only: false,
+            deny_mode: String::new(),
+            deny_status: DEFAULT_DENY_STATUS,
+            deny_page: String::new(),
+            gateway_sso: false,
+            disable_proxy_headers: false,
+            trusted_proxies: Vec::new(),
+            assume_proxy_https: false,
+            max_login_failures: 0,
+            lock_minutes: 0,
+            login_global_limit: DEFAULT_LOGIN_GLOBAL_LIMIT,
+            confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
+            legacy_api_token: String::new(),
             language: "zh-CN".into(),
+            ui_language: String::new(),
+            server_name: String::new(),
+            security_ack: String::new(),
+            time_zone: String::new(),
+            dns_servers: Vec::new(),
+            update_proxy: String::new(),
             github_token: String::new(),
+            restrict_outbound: false,
+            disable_update_check: false,
+            log_level: String::new(),
+            log_lines: DEFAULT_LOG_LINES,
+            disable_log_persist: false,
+            log_file_mb: DEFAULT_LOG_FILE_MB,
+            access_log_days: DEFAULT_ACCESS_LOG_DAYS,
+            access_log_mb: DEFAULT_ACCESS_LOG_MB,
+            disable_net_traffic: false,
+            net_traffic_days: DEFAULT_NET_TRAFFIC_DAYS,
+            log_dir: String::new(),
+            gc_percent: 0,
+            max_procs: 0,
+            third_login: empty_third_login(),
             disabled_modules: Vec::new(),
         }
     }
@@ -31,21 +131,49 @@ impl Settings {
     /// 与 Go 的 `normalize()` 对齐：默认值、去空白、去重排序。
     pub fn normalize(&mut self) {
         if self.listen.trim().is_empty() {
-            self.listen = ":16680".into();
+            self.listen = DEFAULT_LISTEN.into();
         } else {
             self.listen = self.listen.trim().to_string();
         }
         self.https_listen = self.https_listen.trim().to_string();
-        self.safe_path = normalize_safe_path(&self.safe_path).unwrap_or_default();
+        if self.log_lines <= 0 {
+            self.log_lines = DEFAULT_LOG_LINES;
+        }
+        self.safe_path = self.safe_path.trim().to_string();
+        if !self.safe_path.is_empty() && !self.safe_path.starts_with('/') {
+            self.safe_path.insert(0, '/');
+        }
+        while self.safe_path.ends_with('/') {
+            self.safe_path.pop();
+        }
+        self.deny_mode = self.deny_mode.trim().to_lowercase();
+        if self.deny_status == 0
+            || (self.deny_mode != "custom" && !valid_deny_status(self.deny_status))
+        {
+            self.deny_status = DEFAULT_DENY_STATUS;
+        }
+        trim_nonempty(&mut self.trusted_proxies);
+        trim_nonempty(&mut self.dns_servers);
+        self.update_proxy = self.update_proxy.trim().to_string();
+        self.log_level = self.log_level.trim().to_lowercase();
+        self.log_dir = self.log_dir.trim().to_string();
         self.language = self.language.trim().to_string();
         if self.language.is_empty() {
             self.language = "zh-CN".into();
         }
+        normalize_simple_lang(&mut self.ui_language);
+        self.server_name = self.server_name.trim().to_string();
         self.github_token = self.github_token.trim().to_string();
         normalize_list(&mut self.disabled_modules);
+        if self.confirm_timeout < 0 {
+            self.confirm_timeout = -1;
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !valid_server_name(&self.server_name) {
+            return Err(ConfigError("服务器名称无效".into()));
+        }
         if !valid_listen(&self.listen) {
             return Err(ConfigError(format!("无效监听地址: {}", self.listen)));
         }
@@ -60,8 +188,82 @@ impl Settings {
                 return Err(ConfigError("HTTPS 与 HTTP 监听地址不能相同".into()));
             }
         }
+        if !self.trusted_proxies.iter().all(|value| valid_prefix(value)) {
+            return Err(ConfigError("可信代理地址无效".into()));
+        }
+        if self.force_https && self.https_listen.is_empty() {
+            return Err(ConfigError("强制 HTTPS 需要先设置 HTTPS 监听地址".into()));
+        }
         if !self.safe_path.is_empty() && normalize_safe_path(&self.safe_path).is_none() {
             return Err(ConfigError(format!("无效安全入口路径: {}", self.safe_path)));
+        }
+        if !matches!(
+            self.deny_mode.as_str(),
+            "" | "notfound" | "blank" | "close" | "drop" | "custom"
+        ) {
+            return Err(ConfigError(format!(
+                "未授权访问的响应方式 {} 无效",
+                self.deny_mode
+            )));
+        }
+        if !valid_deny_status(self.deny_status) {
+            return Err(ConfigError(format!(
+                "自定义页面的状态码 {} 无效",
+                self.deny_status
+            )));
+        }
+        if self.deny_page.len() > 64 * 1024 {
+            return Err(ConfigError("自定义页面不能超过 64 KB".into()));
+        }
+        if !(0..=100).contains(&self.max_login_failures) {
+            return Err(ConfigError("连续登录失败上限应在 1~100 之间".into()));
+        }
+        if !(0..=7 * 24 * 60).contains(&self.lock_minutes) {
+            return Err(ConfigError("锁定时长应在 1 分钟到 7 天之间".into()));
+        }
+        if self.login_global_limit > 10_000 {
+            return Err(ConfigError("陌生来源的失败预算不能超过 10000".into()));
+        }
+        if self.confirm_timeout > 0 && !(30..=600).contains(&self.confirm_timeout) {
+            return Err(ConfigError("配置变更的确认时限应在 30~600 秒之间".into()));
+        }
+        if !self.dns_servers.iter().all(|value| valid_dns_server(value)) {
+            return Err(ConfigError("自定义 DNS 服务器无效".into()));
+        }
+        if !self.update_proxy.is_empty() && !valid_proxy_url(&self.update_proxy) {
+            return Err(ConfigError("更新代理地址无效".into()));
+        }
+        if !self.log_level.is_empty()
+            && !matches!(self.log_level.as_str(), "debug" | "info" | "warn" | "error")
+        {
+            return Err(ConfigError(
+                "日志级别无效，可选 debug、info、warn、error".into(),
+            ));
+        }
+        if self.log_lines > 20_000 {
+            return Err(ConfigError("日志条数不能超过 20000".into()));
+        }
+        if !(0..=100).contains(&self.log_file_mb) {
+            return Err(ConfigError("日志文件上限应在 1~100 MB 之间".into()));
+        }
+        if !(0..=3650).contains(&self.access_log_days) {
+            return Err(ConfigError("访问日志保留天数应在 1~3650 之间".into()));
+        }
+        if self.access_log_mb != 0 && !(4..=(100 << 10)).contains(&self.access_log_mb) {
+            return Err(ConfigError("访问日志总大小应在 4~102400 MB 之间".into()));
+        }
+        if !(0..=365).contains(&self.net_traffic_days) {
+            return Err(ConfigError("网卡流量统计保留天数应在 1~365 之间".into()));
+        }
+        if self.log_dir.len() > 1024
+            || (!self.log_dir.is_empty() && !Path::new(&self.log_dir).is_absolute())
+        {
+            return Err(ConfigError(
+                "日志目录必须是绝对路径且不能超过 1024 字符".into(),
+            ));
+        }
+        if !(0..=1000).contains(&self.gc_percent) || !(0..=1024).contains(&self.max_procs) {
+            return Err(ConfigError("运行时参数超出范围".into()));
         }
         Ok(())
     }
@@ -156,6 +358,68 @@ fn valid_listen(value: &str) -> bool {
         return false;
     };
     port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn trim_nonempty(values: &mut Vec<String>) {
+    values.retain(|value| !value.trim().is_empty());
+    for value in values.iter_mut() {
+        *value = value.trim().to_string();
+    }
+}
+
+fn normalize_simple_lang(value: &mut String) {
+    *value = value.trim().to_string();
+}
+
+fn valid_server_name(value: &str) -> bool {
+    value.chars().count() <= 64 && !value.chars().any(char::is_control)
+}
+
+fn valid_deny_status(status: i32) -> bool {
+    matches!(status, 200 | 403 | 404 | 410 | 500 | 502 | 503)
+}
+
+fn valid_prefix(value: &str) -> bool {
+    let value = value.trim();
+    if value.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let Some((address, bits)) = value.split_once('/') else {
+        return false;
+    };
+    let max = match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => 32,
+        Ok(IpAddr::V6(_)) => 128,
+        Err(_) => return false,
+    };
+    bits.parse::<u8>().is_ok_and(|bits| bits as u32 <= max)
+}
+
+fn valid_dns_server(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if value.starts_with("https://") {
+        return value.len() > "https://".len();
+    }
+    if let Some(host) = value.strip_prefix("doh@") {
+        return !host.is_empty();
+    }
+    if value.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    host.parse::<IpAddr>().is_ok() && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn valid_proxy_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https" | "socks5") && !rest.is_empty()
 }
 
 /// 与 Go `crypto/sha256`、`crypto/hmac` 和 `base64.RawURLEncoding` 对齐的共享实现。
@@ -616,5 +880,148 @@ mod tests {
         provider.set("new");
         assert_eq!(provider.current(), "new");
         assert!(valid_listen(":16680"));
+    }
+
+    #[test]
+    fn settings_json_matches_go_field_names() {
+        let json = r#"{
+            "listen": ":18080",
+            "httpsListen": ":18443",
+            "forceHTTPS": true,
+            "safePath": "/entry",
+            "gatewaySSO": true,
+            "assumeProxyHttps": true,
+            "maxLoginFailures": 7,
+            "lockMinutes": 15,
+            "loginGlobalLimit": -1,
+            "confirmTimeout": 120,
+            "apiToken": "legacy",
+            "uiLanguage": "en-US",
+            "serverName": "nas",
+            "securityAck": "entry,https",
+            "logFileMB": 4,
+            "accessLogMB": 64,
+            "githubToken": "ghp_x",
+            "thirdLogin": {"providers": []},
+            "disabledModules": ["ftp"]
+        }"#;
+        let settings: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.https_listen, ":18443");
+        assert!(settings.force_https);
+        assert!(settings.gateway_sso);
+        assert!(settings.assume_proxy_https);
+        assert_eq!(settings.login_global_limit, -1);
+        assert_eq!(settings.server_name, "nas");
+        assert_eq!(
+            settings.third_login["providers"].as_array().unwrap().len(),
+            0
+        );
+
+        let encoded = serde_json::to_string(&settings).unwrap();
+        for key in [
+            "httpsListen",
+            "forceHTTPS",
+            "gatewaySSO",
+            "assumeProxyHttps",
+            "loginGlobalLimit",
+            "uiLanguage",
+            "serverName",
+            "securityAck",
+            "logFileMB",
+            "accessLogMB",
+            "githubToken",
+            "thirdLogin",
+        ] {
+            assert!(
+                encoded.contains(&format!("\"{key}\"")),
+                "缺少 JSON 字段 {key}"
+            );
+        }
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn settings_normalize_matches_go_defaults() {
+        let mut settings = Settings {
+            confirm_timeout: -5,
+            deny_mode: " CUSTOM ".into(),
+            deny_status: 0,
+            trusted_proxies: vec![" 10.0.0.1 ".into(), " ".into()],
+            dns_servers: vec![" 1.1.1.1 ".into(), " ".into()],
+            update_proxy: " socks5://127.0.0.1:1080 ".into(),
+            log_level: " INFO ".into(),
+            ui_language: " en ".into(),
+            server_name: " nas ".into(),
+            disabled_modules: vec!["ftp".into(), "ftp".into(), " ".into()],
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.confirm_timeout, -1);
+        assert_eq!(settings.deny_mode, "custom");
+        assert_eq!(settings.deny_status, 200);
+        assert_eq!(settings.trusted_proxies, vec!["10.0.0.1"]);
+        assert_eq!(settings.dns_servers, vec!["1.1.1.1"]);
+        assert_eq!(settings.update_proxy, "socks5://127.0.0.1:1080");
+        assert_eq!(settings.log_level, "info");
+        assert_eq!(settings.ui_language, "en");
+        assert_eq!(settings.server_name, "nas");
+        assert_eq!(settings.disabled_modules, vec!["ftp"]);
+        assert_eq!(settings.login_global_limit, 20);
+        assert_eq!(settings.log_lines, 2000);
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn settings_validate_covers_go_bounds() {
+        assert!(Settings {
+            force_https: true,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            force_https: true,
+            https_listen: ":18443".into(),
+            ..Settings::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(Settings {
+            max_login_failures: 101,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            login_global_limit: 10_001,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            confirm_timeout: 29,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            log_level: "trace".into(),
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            trusted_proxies: vec!["not-an-ip".into()],
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Settings {
+            update_proxy: "ftp://proxy".into(),
+            ..Settings::default()
+        }
+        .validate()
+        .is_err());
     }
 }
