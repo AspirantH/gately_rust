@@ -219,6 +219,27 @@ pub fn registry_auth(settings: &Settings, reference: &str) -> String {
     String::new()
 }
 
+/// 构建接口使用的所有仓库凭据配置，编码方式与 Go `registryConfig` 一致。
+pub fn registry_config(settings: &Settings) -> String {
+    let mut config = Map::new();
+    for registry in &settings.registries {
+        if registry.server.trim().is_empty() {
+            continue;
+        }
+        config.insert(
+            registry.server.clone(),
+            json!({
+                "username": registry.username,
+                "password": registry.password,
+            }),
+        );
+    }
+    if config.is_empty() {
+        return String::new();
+    }
+    base64::engine::general_purpose::URL_SAFE.encode(json!(config).to_string())
+}
+
 pub fn normalize_proxy(setting: &str) -> String {
     let setting = setting.trim();
     match setting.to_lowercase().as_str() {
@@ -968,6 +989,53 @@ pub fn build_output_lines(value: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn write_tar_str(target: &mut [u8], value: &str) {
+    let bytes = value.as_bytes();
+    let len = bytes.len().min(target.len().saturating_sub(1));
+    target[..len].copy_from_slice(&bytes[..len]);
+}
+
+fn write_tar_octal(target: &mut [u8], value: u64) {
+    let text = format!("{value:0width$o}", width = target.len() - 1);
+    let bytes = text.as_bytes();
+    target[..bytes.len()].copy_from_slice(bytes);
+    target[bytes.len()] = 0;
+}
+
+/// 把内联 Dockerfile 打成最小 USTAR 构建上下文，等价 Go `buildInlineContext`。
+pub fn build_inline_context(dockerfile: &str) -> Vec<u8> {
+    let data = dockerfile.as_bytes();
+    let mut header = [0u8; 512];
+    write_tar_str(&mut header[0..100], "Dockerfile");
+    write_tar_octal(&mut header[100..108], 0o644);
+    write_tar_octal(&mut header[108..116], 0);
+    write_tar_octal(&mut header[116..124], 0);
+    write_tar_octal(&mut header[124..136], data.len() as u64);
+    write_tar_octal(
+        &mut header[136..148],
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    );
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u64 = header.iter().map(|byte| *byte as u64).sum();
+    let checksum_text = format!("{checksum:06o}");
+    header[148..154].copy_from_slice(checksum_text.as_bytes());
+    header[154] = 0;
+    header[155] = b' ';
+
+    let mut out = header.to_vec();
+    out.extend_from_slice(data);
+    let padding = (512 - data.len() % 512) % 512;
+    out.resize(out.len() + padding, 0);
+    out.extend_from_slice(&[0u8; 1024]);
+    out
 }
 
 pub fn safe_filename(value: &str) -> String {
@@ -4145,5 +4213,55 @@ mod tests {
             ..JsonMessage::default()
         };
         assert_eq!(streaming.error_text(), "denied");
+    }
+
+    #[test]
+    fn registry_config_and_inline_context_match_go_shape() {
+        let mut settings = Settings::default();
+        settings.registries.push(Registry {
+            server: "ghcr.io".into(),
+            username: "gh".into(),
+            password: "token".into(),
+        });
+        settings.registries.push(Registry {
+            server: "".into(),
+            username: "ignored".into(),
+            password: "ignored".into(),
+        });
+        let config = registry_config(&settings);
+        let decoded = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE,
+            config.as_bytes(),
+        )
+        .expect("base64");
+        let value: Value = serde_json::from_slice(&decoded).expect("config json");
+        assert_eq!(value["ghcr.io"]["username"], "gh");
+        assert_eq!(value["ghcr.io"]["password"], "token");
+        assert!(value.get("").is_none());
+        assert_eq!(registry_config(&Settings::default()), "");
+
+        let tar = build_inline_context("FROM scratch\n");
+        assert_eq!(tar.len(), 512 + 512 + 1024);
+        assert_eq!(&tar[0..10], b"Dockerfile");
+        assert_eq!(&tar[257..265], b"ustar\x0000");
+        assert_eq!(&tar[512..524], b"FROM scratch");
+        let octal = |start: usize, len: usize| -> u64 {
+            let mut value = 0u64;
+            for byte in &tar[start..start + len] {
+                match byte {
+                    b'0'..=b'7' => value = value * 8 + u64::from(byte - b'0'),
+                    _ if *byte == 0 || *byte == b' ' => break,
+                    _ => panic!("invalid octal field"),
+                }
+            }
+            value
+        };
+        assert_eq!(octal(100, 8), 0o644);
+        assert_eq!(octal(124, 12), 13);
+        let stored_checksum = octal(148, 8);
+        let mut header = tar[..512].to_vec();
+        header[148..156].fill(b' ');
+        let computed: u64 = header.iter().map(|byte| u64::from(*byte)).sum();
+        assert_eq!(stored_checksum, computed);
     }
 }

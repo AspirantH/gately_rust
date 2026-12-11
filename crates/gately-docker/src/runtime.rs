@@ -7,12 +7,21 @@ use gately_config::Store;
 use gately_module::{
     Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Runtime,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct BuildRequest {
+    tag: String,
+    dockerfile: String,
+    git_url: String,
+    build_args: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -142,6 +151,8 @@ impl Module {
             ("POST", "/prune") => self.prune(request),
             ("POST", "/images/pull") => self.image_pull(request),
             ("POST", "/images/push") => self.image_push(request),
+            ("POST", "/images/load") => self.image_load(request),
+            ("POST", "/images/build") => self.image_build(request),
             ("POST", "/images/search") => self.search_images(request),
             ("POST", "/networks") => self.create_network(request),
             ("POST", "/volumes") => self.create_volume(request),
@@ -415,6 +426,112 @@ impl Module {
                 let result = client.request_stream("POST", &path, &headers, None, |message| {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(ApiError::new("任务已中断"));
+                    }
+                    throttle.add(&message);
+                    Ok(())
+                });
+                throttle.flush();
+                result.map_err(|error| DockerError::new(error.message))
+            },
+        );
+        Ok(json_response(json!({"task": id})))
+    }
+
+    fn image_load(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let settings = state_settings(&self.state)?;
+        let client = Self::client_from_settings(&settings)?;
+        let mut output = String::new();
+        client
+            .request_stream(
+                "POST",
+                "/images/load?quiet=0",
+                &[("Content-Type", "application/x-tar")],
+                Some(&request.body),
+                |message| {
+                    let text = message.stream.trim();
+                    let text = if text.is_empty() {
+                        message.status.trim()
+                    } else {
+                        text
+                    };
+                    if !text.is_empty() {
+                        output.push_str(text);
+                        output.push('\n');
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(api_error_response)?;
+        Ok(json_response(json!({"output": output.trim().to_string()})))
+    }
+
+    fn image_build(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let settings = state_settings(&self.state)?;
+        let body: BuildRequest = parse_body(request)?;
+        let tag = body.tag.trim().to_string();
+        if tag.is_empty() {
+            return Err(json_error(400, "镜像标签不能为空"));
+        }
+        let git_url = body.git_url.trim().to_string();
+        let dockerfile_empty = body.dockerfile.trim().is_empty();
+        if dockerfile_empty == git_url.is_empty() {
+            return Err(json_error(400, "dockerfile 与 gitUrl 必须二选一"));
+        }
+        let context = if dockerfile_empty {
+            Vec::new()
+        } else {
+            build_inline_context(&body.dockerfile)
+        };
+        let client = Self::client_from_settings(&settings)?;
+        let auth = registry_config(&settings);
+        let mut query = BTreeMap::new();
+        query.insert("rm", "1".to_string());
+        query.insert("t", tag.clone());
+        if !git_url.is_empty() {
+            query.insert("remote", git_url);
+        }
+        if !body.build_args.is_empty() {
+            query.insert("buildargs", json!(&body.build_args).to_string());
+        }
+        let path = format!(
+            "/build?{}",
+            query
+                .iter()
+                .map(|(key, value)| format!("{key}={}", query_escape(value)))
+                .collect::<Vec<_>>()
+                .join("&")
+        );
+        let id = self.start_task_with(
+            "build",
+            format!("构建镜像 {tag}"),
+            move |cancel, progress| {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(DockerError::new("任务已中断"));
+                }
+                let throttle_progress = Arc::clone(&progress);
+                let mut throttle = ProgressThrottle::new(
+                    move |line| throttle_progress(line),
+                    Duration::from_secs(1),
+                );
+                let line_progress = Arc::clone(&progress);
+                let mut headers: Vec<(&str, &str)> = Vec::new();
+                if !auth.is_empty() {
+                    headers.push(("X-Registry-Config", auth.as_str()));
+                }
+                if !context.is_empty() {
+                    headers.push(("Content-Type", "application/x-tar"));
+                }
+                let payload = if context.is_empty() {
+                    None
+                } else {
+                    Some(context.as_slice())
+                };
+                let result = client.request_stream("POST", &path, &headers, payload, |message| {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(ApiError::new("任务已中断"));
+                    }
+                    for line in message.stream_lines() {
+                        line_progress(line);
                     }
                     throttle.add(&message);
                     Ok(())
@@ -1444,6 +1561,22 @@ mod tests {
         Some(String::from_utf8_lossy(&raw).into_owned())
     }
 
+    fn record_request_with_body(stream: &mut impl Read) -> Option<(String, Vec<u8>)> {
+        let header = record_request(stream)?;
+        let length = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).ok()?;
+        Some((header, body))
+    }
+
     #[test]
     fn image_pull_and_push_run_as_background_json_stream_tasks() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1620,6 +1753,142 @@ mod tests {
             .iter()
             .any(|request| request
                 .contains("DELETE /v1.41/images/mirror.local/library/nginx:latest")));
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_load_streams_daemon_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(4).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let response = if record.0.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#)
+                } else {
+                    http_response(
+                        "{\"stream\":\"Loaded image: nginx\\n\"}\n{\"status\":\"Done\"}\n",
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("image-load");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let mut request = HttpRequest::new("POST", "/api/docker/images/load");
+        request.body = b"tar-bytes".to_vec();
+        let response = module.handle(&request);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["output"], "Loaded image: nginx\nDone");
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        let load = requests
+            .iter()
+            .find(|record| record.0.contains("/images/load?quiet=0"))
+            .expect("load request");
+        assert!(load.0.contains("Content-Type: application/x-tar"));
+        assert_eq!(load.1, b"tar-bytes");
+        drop(requests);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_build_inline_and_remote_tasks_follow_go_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(8).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let response = if record.0.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.41","MinAPIVersion":"1.24"}"#)
+                } else {
+                    http_response("{\"stream\":\"Step 1/1 : FROM scratch\\n\"}\n")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("image-build");
+        let module = module(&dir);
+        configure_daemon(
+            &module,
+            addr,
+            r#","registries":[{"server":"ghcr.io","username":"gh","password":"token"}]"#,
+        );
+
+        let mut invalid_tag = HttpRequest::new("POST", "/api/docker/images/build");
+        invalid_tag.body = br#"{"tag":" ","dockerfile":"FROM scratch"}"#.to_vec();
+        assert_eq!(module.handle(&invalid_tag).status, 400);
+        let mut invalid_source = HttpRequest::new("POST", "/api/docker/images/build");
+        invalid_source.body = br#"{"tag":"demo:1"}"#.to_vec();
+        assert_eq!(module.handle(&invalid_source).status, 400);
+
+        let mut inline = HttpRequest::new("POST", "/api/docker/images/build");
+        inline.body =
+            br#"{"tag":"demo:1","dockerfile":"FROM scratch\n","buildArgs":{"A":"B"}}"#.to_vec();
+        let response = module.handle(&inline);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"], TASK_DONE);
+        assert!(task["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .any(|line| line == "Step 1/1 : FROM scratch"));
+
+        let mut remote = HttpRequest::new("POST", "/api/docker/images/build");
+        remote.body = br#"{"tag":"demo:2","gitUrl":"https://example.com/repo.git"}"#.to_vec();
+        let response = module.handle(&remote);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        assert_eq!(wait_task(&module, &id)["status"], TASK_DONE);
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        let inline = requests
+            .iter()
+            .find(|record| record.0.contains("t=demo%3A1"))
+            .expect("inline build request");
+        assert!(inline.0.contains("rm=1"));
+        assert!(inline.0.contains("buildargs=%7B%22A%22%3A%22B%22%7D"));
+        assert!(inline.0.contains("Content-Type: application/x-tar"));
+        assert!(inline.0.contains("X-Registry-Config:"));
+        assert!(inline.1.windows(10).any(|window| window == b"Dockerfile"));
+        assert!(inline.1.windows(12).any(|window| window == b"FROM scratch"));
+
+        let remote = requests
+            .iter()
+            .find(|record| record.0.contains("t=demo%3A2"))
+            .expect("remote build request");
+        assert!(remote
+            .0
+            .contains("remote=https%3A%2F%2Fexample.com%2Frepo.git"));
+        assert!(remote.1.is_empty());
         drop(requests);
         let _ = fs::remove_dir_all(&dir);
     }
