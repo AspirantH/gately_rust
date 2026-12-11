@@ -549,7 +549,12 @@ version = "0.1.0"
 name = "gately-webterminal"
 version = "0.1.0"
 dependencies = [
+ "gately-auth",
+ "gately-config",
+ "gately-logbuf",
  "gately-module",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

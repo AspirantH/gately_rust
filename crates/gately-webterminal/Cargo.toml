@@ -5,4 +5,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+gately-auth = { path = "../gately-auth" }
+gately-config = { path = "../gately-config" }
+gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

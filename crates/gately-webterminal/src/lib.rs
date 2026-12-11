@@ -4,11 +4,14 @@
 //! 会话帧/回放/过期规则、SFTP 路径安全与排序、主机密钥展示规则、完整路由契约。
 //! SSH/Telnet/本机 Shell/SFTP 的真实执行器、WebSocket 与 HTTP 处理器留到执行器阶段。
 
-use gately_module::{Env, Module as ModuleTrait, ModuleError, Route, Runtime};
+use gately_module::Route;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as FmtWrite};
-use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
+
+mod runtime;
+pub use runtime::Module;
 
 pub const ID: &str = "webterminal";
 pub const TITLE: &str = "Web 终端";
@@ -63,6 +66,26 @@ pub const CERT_ALGO_ECDSA_384: &str = "ecdsa-sha2-nistp384-cert-v01@openssh.com"
 pub const CERT_ALGO_ECDSA_521: &str = "ecdsa-sha2-nistp521-cert-v01@openssh.com";
 pub const CERT_SUFFIX: &str = "-cert-v01@openssh.com";
 
+mod raw_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(raw: &str, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+        value.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebTerminalError(pub String);
 
@@ -106,7 +129,8 @@ fn normalize_group(group: &mut String) -> Result<(), WebTerminalError> {
 }
 
 /// Go 的 `Settings.normalize`：补默认值并把数值限制在合理范围内。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub allow_local_shell: bool,
     pub max_sessions: i32,
@@ -161,9 +185,11 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Proxy {
     pub enabled: bool,
+    #[serde(rename = "type")]
     pub typ: String,
     pub host: String,
     pub port: i32,
@@ -210,7 +236,8 @@ impl Proxy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SSHConfig {
     pub host: String,
     pub port: i32,
@@ -229,7 +256,8 @@ pub struct SSHConfig {
     pub proxy: Proxy,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct TelnetConfig {
     pub host: String,
     pub port: i32,
@@ -239,18 +267,21 @@ pub struct TelnetConfig {
     pub proxy: Proxy,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct LocalConfig {
     pub shell: String,
     pub work_dir: String,
     pub env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Connection {
     pub key: String,
     pub name: String,
     pub group: String,
+    #[serde(rename = "type")]
     pub typ: String,
     pub ssh: SSHConfig,
     pub telnet: TelnetConfig,
@@ -261,7 +292,8 @@ pub struct Connection {
     pub quick_access_dirs: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Credential {
     pub key: String,
     pub name: String,
@@ -275,7 +307,8 @@ pub struct Credential {
     pub enable: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Shortcut {
     pub name: String,
     pub command: String,
@@ -283,11 +316,13 @@ pub struct Shortcut {
 }
 
 /// Go 的 `fileConfig`；`split_layout` 保存原始 JSON 文本。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct FileConfig {
     pub settings: Settings,
     pub connections: Vec<Connection>,
     pub shortcuts: Vec<Shortcut>,
+    #[serde(with = "raw_json")]
     pub split_layout: String,
     pub security: Security,
     pub credentials: Vec<Credential>,
@@ -316,10 +351,13 @@ impl FileConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Security {
     pub agreement_accepted: bool,
+    #[serde(rename = "twoFAEnable")]
     pub two_fa_enable: bool,
+    #[serde(rename = "twoFAKey")]
     pub two_fa_key: String,
 }
 
@@ -333,14 +371,15 @@ pub enum AccessDecision {
 pub fn access_decision(security: &Security, verified: bool) -> AccessDecision {
     if !security.agreement_accepted {
         AccessDecision::NeedAgreement
-    } else if security.two_fa_enable && !verified {
+    } else if security.two_fa_enable && !security.two_fa_key.is_empty() && !verified {
         AccessDecision::NeedTwoFactor
     } else {
         AccessDecision::Allow
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecurityView {
     pub agreement_accepted: bool,
     pub two_fa_enable: bool,
@@ -1199,69 +1238,12 @@ pub fn routes() -> Vec<Route> {
     all
 }
 
-#[derive(Debug)]
-pub struct Module {
-    config_dir: PathBuf,
-    initialized: bool,
-    started: bool,
-    stopped: bool,
-}
-
-impl Default for Module {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Module {
-    pub fn new() -> Self {
-        Self {
-            config_dir: PathBuf::new(),
-            initialized: false,
-            started: false,
-            stopped: false,
-        }
-    }
-}
-
-impl ModuleTrait for Module {
-    fn id(&self) -> &'static str {
-        ID
-    }
-
-    fn title(&self) -> &'static str {
-        TITLE
-    }
-
-    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
-        self.config_dir = env.config_dir.clone();
-        self.initialized = true;
-        Ok(())
-    }
-
-    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
-        if runtime.is_cancelled() {
-            return Err(ModuleError("runtime cancelled".into()));
-        }
-        self.started = true;
-        self.stopped = false;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), ModuleError> {
-        self.started = false;
-        self.stopped = true;
-        Ok(())
-    }
-
-    fn routes(&self) -> Vec<Route> {
-        routes()
-    }
-}
+// 运行时 Module、配置持久化与 HTTP 处理器位于 `runtime.rs`。
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gately_module::Module as _;
 
     fn key_material() -> String {
         "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZWQyNTUxOQAAACBb\n-----END OPENSSH PRIVATE KEY-----\n".to_string()
