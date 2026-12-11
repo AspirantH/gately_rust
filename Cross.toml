@@ -1,7 +1,10 @@
 # cross 的 main 标签没有发布 MIPS/MIPSEL musl 镜像；edge 标签提供这两个目标的交叉工具链。
+# 这两个目标也没有预编译 rust-std，需要从 nightly rust-src 构建标准库。
 # 其他目标继续使用 cross 默认镜像，避免不必要的工具链变化。
 [target.mips-unknown-linux-musl]
 image = ":edge"
+build-std = true
 
 [target.mipsel-unknown-linux-musl]
 image = ":edge"
+build-std = true

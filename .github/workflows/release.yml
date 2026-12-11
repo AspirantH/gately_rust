@@ -34,6 +34,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 安装 cross
         run: cargo install cross --git https://github.com/cross-rs/cross --locked
+      - name: 安装 MIPS build-std 工具链
+        run: rustup toolchain install nightly --profile minimal --component rust-src
       - name: 校验并设置版本
         run: |
           set -eu
@@ -66,13 +68,25 @@ jobs:
             arch=$1
             target=$2
             os=$3
-            if [ "$os" = windows ]; then
-              RUSTFLAGS="-C link-self-contained=yes" cross build --release --locked --bin gately --target "$target"
-            else
-              cross build --release --locked --bin gately --target "$target"
-            fi
-            bin="target/$target/release/gately"
-            [ "$os" = windows ] && bin="target/$target/release/gately.exe"
+            build_dir="$GITHUB_WORKSPACE/target/cross/$target"
+            case "$target" in
+              mips-unknown-linux-musl)
+                # cross-rs#1322：mips build-std 在较高 opt-level 下会触发 LLVM 符号错误。
+                RUSTFLAGS="-C opt-level=1" cross +nightly build --release --locked --bin gately --target "$target" --target-dir "$build_dir"
+                ;;
+              mipsel-unknown-linux-musl)
+                cross +nightly build --release --locked --bin gately --target "$target" --target-dir "$build_dir"
+                ;;
+              *)
+                if [ "$os" = windows ]; then
+                  RUSTFLAGS="-C link-self-contained=yes" cross build --release --locked --bin gately --target "$target" --target-dir "$build_dir"
+                else
+                  cross build --release --locked --bin gately --target "$target" --target-dir "$build_dir"
+                fi
+                ;;
+            esac
+            bin="$build_dir/$target/release/gately"
+            [ "$os" = windows ] && bin="$build_dir/$target/release/gately.exe"
             if [ "$os" = linux ]; then
               mkdir -p "$RUNNER_TEMP/linux-bin/$arch"
               install -m 0755 "$bin" "$RUNNER_TEMP/linux-bin/$arch/gately"
