@@ -182,16 +182,30 @@ impl AppHandler {
                     "/api/account/totp" => Some(self.totp_status()),
                     "/api/account/users" => Some(self.user_list_view()),
                     "/api/account/passkeys" => Some(self.passkey_list_view()),
+                    "/api/system/confirm" => Some(json_response(app.confirm_view())),
+                    "/api/history" => Some(self.handle_history_list(&app)),
+                    path if match_path("/api/history/{name}/{id}/diff", path).is_some() => {
+                        let params = match_path("/api/history/{name}/{id}/diff", path).unwrap();
+                        Some(self.handle_history_diff(&app, &params[0].1, &params[1].1))
+                    }
                     _ => None,
                 };
             }
-            "POST" => return self.handle_admin_post(&app, &path, request),
-            "DELETE" => return self.handle_admin_delete(&app, &path),
+            "POST" => return self.handle_admin_post(&mut app, &path, request),
+            "DELETE" => return self.handle_admin_delete(&mut app, &path),
             "PUT" => {}
             _ => return None,
         }
         match path.as_str() {
             "/api/system/settings" => {
+                let confirm_requested = request
+                    .header("x-gately-confirm")
+                    .is_some_and(|value| value.trim() == "1");
+                let old_settings = if confirm_requested {
+                    fs::read(app.config_dir().join("gately.json")).ok()
+                } else {
+                    None
+                };
                 let mut body = match parse_json_body(request) {
                     Ok(body) => body,
                     Err(response) => return Some(response),
@@ -219,7 +233,21 @@ impl AppHandler {
                     }
                 }
                 match app.update_settings(next) {
-                    Ok(_) => Some(self.settings_view(&app)),
+                    Ok(_) => {
+                        if confirm_requested {
+                            let current = fs::read(app.config_dir().join("gately.json")).ok();
+                            if old_settings.as_deref() != current.as_deref() {
+                                let files = HashMap::from([(
+                                    "gately".to_owned(),
+                                    old_settings.and_then(|bytes| String::from_utf8(bytes).ok()),
+                                )]);
+                                if let Err(error) = app.begin_confirm(files) {
+                                    return Some(json_error(500, &error.0));
+                                }
+                            }
+                        }
+                        Some(self.settings_view(&app))
+                    }
                     Err(error) => Some(json_error(400, &error.0)),
                 }
             }
@@ -279,6 +307,7 @@ impl AppHandler {
             }
             "/api/account" => Some(self.handle_account_put(request)),
             "/api/account/password-login" => Some(self.handle_password_login_put(request)),
+            "/api/system/security/ack" => Some(self.handle_security_ack(&mut app, request)),
             _ => match_path("/api/account/users/{name}", path.as_str())
                 .map(|params| self.handle_user_password(request, &params[0].1)),
         }
@@ -382,7 +411,7 @@ impl AppHandler {
         }
     }
 
-    fn handle_admin_post(&self, _app: &App, path: &str, request: &Request) -> Option<Response> {
+    fn handle_admin_post(&self, app: &mut App, path: &str, request: &Request) -> Option<Response> {
         match path {
             "/api/account/password-check" => Some(self.handle_password_check(request)),
             "/api/account/sessions/revoke" => Some(self.handle_sessions_revoke()),
@@ -390,13 +419,143 @@ impl AppHandler {
             "/api/account/totp/enable" => Some(self.handle_totp_enable(request)),
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
+            "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
+            path if match_path("/api/history/{name}/{id}/restore", path).is_some() => {
+                let params = match_path("/api/history/{name}/{id}/restore", path).unwrap();
+                Some(self.handle_history_restore(app, &params[0].1, &params[1].1))
+            }
             _ => None,
         }
     }
 
-    fn handle_admin_delete(&self, _app: &App, path: &str) -> Option<Response> {
+    fn handle_admin_delete(&self, _app: &mut App, path: &str) -> Option<Response> {
         let params = match_path("/api/account/users/{name}", path)?;
         Some(self.handle_user_delete(&params[0].1))
+    }
+
+    fn handle_security_ack(&self, app: &mut App, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let acknowledged = body
+            .get("acknowledged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let snapshot = self.account_snapshot();
+        let exposed =
+            listen_exposed(&app.settings().listen) || request_from_public(client_ip(request));
+        let status = compute_security(&snapshot, app.settings(), exposed, request_secure(request));
+        let ack = if acknowledged {
+            if status["level"] != json!("warn") {
+                return json_error(400, "只有“建议加固”级别的提醒可以忽略，高风险问题需要处理");
+            }
+            let mut ids: Vec<String> = status["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["status"] != "ok" && item["points"].as_u64().unwrap_or(0) > 0)
+                .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                .collect();
+            ids.sort();
+            ids.join(",")
+        } else {
+            String::new()
+        };
+        if let Err(error) = app.set_security_ack(&ack) {
+            return json_error(500, &error.0);
+        }
+        json_response(security_view(app, &snapshot, request))
+    }
+
+    fn handle_confirm_rollback(&self, app: &mut App) -> Response {
+        match app.rollback_pending() {
+            Ok(true) => json_response(json!({"ok": true})),
+            Ok(false) => json_error(409, "没有待确认的配置变更"),
+            Err(error) => json_error(500, &format!("回滚失败: {}", error.0)),
+        }
+    }
+
+    fn handle_history_list(&self, app: &App) -> Response {
+        let titles: HashMap<&str, &str> = app
+            .entries
+            .iter()
+            .map(|entry| (entry.id, entry.title))
+            .collect();
+        let root = app.config_dir().join("history");
+        let mut out = Vec::new();
+        if let Ok(read_dir) = fs::read_dir(root) {
+            for entry in read_dir.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !gately_config::valid_name(&name) || history_skipped(&name) {
+                    continue;
+                }
+                let versions = history_versions(app.config_dir(), &name);
+                if versions.is_empty() {
+                    continue;
+                }
+                let mut item = json!({"name": name, "versions": versions});
+                if let Some(title) = titles.get(name.as_str()) {
+                    item["title"] = json!(title);
+                }
+                out.push(item);
+            }
+        }
+        out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        json_response(Value::Array(out))
+    }
+
+    fn handle_history_diff(&self, app: &App, name: &str, id: &str) -> Response {
+        if !gately_config::valid_name(name) || !valid_version_id(id) {
+            return json_error(404, "历史版本不存在");
+        }
+        let path = app
+            .config_dir()
+            .join("history")
+            .join(name)
+            .join(format!("{id}.json"));
+        let old = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return json_error(404, "历史版本不存在")
+            }
+            Err(error) => return json_error(500, &error.to_string()),
+        };
+        let current = fs::read(app.config_dir().join(format!("{name}.json"))).unwrap_or_default();
+        let lines = line_diff(
+            &String::from_utf8_lossy(&old),
+            &String::from_utf8_lossy(&current),
+        );
+        json_response(json!({"lines": lines}))
+    }
+
+    fn handle_history_restore(&self, app: &mut App, name: &str, id: &str) -> Response {
+        if !gately_config::valid_name(name) || !valid_version_id(id) {
+            return json_error(404, "历史版本不存在");
+        }
+        let path = app
+            .config_dir()
+            .join("history")
+            .join(name)
+            .join(format!("{id}.json"));
+        let old = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return json_error(404, "历史版本不存在")
+            }
+            Err(error) => return json_error(500, &error.to_string()),
+        };
+        let store = match Store::open(app.config_dir()) {
+            Ok(store) => store.with_history(30),
+            Err(error) => return json_error(500, &error.0),
+        };
+        if let Err(error) = store.save_raw(name, &old) {
+            return json_error(500, &error.0);
+        }
+        if let Err(error) = app.discard_pending_confirm() {
+            return json_error(500, &error.0);
+        }
+        json_response(json!({"ok": true}))
     }
 
     fn handle_password_check(&self, request: &Request) -> Response {
@@ -694,6 +853,163 @@ fn json_response(value: Value) -> Response {
     Response::json(200, value.to_string())
 }
 
+const HISTORY_SKIP: &[&str] = &[
+    "account",
+    "tokens",
+    "migrations",
+    "updatecheck",
+    "loginips",
+    "gatewayorigins",
+    "onboarding",
+    "uitheme",
+];
+
+fn history_skipped(name: &str) -> bool {
+    HISTORY_SKIP.contains(&name)
+}
+
+fn valid_version_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.iter().all(u8::is_ascii_digit) {
+        return !id.is_empty();
+    }
+    bytes.len() == 26
+        && bytes[8] == b'T'
+        && bytes[15] == b'.'
+        && bytes[25] == b'Z'
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+        && bytes[16..25].iter().all(u8::is_ascii_digit)
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + i64::from(month <= 2), month, day)
+}
+
+fn format_version_time(id: &str) -> String {
+    let bytes = id.as_bytes();
+    if bytes.len() == 26 && bytes[8] == b'T' && bytes[15] == b'.' && bytes[25] == b'Z' {
+        return format!(
+            "{}-{}-{}T{}:{}:{}.{}Z",
+            &id[0..4],
+            &id[4..6],
+            &id[6..8],
+            &id[9..11],
+            &id[11..13],
+            &id[13..15],
+            &id[16..25]
+        );
+    }
+    if let Ok(nanos) = id.parse::<u128>() {
+        let seconds = (nanos / 1_000_000_000) as i64;
+        let days = seconds.div_euclid(86_400);
+        let rest = seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        return format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
+            rest / 3600,
+            rest % 3600 / 60,
+            rest % 60,
+            nanos % 1_000_000_000
+        );
+    }
+    id.to_owned()
+}
+
+fn history_versions(config_dir: &Path, name: &str) -> Vec<Value> {
+    let mut versions = Vec::new();
+    let dir = config_dir.join("history").join(name);
+    if let Ok(read_dir) = fs::read_dir(dir) {
+        for entry in read_dir.filter_map(Result::ok) {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = file.strip_suffix(".json") else {
+                continue;
+            };
+            if !valid_version_id(id) {
+                continue;
+            }
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            versions.push(json!({
+                "id": id,
+                "time": format_version_time(id),
+                "size": size,
+            }));
+        }
+    }
+    versions.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    versions
+}
+
+fn split_diff_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.trim_end_matches('\n')
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn line_diff(old: &str, current: &str) -> Vec<Value> {
+    let before = split_diff_lines(old);
+    let after = split_diff_lines(current);
+    let (n, m) = (before.len(), after.len());
+    if n.saturating_mul(m) > 4_000_000 {
+        let mut lines = Vec::with_capacity(n + m);
+        for text in before {
+            lines.push(json!({"op": "-", "text": text}));
+        }
+        for text in after {
+            lines.push(json!({"op": "+", "text": text}));
+        }
+        return lines;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if before[i] == after[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut lines = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if before[i] == after[j] {
+            lines.push(json!({"op": " ", "text": before[i]}));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            lines.push(json!({"op": "-", "text": before[i]}));
+            i += 1;
+        } else {
+            lines.push(json!({"op": "+", "text": after[j]}));
+            j += 1;
+        }
+    }
+    while i < n {
+        lines.push(json!({"op": "-", "text": before[i]}));
+        i += 1;
+    }
+    while j < m {
+        lines.push(json!({"op": "+", "text": after[j]}));
+        j += 1;
+    }
+    lines
+}
+
 fn auth_error_response(error: AuthError) -> Response {
     json_error(400, &error.to_string())
 }
@@ -813,6 +1129,29 @@ fn load_file_settings(config_dir: &Path) -> Result<Settings, AppError> {
     Ok(settings)
 }
 
+fn load_pending_confirm(config_dir: &Path) -> Option<PendingConfirm> {
+    let bytes = fs::read(config_dir.join("pending-confirm.state")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingConfirm {
+    id: String,
+    configs: Vec<String>,
+    deadline: i64,
+    timeout: i32,
+    files: HashMap<String, Option<String>>,
+    #[serde(default)]
+    wait_restart: bool,
+    #[serde(default)]
+    rollback: bool,
+    #[serde(default)]
+    hold: bool,
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
 pub struct App {
     settings: Settings,
     boot_settings: Settings,
@@ -820,6 +1159,7 @@ pub struct App {
     listen_override: bool,
     safe_path_override: bool,
     restart_pending: bool,
+    pending_confirm: Option<PendingConfirm>,
     config_dir: PathBuf,
     entries: Vec<ModuleEntry>,
     requires: HashMap<String, Vec<String>>,
@@ -834,6 +1174,7 @@ impl App {
         let config_dir = absolute_path(&opts.config_dir);
         let logs = Arc::new(LogBuffer::new(2000));
         let file_settings = load_file_settings(&config_dir)?;
+        let pending_confirm = load_pending_confirm(&config_dir);
         let mut settings = opts
             .settings
             .take()
@@ -906,6 +1247,7 @@ impl App {
             listen_override,
             safe_path_override,
             restart_pending: false,
+            pending_confirm,
             config_dir,
             entries,
             requires: opts.requires,
@@ -1290,6 +1632,126 @@ impl App {
         self.settings.ui_language = language.to_owned();
         gately_i18n::set_ui_lang(language);
         Ok(())
+    }
+
+    pub fn set_security_ack(&mut self, ack: &str) -> Result<(), AppError> {
+        let old = self.settings.clone();
+        if old.security_ack == ack {
+            return Ok(());
+        }
+        let mut next = old.clone();
+        next.security_ack = ack.to_owned();
+        let for_file = self.settings_for_file(next, &old, false);
+        self.persist_settings(&for_file)?;
+        self.file_settings.security_ack = for_file.security_ack.clone();
+        self.settings.security_ack = ack.to_owned();
+        Ok(())
+    }
+
+    pub fn confirm_view(&self) -> Value {
+        let timeout = effective_confirm_timeout(&self.settings);
+        let now = unix_now();
+        let pending = self.pending_confirm.as_ref().map(|item| {
+            json!({
+                "id": item.id,
+                "configs": item.configs,
+                "remaining": (item.deadline - now).max(0),
+                "waitRestart": item.wait_restart,
+                "rollback": item.rollback || now >= item.deadline,
+                "hold": item.hold,
+                "errors": item.errors,
+            })
+        });
+        json!({
+            "enabled": timeout >= 0,
+            "timeout": timeout,
+            "pending": pending,
+            "rolledBack": Value::Null,
+            "hold": Value::Null,
+        })
+    }
+
+    pub fn begin_confirm(
+        &mut self,
+        files: HashMap<String, Option<String>>,
+    ) -> Result<(), AppError> {
+        let timeout = effective_confirm_timeout(&self.settings);
+        if timeout < 0 || files.is_empty() {
+            return Ok(());
+        }
+        let mut merged = self
+            .pending_confirm
+            .as_ref()
+            .map(|item| item.files.clone())
+            .unwrap_or_default();
+        for (name, content) in files {
+            merged.entry(name).or_insert(content);
+        }
+        let mut configs: Vec<String> = merged.keys().cloned().collect();
+        configs.sort();
+        let deadline = unix_now() + timeout as i64;
+        self.pending_confirm = Some(PendingConfirm {
+            id: format!("{}", unix_now()),
+            configs,
+            deadline,
+            timeout,
+            files: merged,
+            wait_restart: false,
+            rollback: false,
+            hold: false,
+            errors: Vec::new(),
+        });
+        self.persist_pending_confirm()
+    }
+
+    pub fn rollback_pending(&mut self) -> Result<bool, AppError> {
+        let Some(pending) = self.pending_confirm.clone() else {
+            return Ok(false);
+        };
+        let store = Store::open(&self.config_dir).map_err(|error| AppError(error.0))?;
+        for (name, content) in &pending.files {
+            match content {
+                Some(text) => store
+                    .save_raw(name, text.as_bytes())
+                    .map_err(|error| AppError(error.0))?,
+                None => store.remove(name).map_err(|error| AppError(error.0))?,
+            }
+        }
+        self.clear_pending_confirm()?;
+        Ok(true)
+    }
+
+    pub fn discard_pending_confirm(&mut self) -> Result<(), AppError> {
+        self.clear_pending_confirm()
+    }
+
+    fn persist_pending_confirm(&self) -> Result<(), AppError> {
+        let Some(pending) = self.pending_confirm.as_ref() else {
+            return Ok(());
+        };
+        let bytes =
+            serde_json::to_vec_pretty(pending).map_err(|error| AppError(error.to_string()))?;
+        let path = self.config_dir.join("pending-confirm.state");
+        let tmp = self.config_dir.join("pending-confirm.state.tmp");
+        fs::write(&tmp, bytes).map_err(|error| AppError(error.to_string()))?;
+        fs::rename(&tmp, path).map_err(|error| AppError(error.to_string()))
+    }
+
+    fn clear_pending_confirm(&mut self) -> Result<(), AppError> {
+        self.pending_confirm = None;
+        match fs::remove_file(self.config_dir.join("pending-confirm.state")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AppError(error.to_string())),
+        }
+    }
+}
+
+fn effective_confirm_timeout(settings: &Settings) -> i32 {
+    if settings.confirm_timeout == 0 {
+        90
+    } else {
+        settings.confirm_timeout
     }
 }
 
@@ -1930,6 +2392,7 @@ mod tests {
     use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{Module, ModuleError, Request, Response, Route, Runtime};
+    use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3129,5 +3592,198 @@ mod tests {
             .handler
             .handle(&bearer("GET", "/api/account/totp", &admin));
         assert_eq!(json_body(&status), serde_json::json!({"enabled": false}));
+    }
+
+    #[test]
+    fn security_ack_endpoint_persists_and_rejects_risk() {
+        let fixtures = auth_fixtures();
+        let risk = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/system/security/ack",
+            &fixtures.session,
+            serde_json::json!({"acknowledged": true}),
+        ));
+        assert_eq!(risk.status, 400);
+
+        let changed = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account",
+            &fixtures.session,
+            serde_json::json!({
+                "oldPassword": DEFAULT_PASSWORD,
+                "username": "owner",
+                "newPassword": "Tide-Lamp-47-Oak"
+            }),
+        ));
+        assert_eq!(changed.status, 200);
+        let admin = issue_admin(&fixtures);
+        let settings_view = fixtures
+            .handler
+            .handle(&bearer("GET", "/api/system/settings", &admin));
+        assert_eq!(settings_view.status, 200);
+        let mut settings = json_body(&settings_view);
+        settings["safePath"] = serde_json::json!("/entry");
+        let saved = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/system/settings",
+            &admin,
+            settings,
+        ));
+        assert_eq!(
+            saved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&saved.body)
+        );
+
+        let acknowledged = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/entry/api/system/security/ack",
+            &admin,
+            serde_json::json!({"acknowledged": true}),
+        ));
+        assert_eq!(
+            acknowledged.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&acknowledged.body)
+        );
+        let body = json_body(&acknowledged);
+        assert_eq!(body["level"], "warn");
+        assert_eq!(body["acknowledged"], true);
+        assert_eq!(body["ackItems"], serde_json::json!(["https", "twoFactor"]));
+
+        let cleared = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/entry/api/system/security/ack",
+            &admin,
+            serde_json::json!({"acknowledged": false}),
+        ));
+        assert_eq!(cleared.status, 200);
+        assert_eq!(json_body(&cleared)["acknowledged"], false);
+    }
+
+    #[test]
+    fn confirm_header_tracks_and_rolls_back_settings() {
+        let dir = temp_config_dir("confirm-rollback");
+        let initial = gately_core::Settings::default();
+        let bytes = serde_json::to_vec_pretty(&initial).unwrap();
+        Store::open(&dir)
+            .unwrap()
+            .save_raw("gately", &bytes)
+            .unwrap();
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let mut body = json_body(&handler.handle(&Request::new("GET", "/api/system/settings")));
+        body["listen"] = json!(":18081");
+        let mut request = Request::new("PUT", "/api/system/settings");
+        request
+            .headers
+            .push(("x-gately-confirm".into(), "1".into()));
+        request.body = serde_json::to_vec(&body).unwrap();
+        let response = handler.handle(&request);
+        assert_eq!(response.status, 200);
+        assert_eq!(read_config(&dir, "gately")["listen"], ":18081");
+
+        let status = handler.handle(&Request::new("GET", "/api/system/confirm"));
+        assert_eq!(status.status, 200);
+        let status = json_body(&status);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["timeout"], 90);
+        assert_eq!(status["pending"]["configs"][0], "gately");
+        assert!(status["pending"]["remaining"].as_i64().unwrap() > 0);
+
+        let rollback = handler.handle(&Request::new("POST", "/api/system/confirm/rollback"));
+        assert_eq!(rollback.status, 200);
+        assert_eq!(json_body(&rollback)["ok"], true);
+        assert_eq!(read_config(&dir, "gately")["listen"], ":16680");
+        assert_eq!(
+            json_body(&handler.handle(&Request::new("GET", "/api/system/confirm")))["pending"],
+            Value::Null
+        );
+        assert_eq!(
+            handler
+                .handle(&Request::new("POST", "/api/system/confirm/rollback"))
+                .status,
+            409
+        );
+    }
+
+    #[test]
+    fn history_list_diff_and_restore_round_trip() {
+        let dir = temp_config_dir("history");
+        let store = Store::open(&dir).unwrap().with_history(30);
+        store
+            .save_raw(
+                "gately",
+                &serde_json::to_vec_pretty(&json!({"listen": ":16680"})).unwrap(),
+            )
+            .unwrap();
+        store
+            .save_raw(
+                "gately",
+                &serde_json::to_vec_pretty(&json!({"listen": ":18081"})).unwrap(),
+            )
+            .unwrap();
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let list = handler.handle(&Request::new("GET", "/api/history"));
+        assert_eq!(list.status, 200);
+        let entries = json_body(&list).as_array().unwrap().clone();
+        let gately = entries
+            .iter()
+            .find(|entry| entry["name"] == "gately")
+            .expect("缺少 gately 历史");
+        let versions = gately["versions"].as_array().unwrap();
+        assert!(!versions.is_empty());
+        let id = versions[0]["id"].as_str().unwrap().to_owned();
+        assert!(!versions[0]["time"].as_str().unwrap().is_empty());
+
+        let diff = handler.handle(&Request::new(
+            "GET",
+            format!("/api/history/gately/{id}/diff"),
+        ));
+        assert_eq!(diff.status, 200);
+        let lines = json_body(&diff)["lines"].as_array().unwrap().clone();
+        assert!(lines.iter().any(|line| line["op"] == "-"));
+        assert!(lines.iter().any(|line| line["op"] == "+"));
+
+        let restore = handler.handle(&Request::new(
+            "POST",
+            format!("/api/history/gately/{id}/restore"),
+        ));
+        assert_eq!(restore.status, 200);
+        assert_eq!(json_body(&restore)["ok"], true);
+        assert_eq!(read_config(&dir, "gately")["listen"], ":16680");
+    }
+
+    #[test]
+    fn confirm_and_history_routes_reject_readonly_and_tokens() {
+        let fixtures = auth_fixtures();
+        for path in ["/api/system/confirm", "/api/history"] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("GET", path, &fixtures.viewer))
+                    .status,
+                403
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("GET", path, &fixtures.status_token))
+                    .status,
+                403
+            );
+        }
+        for token in [&fixtures.viewer, &fixtures.status_token] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("POST", "/api/system/confirm/rollback", token))
+                    .status,
+                403
+            );
+        }
     }
 }
