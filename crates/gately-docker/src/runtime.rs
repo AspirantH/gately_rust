@@ -91,7 +91,43 @@ impl Module {
             ("GET", "/volumes") => self.daemon_json("/volumes"),
             ("GET", "/info") => self.daemon_json("/info"),
             ("GET", "/disk-usage") => self.daemon_json("/system/df"),
-            ("POST", "/prune") => self.daemon_json_post("/containers/prune"),
+            ("POST", "/prune") => self.prune(request),
+            ("POST", "/images/search") => self.search_images(request),
+            ("POST", "/networks") => self.create_network(request),
+            ("POST", "/volumes") => self.create_volume(request),
+            ("POST", p) if p.starts_with("/containers/") && p.ends_with("/rename") => {
+                self.rename_container(request)
+            }
+            ("POST", p) if p.starts_with("/containers/") && p.ends_with("/commit") => {
+                self.commit_container(request)
+            }
+            ("POST", p) if p.starts_with("/containers/") && p.split('/').count() == 4 => {
+                self.container_action(request)
+            }
+            ("DELETE", p) if p.starts_with("/containers/") && p.split('/').count() == 3 => {
+                self.delete_container(request)
+            }
+            ("GET", p) if p.starts_with("/images/") && p.split('/').count() == 3 => {
+                self.image_detail(request)
+            }
+            ("POST", p) if p.starts_with("/images/") && p.ends_with("/tag") => {
+                self.tag_image(request)
+            }
+            ("DELETE", p) if p.starts_with("/images/") && p.split('/').count() == 3 => {
+                self.delete_image(request)
+            }
+            ("DELETE", p) if p.starts_with("/networks/") && p.split('/').count() == 3 => {
+                self.delete_network(request)
+            }
+            ("POST", p) if p.starts_with("/networks/") && p.ends_with("/connect") => {
+                self.connect_network(request, true)
+            }
+            ("POST", p) if p.starts_with("/networks/") && p.ends_with("/disconnect") => {
+                self.connect_network(request, false)
+            }
+            ("DELETE", p) if p.starts_with("/volumes/") && p.split('/').count() == 3 => {
+                self.delete_volume(request)
+            }
             ("GET", p) if p.starts_with("/containers/") && p.ends_with("/logs") => {
                 self.daemon_logs(request)
             }
@@ -179,34 +215,365 @@ impl Module {
     }
 
     fn daemon_json(&self, path: &str) -> Result<Response, Response> {
-        let mut state = Self::lock(&self.state);
-        let client = daemon(&mut state)?;
-        let value = client
-            .get_json(path)
-            .map_err(|error| json_error(502, &error.0))?;
-        Ok(json_response(value))
+        Ok(json_response(self.daemon_value("GET", path, None)?))
     }
 
-    fn daemon_json_post(&self, path: &str) -> Result<Response, Response> {
+    fn daemon_value(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Value, Response> {
+        let bytes = self.daemon_request(method, path, body)?;
+        Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn daemon_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Response> {
         let mut state = Self::lock(&self.state);
         let client = daemon(&mut state)?;
-        let body = client
-            .request("POST", path, Some(b"{}"))
-            .map_err(|error| json_error(502, &error.0))?;
-        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        Ok(json_response(value))
+        client
+            .request(method, path, body)
+            .map_err(api_error_response)
     }
 
     fn daemon_logs(&self, request: &HttpRequest) -> Result<Response, Response> {
         let id = request.param("id").unwrap_or_default();
         let path = format!("/containers/{id}/logs?stdout=1&stderr=1&tail=100");
-        let mut state = Self::lock(&self.state);
-        let client = daemon(&mut state)?;
-        let body = client
-            .get_bytes(&path)
-            .map_err(|error| json_error(502, &error.0))?;
+        let body = self.daemon_request("GET", &path, None)?;
         Ok(Response::text(200, demux(&body)))
     }
+
+    fn daemon_ok(&self, method: &str, path: &str) -> Result<Response, Response> {
+        self.daemon_request(method, path, Some(b"{}"))?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn prune(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let target = body
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let all = body.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let endpoint =
+            prune_endpoint(target, all).ok_or_else(|| json_error(400, "不支持的清理目标"))?;
+        let value = self.daemon_value("POST", &endpoint, Some(b"{}"))?;
+        let (deleted, space_reclaimed) = parse_prune_result(&value);
+        Ok(json_response(json!({
+            "deleted": deleted,
+            "spaceReclaimed": space_reclaimed,
+        })))
+    }
+
+    fn search_images(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let term = required_string(&body, "term", "搜索关键词不能为空")?;
+        let limit = body.get("limit").and_then(Value::as_i64).unwrap_or(25);
+        let limit = if limit <= 0 || limit > 100 { 25 } else { limit };
+        let path = format!("/images/search?term={}&limit={limit}", query_escape(&term));
+        let value = self.daemon_value("GET", &path, None)?;
+        let views: Vec<Value> = value
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    "description": item.get("description").and_then(Value::as_str).unwrap_or_default(),
+                    "stars": item.get("star_count").and_then(Value::as_i64).unwrap_or(0),
+                    "official": item.get("is_official").and_then(Value::as_bool).unwrap_or(false),
+                })
+            })
+            .collect();
+        Ok(json_response(Value::Array(views)))
+    }
+
+    fn create_network(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let name = required_string(&body, "name", "网络名称不能为空")?;
+        let driver = optional_string(&body, "driver", "bridge");
+        let subnet = optional_string(&body, "subnet", "");
+        let gateway = optional_string(&body, "gateway", "");
+        if !gateway.is_empty() && subnet.is_empty() {
+            return Err(json_error(400, "指定网关时必须同时指定子网"));
+        }
+        let mut payload = json!({
+            "Name": name,
+            "Driver": driver,
+            "Internal": body.get("internal").and_then(Value::as_bool).unwrap_or(false),
+            "Attachable": body.get("attachable").and_then(Value::as_bool).unwrap_or(false),
+            "EnableIPv6": body.get("ipv6").and_then(Value::as_bool).unwrap_or(false),
+        });
+        if !subnet.is_empty() {
+            let mut config = json!({"Subnet": subnet});
+            if !gateway.is_empty() {
+                config["Gateway"] = json!(gateway);
+            }
+            payload["IPAM"] = json!({"Driver": "default", "Config": [config]});
+        }
+        let value = self.daemon_value(
+            "POST",
+            "/networks/create",
+            Some(payload.to_string().as_bytes()),
+        )?;
+        Ok(json_response(json!({
+            "id": value.get("Id").and_then(Value::as_str).unwrap_or_default(),
+        })))
+    }
+
+    fn delete_network(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let inspect = self.daemon_value("GET", &format!("/networks/{id}"), None)?;
+        let name = inspect
+            .get("Name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(name, "bridge" | "host" | "none") {
+            return Err(json_error(400, "内置网络不能删除"));
+        }
+        let real_id = inspect.get("Id").and_then(Value::as_str).unwrap_or(id);
+        self.daemon_ok("DELETE", &format!("/networks/{real_id}"))
+    }
+
+    fn connect_network(&self, request: &HttpRequest, connect: bool) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let body = parse_body::<Value>(request)?;
+        let container = required_string(&body, "container", "容器不能为空")?;
+        let mut endpoint = json!({"Container": container});
+        if connect {
+            let mut config = Map::new();
+            if let Some(aliases) = body.get("aliases").and_then(Value::as_array) {
+                if !aliases.is_empty() {
+                    config.insert("Aliases".to_string(), Value::Array(aliases.clone()));
+                }
+            }
+            if let Some(ip) = body
+                .get("ip")
+                .and_then(Value::as_str)
+                .filter(|ip| !ip.is_empty())
+            {
+                let key = if ip.contains(':') {
+                    "IPv6Address"
+                } else {
+                    "IPv4Address"
+                };
+                config.insert("IPAMConfig".to_string(), json!({key: ip}));
+            }
+            if !config.is_empty() {
+                endpoint["EndpointConfig"] = Value::Object(config);
+            }
+        } else {
+            endpoint["Force"] = json!(body.get("force").and_then(Value::as_bool).unwrap_or(false));
+        }
+        let action = if connect { "connect" } else { "disconnect" };
+        let path = format!("/networks/{id}/{action}");
+        self.daemon_request("POST", &path, Some(endpoint.to_string().as_bytes()))?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn create_volume(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let name = required_string(&body, "name", "卷名称不能为空")?;
+        let driver = optional_string(&body, "driver", "local");
+        let payload = json!({"Name": name, "Driver": driver});
+        self.daemon_request(
+            "POST",
+            "/volumes/create",
+            Some(payload.to_string().as_bytes()),
+        )?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn delete_volume(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let name = request.param("name").unwrap_or_default();
+        let suffix = if query_value(request, "force").as_deref() == Some("1") {
+            "?force=1"
+        } else {
+            ""
+        };
+        self.daemon_ok("DELETE", &format!("/volumes/{name}{suffix}"))
+    }
+
+    fn rename_container(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let body = parse_body::<Value>(request)?;
+        let name = required_string(&body, "name", "容器名称不能为空")?;
+        if !valid_container_name(&name) {
+            return Err(json_error(400, "容器名称无效"));
+        }
+        let path = format!("/containers/{id}/rename?name={}", query_escape(&name));
+        self.daemon_ok("POST", &path)
+    }
+
+    fn commit_container(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let body = parse_body::<Value>(request)?;
+        let repo = required_string(&body, "repo", "仓库名不能为空")?;
+        let mut query = format!("repo={}", query_escape(&repo));
+        if let Some(tag) = body
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.is_empty())
+        {
+            query.push_str(&format!("&tag={}", query_escape(tag)));
+        }
+        if let Some(comment) = body
+            .get("comment")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            query.push_str(&format!("&comment={}", query_escape(comment)));
+        }
+        if body.get("pause").and_then(Value::as_bool).unwrap_or(true) {
+            query.push_str("&pause=1");
+        }
+        let value = self.daemon_value(
+            "POST",
+            &format!("/containers/{id}/commit?{query}"),
+            Some(b"{}"),
+        )?;
+        Ok(json_response(json!({
+            "id": value.get("Id").and_then(Value::as_str).unwrap_or_default(),
+        })))
+    }
+
+    fn container_action(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let action = request.param("action").unwrap_or_default();
+        if !matches!(
+            action,
+            "start" | "stop" | "restart" | "pause" | "unpause" | "kill"
+        ) {
+            return Err(json_error(400, "不支持的操作"));
+        }
+        self.daemon_ok("POST", &format!("/containers/{id}/{action}"))
+    }
+
+    fn delete_container(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let suffix = if query_value(request, "volumes").as_deref() == Some("1") {
+            "?v=1"
+        } else {
+            ""
+        };
+        self.daemon_ok("DELETE", &format!("/containers/{id}{suffix}"))
+    }
+
+    fn image_detail(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let image = esc_path(id);
+        let inspect = self.daemon_value("GET", &format!("/images/{image}/json"), None)?;
+        let history = self.daemon_value("GET", &format!("/images/{image}/history"), None)?;
+        let config = inspect.get("Config");
+        let layers: Vec<Value> = history
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "createdBy": item.get("CreatedBy").and_then(Value::as_str).unwrap_or_default(),
+                    "size": item.get("Size").and_then(Value::as_i64).unwrap_or(0),
+                    "created": item.get("Created").and_then(Value::as_str).unwrap_or_default(),
+                })
+            })
+            .collect();
+        Ok(json_response(json!({
+            "id": inspect.get("Id").and_then(Value::as_str).unwrap_or_default(),
+            "tags": inspect.get("RepoTags").cloned().unwrap_or(Value::Null),
+            "size": inspect.get("Size").and_then(Value::as_i64).unwrap_or(0),
+            "created": inspect.get("Created").and_then(Value::as_str).unwrap_or_default(),
+            "os": inspect.get("Os").and_then(Value::as_str).unwrap_or_default(),
+            "arch": inspect.get("Architecture").and_then(Value::as_str).unwrap_or_default(),
+            "author": inspect.get("Author").and_then(Value::as_str).unwrap_or_default(),
+            "cmd": config.and_then(|value| value.get("Cmd")).cloned().unwrap_or(Value::Null),
+            "entrypoint": config.and_then(|value| value.get("Entrypoint")).cloned().unwrap_or(Value::Null),
+            "env": config.and_then(|value| value.get("Env")).cloned().unwrap_or(Value::Null),
+            "exposedPorts": config.and_then(|value| value.get("ExposedPorts")).cloned().unwrap_or(Value::Null),
+            "workdir": config.and_then(|value| value.get("WorkingDir")).and_then(Value::as_str).unwrap_or_default(),
+            "user": config.and_then(|value| value.get("User")).and_then(Value::as_str).unwrap_or_default(),
+            "labels": config.and_then(|value| value.get("Labels")).cloned().unwrap_or(Value::Null),
+            "layers": layers,
+        })))
+    }
+
+    fn tag_image(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let body = parse_body::<Value>(request)?;
+        let repo = required_string(&body, "repo", "仓库名不能为空")?;
+        let tag = optional_string(&body, "tag", "latest");
+        let path = format!(
+            "/images/{}/tag?repo={}&tag={}",
+            esc_path(id),
+            query_escape(&repo),
+            query_escape(&tag)
+        );
+        self.daemon_ok("POST", &path)
+    }
+
+    fn delete_image(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let suffix = if query_value(request, "force").as_deref() == Some("1") {
+            "?force=1"
+        } else {
+            ""
+        };
+        let value =
+            self.daemon_value("DELETE", &format!("/images/{}{suffix}", esc_path(id)), None)?;
+        Ok(json_response(json!({"ok": true, "items": value})))
+    }
+}
+
+fn api_error_response(error: ApiError) -> Response {
+    match error.status {
+        Some(status @ (400 | 404 | 409)) => json_error(status, &error.message),
+        _ => json_error(502, &error.message),
+    }
+}
+
+fn query_value(request: &HttpRequest, name: &str) -> Option<String> {
+    request.query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then(|| value.to_string())
+    })
+}
+
+fn query_escape(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn required_string(value: &Value, field: &str, message: &str) -> Result<String, Response> {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| json_error(400, message))
+}
+
+fn optional_string(value: &Value, field: &str, default: &str) -> String {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(default)
+        .to_string()
 }
 
 fn daemon(state: &mut State) -> Result<&Client, Response> {
@@ -565,6 +932,93 @@ mod tests {
         let response = module.handle(&HttpRequest::new("GET", "/api/docker/containers"));
         assert_eq!(response.status, 200);
         assert_eq!(json_body(&response)[0]["Id"], "c1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synchronous_write_endpoints_map_daemon_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else { continue };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&raw).into_owned();
+                let content_length = request
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut discarded = vec![0u8; content_length];
+                let _ = stream.read_exact(&mut discarded);
+                let body = if request.contains("/version ") {
+                    r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#
+                } else if request.contains("/images/search?") {
+                    r#"[{"name":"nginx","description":"web","star_count":12,"is_official":true}]"#
+                } else if request.contains("/networks/create ") {
+                    r#"{"Id":"n1"}"#
+                } else if request.contains("/networks/bridge ") {
+                    r#"{"Id":"bridge","Name":"bridge"}"#
+                } else if request.contains("/networks/n1 ") {
+                    r#"{"Id":"n1","Name":"custom"}"#
+                } else if request.contains("/containers/prune ") {
+                    r#"{"ContainersDeleted":["a","b"],"SpaceReclaimed":123}"#
+                } else {
+                    "{}"
+                };
+                let _ = stream.write_all(http_response(body).as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("writes");
+        let module = module(&dir);
+        let mut settings = HttpRequest::new("PUT", "/api/docker/settings");
+        settings.body = format!(r#"{{"host":"tcp://{addr}"}}"#).into_bytes();
+        assert_eq!(module.handle(&settings).status, 200);
+
+        let mut prune = HttpRequest::new("POST", "/api/docker/prune");
+        prune.body = br#"{"target":"containers"}"#.to_vec();
+        let response = module.handle(&prune);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(json_body(&response)["deleted"], 2);
+        assert_eq!(json_body(&response)["spaceReclaimed"], 123);
+
+        let mut search = HttpRequest::new("POST", "/api/docker/images/search");
+        search.body = br#"{"term":"nginx"}"#.to_vec();
+        let response = module.handle(&search);
+        assert_eq!(json_body(&response)[0]["name"], "nginx");
+        assert_eq!(json_body(&response)[0]["stars"], 12);
+
+        let mut create = HttpRequest::new("POST", "/api/docker/networks");
+        create.body = br#"{"name":"custom"}"#.to_vec();
+        assert_eq!(json_body(&module.handle(&create))["id"], "n1");
+
+        let mut action = HttpRequest::new("POST", "/api/docker/containers/c1/start");
+        action.params.push(("id".into(), "c1".into()));
+        action.params.push(("action".into(), "start".into()));
+        assert_eq!(module.handle(&action).status, 200);
+
+        let mut delete = HttpRequest::new("DELETE", "/api/docker/networks/{id}");
+        delete.params.push(("id".into(), "bridge".into()));
+        assert_eq!(module.handle(&delete).status, 400);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

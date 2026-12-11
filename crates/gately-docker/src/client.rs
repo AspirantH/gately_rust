@@ -4,7 +4,8 @@
 //! 后续请求使用 `/v<version>` 前缀。日志接口返回原始 body，由调用方复用 `demux` 处理。
 
 use crate::{
-    compare_version, negotiate_version, normalize_docker_host, DockerError, DEFAULT_API_VERSION,
+    compare_version, negotiate_version, normalize_docker_host, ApiError, DockerError,
+    DEFAULT_API_VERSION,
 };
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -103,12 +104,12 @@ impl Client {
             .unwrap_or_else(|| DEFAULT_API_VERSION.to_string())
     }
 
-    pub fn get_json(&self, path: &str) -> Result<Value, DockerError> {
+    pub fn get_json(&self, path: &str) -> Result<Value, ApiError> {
         let body = self.request("GET", path, None)?;
-        serde_json::from_slice(&body).map_err(|error| DockerError::new(error.to_string()))
+        serde_json::from_slice(&body).map_err(|error| ApiError::new(error.to_string()))
     }
 
-    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, DockerError> {
+    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
         self.request("GET", path, None)
     }
 
@@ -117,7 +118,7 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Result<Vec<u8>, DockerError> {
+    ) -> Result<Vec<u8>, ApiError> {
         let endpoint = self.endpoint()?;
         let full_path = if path.starts_with("/v") || path.starts_with("/_") {
             path.to_string()
@@ -127,7 +128,7 @@ impl Client {
         self.raw_request(method, &full_path, body)
     }
 
-    fn endpoint(&self) -> Result<String, DockerError> {
+    fn endpoint(&self) -> Result<String, ApiError> {
         if let Some(base) = self
             .base
             .lock()
@@ -137,8 +138,8 @@ impl Client {
             return Ok(base);
         }
         let response = self.raw_request("GET", "/version", None)?;
-        let value: Value = serde_json::from_slice(&response)
-            .map_err(|error| DockerError::new(error.to_string()))?;
+        let value: Value =
+            serde_json::from_slice(&response).map_err(|error| ApiError::new(error.to_string()))?;
         let max = value
             .get("ApiVersion")
             .or_else(|| value.get("APIVersion"))
@@ -150,7 +151,7 @@ impl Client {
             .unwrap_or_default();
         let version = negotiate_version(max, min);
         if compare_version(&version, max) > 0 {
-            return Err(DockerError::new(format!(
+            return Err(ApiError::new(format!(
                 "Docker API 版本 {version} 高于 daemon 支持的 {max}"
             )));
         }
@@ -202,8 +203,8 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Result<Vec<u8>, DockerError> {
-        let target = self.target()?;
+    ) -> Result<Vec<u8>, ApiError> {
+        let target = self.target().map_err(ApiError::from)?;
         let host_header = match &target {
             Target::Tcp { host, .. } => host.clone(),
             #[cfg(unix)]
@@ -221,14 +222,14 @@ impl Client {
         }
         request.push_str("\r\n");
 
-        let mut socket = connect(&target)?;
+        let mut socket = connect(&target).map_err(ApiError::from)?;
         socket.set_timeouts(Duration::from_secs(30));
         socket
             .write_all(request.as_bytes())
             .and_then(|()| socket.write_all(body))
             .and_then(|()| socket.flush())
-            .map_err(|error| DockerError::new(format!("写入 Docker 请求失败: {error}")))?;
-        let (status, data) = read_response(&mut socket)?;
+            .map_err(|error| ApiError::new(format!("写入 Docker 请求失败: {error}")))?;
+        let (status, data) = read_response(&mut socket).map_err(ApiError::from)?;
         if !(200..300).contains(&status) {
             return Err(api_error(status, &data));
         }
@@ -248,7 +249,7 @@ fn connect(target: &Target) -> Result<Socket, DockerError> {
     }
 }
 
-fn api_error(status: u16, data: &[u8]) -> DockerError {
+fn api_error(status: u16, data: &[u8]) -> ApiError {
     let message = serde_json::from_slice::<Value>(data)
         .ok()
         .and_then(|value| {
@@ -259,9 +260,9 @@ fn api_error(status: u16, data: &[u8]) -> DockerError {
         })
         .unwrap_or_else(|| String::from_utf8_lossy(data).trim().to_string());
     if message.is_empty() {
-        DockerError::new(format!("Docker API 返回 {status}"))
+        ApiError::from_status(status, format!("Docker API 返回 {status}"))
     } else {
-        DockerError::new(message)
+        ApiError::from_status(status, message)
     }
 }
 
@@ -435,7 +436,7 @@ mod tests {
         });
         let client = Client::new(&host).expect("client");
         let error = client.get_json("/containers/json").expect_err("error");
-        assert!(error.0.contains("daemon boom"));
+        assert!(error.message.contains("daemon boom"));
         assert_eq!(client.version(), "1.44");
     }
 

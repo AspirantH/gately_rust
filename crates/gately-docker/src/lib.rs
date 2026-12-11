@@ -7,6 +7,7 @@
 
 use gately_module::Route;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
@@ -65,6 +66,43 @@ impl fmt::Display for DockerError {
 }
 
 impl std::error::Error for DockerError {}
+
+/// Docker Engine 返回的错误；HTTP 状态码用于还原 Go 的 400/404/409 透传语义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn from_status(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status: Some(status),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<DockerError> for ApiError {
+    fn from(error: DockerError) -> Self {
+        Self::new(error.0)
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1655,6 +1693,23 @@ pub fn prune_endpoint(target: &str, all: bool) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Go `parsePruneResult`：统计所有 `*Deleted` 数组与 `SpaceReclaimed`。
+pub fn parse_prune_result(value: &Value) -> (i64, i64) {
+    let mut deleted = 0;
+    if let Some(object) = value.as_object() {
+        for (name, item) in object {
+            if name.ends_with("Deleted") {
+                deleted += item.as_array().map(Vec::len).unwrap_or(0) as i64;
+            }
+        }
+    }
+    let space = value
+        .get("SpaceReclaimed")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    (deleted, space)
 }
 
 fn routes_tasks() -> Vec<Route> {
