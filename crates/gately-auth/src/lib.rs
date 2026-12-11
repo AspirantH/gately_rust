@@ -609,6 +609,7 @@ struct ParsedPayload {
     version: String,
     epoch: i64,
     session_id: String,
+    token: String,
 }
 
 fn parse_payload(raw: &[u8]) -> Option<ParsedPayload> {
@@ -641,6 +642,7 @@ fn parse_payload(raw: &[u8]) -> Option<ParsedPayload> {
             "v" => out.version = parse_json_string(data, &mut i)?,
             "n" => out.epoch = parse_json_i64(data, &mut i)?,
             "j" => out.session_id = parse_json_string(data, &mut i)?,
+            "t" => out.token = parse_json_string(data, &mut i)?,
             _ => skip_json_value(data, &mut i)?,
         }
         skip_json_ws(bytes, &mut i);
@@ -838,14 +840,60 @@ fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+fn json_string(value: &serde_json::Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// 将 Unix 秒格式化为 Go `time.Time` 的 UTC RFC3339 表示。
+fn rfc3339_from_unix(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// Howard Hinnant 的公历日期换算，避免为本模块引入时间格式依赖。
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
 // ---- 账号持久化与会话 Manager ----
 
 use gately_config::{ConfigError, Store};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
 
 pub const ACCOUNT_STORE_NAME: &str = "account";
 pub const MAX_REVOKED: usize = 1024;
 pub const MAX_USERS: usize = 20;
+pub const MAX_PASSKEYS: usize = 10;
+pub const RESET_FILE: &str = "account.reset";
 const DEFAULT_TOKEN_TTL_HOURS: i64 = 72;
 const DEFAULT_BCRYPT_COST: u32 = 12;
 
@@ -914,6 +962,32 @@ pub struct UserView {
     pub role: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyView {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "lastUsed", default, skip_serializing_if = "String::is_empty")]
+    pub last_used: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetRequest {
+    #[serde(
+        rename = "passwordHash",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub password_hash: String,
+    #[serde(rename = "defaultPassword", default, skip_serializing_if = "is_false")]
+    pub default_password: bool,
+    #[serde(rename = "disableTOTP", default, skip_serializing_if = "is_false")]
+    pub disable_totp: bool,
+    #[serde(rename = "createdAt", default)]
+    pub created_at: String,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Account {
@@ -951,6 +1025,115 @@ fn is_zero(value: &i64) -> bool {
     *value == 0
 }
 
+fn io_auth(error: std::io::Error) -> AuthError {
+    AuthError::Config(error.to_string())
+}
+
+/// 生成命令行密码重置请求；空密码表示恢复默认密码。
+pub fn new_password_reset(password: &str) -> Result<ResetRequest, AuthError> {
+    new_password_reset_with_cost(password, DEFAULT_BCRYPT_COST)
+}
+
+pub fn new_password_reset_with_cost(password: &str, cost: u32) -> Result<ResetRequest, AuthError> {
+    let password = if password.is_empty() {
+        DEFAULT_PASSWORD
+    } else {
+        password
+    };
+    // 默认值是明确的恢复手段；自定义密码仍须满足强度要求。
+    if password != DEFAULT_PASSWORD {
+        check_password_strength("", password)?;
+    }
+    let password_hash = bcrypt::hash(password, cost.clamp(4, 31))
+        .map_err(|error| AuthError::Config(error.to_string()))?;
+    Ok(ResetRequest {
+        password_hash,
+        default_password: password == DEFAULT_PASSWORD,
+        disable_totp: false,
+        created_at: rfc3339_from_unix(default_unix_time()),
+    })
+}
+
+/// 写入重置请求；已有请求会被合并，避免连续执行重置密码与关闭两步验证时互相覆盖。
+pub fn write_reset_request(dir: &Path, request: ResetRequest) -> Result<(), AuthError> {
+    let path = dir.join(RESET_FILE);
+    let mut request = request;
+    if let Ok(previous) = read_reset_request(&path) {
+        if request.password_hash.is_empty() {
+            request.password_hash = previous.password_hash;
+            request.default_password = previous.default_password;
+        }
+        request.disable_totp = request.disable_totp || previous.disable_totp;
+    }
+    let data =
+        serde_json::to_vec(&request).map_err(|error| AuthError::Config(error.to_string()))?;
+    let tmp = dir.join(format!("{RESET_FILE}.tmp"));
+    write_reset_file(&tmp, &data)?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_auth(error));
+    }
+    Ok(())
+}
+
+pub fn reset_pending(dir: &Path) -> bool {
+    fs::metadata(dir.join(RESET_FILE)).is_ok()
+}
+
+/// 读取并删除重置请求；请求文件损坏时也会删除，避免每次启动都重复失败。
+pub fn take_reset_request(dir: &Path) -> Result<Option<ResetRequest>, AuthError> {
+    let path = dir.join(RESET_FILE);
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_auth(error)),
+    };
+    let parsed = serde_json::from_slice(&data)
+        .map_err(|error| AuthError::Config(format!("解析重置请求失败: {error}")));
+    if let Err(error) = fs::remove_file(&path) {
+        if error.kind() != std::io::ErrorKind::NotFound && parsed.is_ok() {
+            return Err(io_auth(error));
+        }
+    }
+    parsed.map(Some)
+}
+
+fn read_reset_request(path: &Path) -> Result<ResetRequest, AuthError> {
+    let data = fs::read(path).map_err(io_auth)?;
+    serde_json::from_slice(&data)
+        .map_err(|error| AuthError::Config(format!("解析重置请求失败: {error}")))
+}
+
+fn write_reset_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
+    use std::io::Write;
+
+    let mut file = open_reset_tmp(path)?;
+    file.write_all(data).map_err(io_auth)
+}
+
+#[cfg(unix)]
+fn open_reset_tmp(path: &Path) -> Result<fs::File, AuthError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(io_auth)
+}
+
+#[cfg(not(unix))]
+fn open_reset_tmp(path: &Path) -> Result<fs::File, AuthError> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(io_auth)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub token: String,
@@ -960,7 +1143,7 @@ pub struct Session {
 type AuthNowFn = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
 type AuthRngFn = std::sync::Arc<dyn Fn(usize) -> Vec<u8> + Send + Sync>;
 
-/// Go `auth.Manager` 的账号/会话/TOTP 部分；Passkey 运行时留待后续切片。
+/// Go `auth.Manager` 的账号、会话、TOTP、Passkey 与桥接凭据部分。
 pub struct AccountManager {
     store: Store,
     account: Account,
@@ -1253,6 +1436,261 @@ impl AccountManager {
         self.account.totp_secret = secret.to_owned();
         self.account.session_secret = self.random_string(32);
         self.save()
+    }
+
+    pub fn using_default_password(&self) -> bool {
+        self.account.using_default_password
+    }
+
+    pub fn onboarding_pending(&self) -> bool {
+        self.account.onboarding_pending
+    }
+
+    pub fn dismiss_onboarding(&mut self) -> Result<(), AuthError> {
+        if !self.account.onboarding_pending {
+            return Ok(());
+        }
+        self.account.onboarding_pending = false;
+        self.save()
+    }
+
+    pub fn password_issue(&self) -> &'static str {
+        if self.account.password_login_off {
+            return "";
+        }
+        if self.account.using_default_password {
+            return "default";
+        }
+        if self.account.weak_password {
+            return "weak";
+        }
+        ""
+    }
+
+    pub fn password_login_off(&self) -> bool {
+        self.account.password_login_off
+    }
+
+    /// 为已通过第三方验证的管理员直接签发会话。
+    pub fn issue_admin(&self) -> Session {
+        self.issue(
+            &self.account.username.clone(),
+            ROLE_ADMIN,
+            &self.account.password_hash.clone(),
+        )
+    }
+
+    pub fn passkeys(&self) -> Vec<PasskeyView> {
+        self.account
+            .passkeys
+            .iter()
+            .map(|credential| PasskeyView {
+                id: json_string(credential, "id"),
+                name: json_string(credential, "name"),
+                created_at: json_string(credential, "createdAt"),
+                last_used: json_string(credential, "lastUsed"),
+            })
+            .collect()
+    }
+
+    pub fn passkey_ids(&self) -> Vec<String> {
+        self.account
+            .passkeys
+            .iter()
+            .map(|credential| json_string(credential, "id"))
+            .collect()
+    }
+
+    pub fn add_passkey(
+        &mut self,
+        password: &str,
+        credential: serde_json::Value,
+    ) -> Result<(), AuthError> {
+        self.verify_account_password(password)?;
+        if self.account.passkeys.len() >= MAX_PASSKEYS {
+            return Err(AuthError::InvalidInput("Passkey 数量已达上限".into()));
+        }
+        let id = json_string(&credential, "id");
+        if self
+            .account
+            .passkeys
+            .iter()
+            .any(|item| json_string(item, "id") == id)
+        {
+            return Err(AuthError::InvalidInput("该 Passkey 已注册".into()));
+        }
+        self.account.passkeys.push(credential);
+        self.save()
+    }
+
+    pub fn remove_passkey(&mut self, password: &str, id: &str) -> Result<(), AuthError> {
+        self.verify_account_password(password)?;
+        let before = self.account.passkeys.len();
+        let remaining: Vec<serde_json::Value> = self
+            .account
+            .passkeys
+            .iter()
+            .filter(|item| json_string(item, "id") != id)
+            .cloned()
+            .collect();
+        if remaining.len() == before {
+            return Err(AuthError::InvalidInput("Passkey 不存在".into()));
+        }
+        if self.account.password_login_off && remaining.is_empty() {
+            return Err(AuthError::InvalidInput(
+                "已关闭密码登录，不能删除最后一个 Passkey，请先重新开启密码登录".into(),
+            ));
+        }
+        self.account.passkeys = remaining;
+        self.save()
+    }
+
+    pub fn set_password_login_off(&mut self, password: &str, off: bool) -> Result<(), AuthError> {
+        self.verify_account_password(password)?;
+        if self.account.password_login_off == off {
+            return Ok(());
+        }
+        if off && self.account.passkeys.is_empty() {
+            return Err(AuthError::InvalidInput(
+                "请先注册 Passkey，再关闭密码登录".into(),
+            ));
+        }
+        self.account.password_login_off = off;
+        self.save()
+    }
+
+    /// WebAuthn 断言验证由调用方完成，这里负责限流、签名计数更新与会话签发。
+    pub fn login_passkey<F>(
+        &mut self,
+        ip: &str,
+        cred_id: &str,
+        verify: F,
+    ) -> Result<Session, AuthError>
+    where
+        F: FnOnce(&serde_json::Value) -> Result<u64, AuthError>,
+    {
+        let key = format!("pk|{}", limit_key(ip));
+        self.guard.reserve_key(&key, false)?;
+        let Some(credential) = self
+            .account
+            .passkeys
+            .iter()
+            .find(|item| json_string(item, "id") == cred_id)
+            .cloned()
+        else {
+            self.guard.release_key(&key, false, false);
+            return Err(AuthError::InvalidCredentials);
+        };
+        let count = match verify(&credential) {
+            Ok(count) => count,
+            Err(error) => {
+                self.guard.release_key(&key, false, false);
+                return Err(error);
+            }
+        };
+        for item in &mut self.account.passkeys {
+            if json_string(item, "id") == cred_id {
+                item["signCount"] = json!(count);
+                item["lastUsed"] = json!(rfc3339_from_unix((self.now)()));
+            }
+        }
+        if let Err(error) = self.save() {
+            self.guard.release_key(&key, false, false);
+            return Err(error);
+        }
+        self.guard.release_key(&key, true, false);
+        Ok(self.issue_admin())
+    }
+
+    /// 为有效管理员会话签出单点登录桥接凭据。
+    pub fn issue_bridge(&self, token: &str) -> Option<(String, i64)> {
+        let identity = self.identify(token)?;
+        if identity.role != Role::Admin {
+            return None;
+        }
+        let (payload, signature) = token.split_once('.')?;
+        let raw = base64url_decode(payload)?;
+        let parsed = parse_payload(&raw)?;
+        if parsed.version.is_empty() {
+            return None;
+        }
+        let mut body = String::new();
+        body.push_str("{\"u\":");
+        push_json_string(&mut body, &parsed.user);
+        body.push_str(",\"e\":");
+        body.push_str(&parsed.expires.to_string());
+        body.push_str(",\"v\":");
+        push_json_string(&mut body, &parsed.version);
+        if parsed.epoch != 0 {
+            body.push_str(",\"n\":");
+            body.push_str(&parsed.epoch.to_string());
+        }
+        body.push_str(",\"t\":");
+        push_json_string(&mut body, &token_id(signature));
+        body.push('}');
+        let encoded = base64url_encode(body.as_bytes());
+        let mac = hmac_sha256(
+            self.account.session_secret.as_bytes(),
+            format!("bridge|{encoded}").as_bytes(),
+        );
+        Some((
+            format!("{encoded}.{}", base64url_encode(&mac)),
+            parsed.expires,
+        ))
+    }
+
+    pub fn verify_bridge(&self, value: &str) -> Option<String> {
+        let (payload, signature) = value.split_once('.')?;
+        let got = base64url_decode(signature)?;
+        if got.len() != 32 {
+            return None;
+        }
+        let expected = hmac_sha256(
+            self.account.session_secret.as_bytes(),
+            format!("bridge|{payload}").as_bytes(),
+        );
+        if !constant_time_eq(&got, &expected) {
+            return None;
+        }
+        let raw = base64url_decode(payload)?;
+        let parsed = parse_payload(&raw)?;
+        if (self.now)() > parsed.expires
+            || parsed.epoch != self.account.session_epoch
+            || parsed.user != self.account.username
+            || parsed.version != hash_version(&self.account.password_hash)
+            || self.revoked.contains(&parsed.token)
+        {
+            return None;
+        }
+        Some(parsed.user)
+    }
+
+    /// 应用命令行重置请求；轮换会话密钥并清除该来源的失败记录。
+    pub fn apply_reset(&mut self, request: ResetRequest) -> Result<(), AuthError> {
+        if request.password_hash.is_empty() && !request.disable_totp {
+            return Err(AuthError::InvalidInput("重置请求为空".into()));
+        }
+        if !request.password_hash.is_empty()
+            && request.password_hash.parse::<bcrypt::HashParts>().is_err()
+        {
+            return Err(AuthError::InvalidInput("重置请求中的密码哈希无效".into()));
+        }
+        if self.account.username.is_empty() {
+            self.account.username = "admin".into();
+        }
+        if !request.password_hash.is_empty() {
+            self.account.password_hash = request.password_hash;
+            self.account.using_default_password = request.default_password;
+            self.account.weak_password = false;
+            self.account.password_login_off = false;
+        }
+        if request.disable_totp {
+            self.account.totp_secret.clear();
+        }
+        self.account.session_secret = self.random_string(32);
+        self.save()?;
+        self.guard.clear_fails();
+        Ok(())
     }
 
     pub fn users(&self) -> Vec<UserView> {
@@ -1552,6 +1990,11 @@ impl LoginGuard {
 
     pub fn cancel_account(&mut self) {
         self.cancel_key(ACCOUNT_KEY, false);
+    }
+
+    /// 清除逐来源失败记录；全局失败预算沿用 Go `ApplyReset` 的行为，不在此重置。
+    fn clear_fails(&mut self) {
+        self.fails.clear();
     }
 
     pub fn release(&mut self, ip: &str, success: bool) {
@@ -2290,5 +2733,292 @@ mod account_manager_tests {
             manager.login("9.9.9.9", "admin", "wrong-password"),
             Err(AuthError::Locked)
         );
+    }
+
+    #[test]
+    fn formats_utc_timestamps() {
+        assert_eq!(rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(1_600_000_000), "2020-09-13T12:26:40Z");
+        assert_eq!(rfc3339_from_unix(-1), "1969-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn tracks_onboarding_and_password_issue() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        assert_eq!(manager.password_issue(), "");
+        manager.ensure_initialized(None).unwrap();
+        assert!(manager.onboarding_pending());
+        assert_eq!(manager.password_issue(), "default");
+        manager.dismiss_onboarding().unwrap();
+        assert!(!manager.onboarding_pending());
+
+        manager
+            .change_credentials(DEFAULT_PASSWORD, "admin", "RiverBlue42!")
+            .unwrap();
+        assert_eq!(manager.password_issue(), "");
+
+        let mut weak = manager_at(temp_store(), clock_at(1000));
+        weak.ensure_initialized(Some("weakpass".into())).unwrap();
+        assert_eq!(weak.password_issue(), "weak");
+    }
+
+    fn passkey_credential(id: &str, name: &str, count: u64) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "signCount": count,
+        })
+    }
+
+    #[test]
+    fn passkey_registration_lists_and_removes_credentials() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        for index in 0..MAX_PASSKEYS {
+            manager
+                .add_passkey(
+                    DEFAULT_PASSWORD,
+                    passkey_credential(&format!("passkey-{index}"), &format!("Key {index}"), 0),
+                )
+                .unwrap();
+        }
+        assert_eq!(manager.passkey_ids().len(), MAX_PASSKEYS);
+        let view = manager.passkeys()[0].clone();
+        assert_eq!(view.id, "passkey-0");
+        assert_eq!(view.name, "Key 0");
+        assert_eq!(view.created_at, "2026-01-01T00:00:00Z");
+        assert!(view.last_used.is_empty());
+
+        assert!(manager
+            .add_passkey(DEFAULT_PASSWORD, passkey_credential("passkey-0", "dup", 0))
+            .is_err());
+        assert!(manager
+            .add_passkey(
+                DEFAULT_PASSWORD,
+                passkey_credential("passkey-overflow", "Key", 0)
+            )
+            .is_err());
+        assert_eq!(
+            manager.remove_passkey("wrong", "passkey-0"),
+            Err(AuthError::InvalidInput("原密码错误".into()))
+        );
+        manager
+            .remove_passkey(DEFAULT_PASSWORD, "passkey-0")
+            .unwrap();
+        assert_eq!(manager.passkey_ids().len(), MAX_PASSKEYS - 1);
+        assert!(manager
+            .remove_passkey(DEFAULT_PASSWORD, "passkey-0")
+            .is_err());
+    }
+
+    #[test]
+    fn passkey_login_updates_credential_and_password_login_guard() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        assert!(manager
+            .set_password_login_off(DEFAULT_PASSWORD, true)
+            .is_err());
+        manager
+            .add_passkey(DEFAULT_PASSWORD, passkey_credential("passkey-1", "Key", 3))
+            .unwrap();
+        manager
+            .set_password_login_off(DEFAULT_PASSWORD, true)
+            .unwrap();
+        assert!(manager.password_login_off());
+        assert_eq!(manager.password_issue(), "");
+        assert_eq!(
+            manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD),
+            Err(AuthError::InvalidCredentials)
+        );
+        assert!(manager
+            .remove_passkey(DEFAULT_PASSWORD, "passkey-1")
+            .is_err());
+        assert_eq!(manager.passkey_ids(), vec!["passkey-1".to_owned()]);
+
+        let session = manager
+            .login_passkey("1.2.3.4", "passkey-1", |credential| {
+                assert_eq!(json_string(credential, "id"), "passkey-1");
+                Ok(9)
+            })
+            .unwrap();
+        assert_eq!(
+            manager
+                .identify(&session.token)
+                .map(|identity| identity.role),
+            Some(Role::Admin)
+        );
+        assert_eq!(
+            manager.account().passkeys[0]["signCount"],
+            serde_json::json!(9)
+        );
+        assert_eq!(manager.passkeys()[0].last_used, "1970-01-01T00:16:40Z");
+
+        manager
+            .set_password_login_off(DEFAULT_PASSWORD, false)
+            .unwrap();
+        manager
+            .remove_passkey(DEFAULT_PASSWORD, "passkey-1")
+            .unwrap();
+        assert!(manager.login("5.6.7.8", "admin", DEFAULT_PASSWORD).is_ok());
+    }
+
+    #[test]
+    fn passkey_failures_use_separate_rate_limit() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        manager
+            .add_passkey(DEFAULT_PASSWORD, passkey_credential("passkey-1", "Key", 0))
+            .unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(
+                manager.login_passkey("1.2.3.4", "passkey-1", |_| {
+                    Err(AuthError::InvalidCredentials)
+                }),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+        assert_eq!(
+            manager.login_passkey("1.2.3.4", "passkey-1", |_| Ok(1)),
+            Err(AuthError::Locked)
+        );
+        assert!(manager.login("5.6.7.8", "admin", DEFAULT_PASSWORD).is_ok());
+        assert!(manager
+            .login_passkey("9.9.9.9", "missing", |_| Ok(1))
+            .is_err());
+    }
+
+    #[test]
+    fn bridge_credentials_follow_session_lifecycle() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        let admin = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let (bridge, expires) = manager.issue_bridge(&admin.token).unwrap();
+        assert_eq!(expires, admin.expires);
+        assert_eq!(manager.verify_bridge(&bridge), Some("admin".to_owned()));
+        assert!(manager.issue_bridge("not-a-token").is_none());
+
+        manager.add_user("viewer", "RiverBlue42!").unwrap();
+        let viewer = manager.login("1.2.3.4", "viewer", "RiverBlue42!").unwrap();
+        assert!(manager.issue_bridge(&viewer.token).is_none());
+
+        manager.revoke(&admin.token).unwrap();
+        assert!(manager.verify_bridge(&bridge).is_none());
+        let admin = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let (bridge, _) = manager.issue_bridge(&admin.token).unwrap();
+        manager.revoke_all().unwrap();
+        assert!(manager.verify_bridge(&bridge).is_none());
+
+        let admin = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let (bridge, _) = manager.issue_bridge(&admin.token).unwrap();
+        manager
+            .change_credentials(DEFAULT_PASSWORD, "admin", "RiverBlue42!")
+            .unwrap();
+        assert!(manager.verify_bridge(&bridge).is_none());
+
+        let admin = manager.login("1.2.3.4", "admin", "RiverBlue42!").unwrap();
+        let (bridge, _) = manager.issue_bridge(&admin.token).unwrap();
+        manager
+            .apply_reset(new_password_reset_with_cost("OceanWave73!", 4).unwrap())
+            .unwrap();
+        assert!(manager.verify_bridge(&bridge).is_none());
+        assert!(manager.login("1.2.3.4", "admin", "OceanWave73!").is_ok());
+    }
+
+    #[test]
+    fn bridge_credentials_expire_with_session() {
+        let clock = clock_at(1000);
+        let mut manager = manager_at(temp_store(), Arc::clone(&clock));
+        manager.ensure_initialized(None).unwrap();
+        let admin = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let (bridge, expires) = manager.issue_bridge(&admin.token).unwrap();
+        assert_eq!(manager.verify_bridge(&bridge), Some("admin".to_owned()));
+        clock.store(expires + 1, Ordering::Relaxed);
+        assert!(manager.verify_bridge(&bridge).is_none());
+    }
+
+    #[test]
+    fn reset_request_file_merges_and_is_consumed() {
+        let dir = std::env::temp_dir().join(format!(
+            "gately-reset-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let first = new_password_reset_with_cost("", 4).unwrap();
+        assert!(first.default_password);
+        assert!(!first.created_at.is_empty());
+        write_reset_request(&dir, first.clone()).unwrap();
+        assert!(reset_pending(&dir));
+
+        write_reset_request(
+            &dir,
+            ResetRequest {
+                password_hash: String::new(),
+                default_password: false,
+                disable_totp: true,
+                created_at: rfc3339_from_unix(1000),
+            },
+        )
+        .unwrap();
+        let taken = take_reset_request(&dir).unwrap().unwrap();
+        assert_eq!(taken.password_hash, first.password_hash);
+        assert!(taken.default_password);
+        assert!(taken.disable_totp);
+        assert!(!reset_pending(&dir));
+        assert!(take_reset_request(&dir).unwrap().is_none());
+
+        fs::write(dir.join(RESET_FILE), b"not-json").unwrap();
+        assert!(take_reset_request(&dir).is_err());
+        assert!(!reset_pending(&dir));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_reset_updates_password_totp_and_clears_lockout() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        assert!(manager
+            .apply_reset(ResetRequest {
+                password_hash: String::new(),
+                default_password: false,
+                disable_totp: false,
+                created_at: String::new(),
+            })
+            .is_err());
+        assert!(manager
+            .apply_reset(ResetRequest {
+                password_hash: "not-a-hash".into(),
+                default_password: false,
+                disable_totp: false,
+                created_at: String::new(),
+            })
+            .is_err());
+
+        manager
+            .set_totp(DEFAULT_PASSWORD, "", &new_totp_secret())
+            .unwrap();
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(
+                manager.login("1.2.3.4", "admin", "wrong-password"),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+        assert_eq!(
+            manager.login("1.2.3.4", "admin", "wrong-password"),
+            Err(AuthError::Locked)
+        );
+
+        let mut request = new_password_reset_with_cost("OceanWave73!", 4).unwrap();
+        request.disable_totp = true;
+        manager.apply_reset(request).unwrap();
+        assert!(!manager.totp_enabled());
+        assert!(!manager.using_default_password());
+        assert!(!manager.password_login_off());
+        assert!(manager.login("1.2.3.4", "admin", "OceanWave73!").is_ok());
     }
 }
