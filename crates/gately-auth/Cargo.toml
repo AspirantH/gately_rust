@@ -10,5 +10,10 @@ gately-config = { path = "../gately-config" }
 gately-core = { path = "../gately-core" }
 gately-module = { path = "../gately-module" }
 getrandom = "0.2"
+p256 = { version = "0.13", features = ["ecdsa", "sha256"] }
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+test-support = ["dep:rand_core"]

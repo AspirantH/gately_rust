@@ -8,10 +8,13 @@ use gately_apitoken::{
 };
 use gately_auth::{
     check_password_strength, new_totp_secret, token_from_request, totp_url, validate_totp,
-    AccountManager, AuthError, Role, Snapshot, COOKIE_NAME, ROLE_ADMIN, ROLE_READONLY,
+    webauthn, AccountManager, AuthError, Role, Snapshot, COOKIE_NAME, ROLE_ADMIN, ROLE_READONLY,
 };
 use gately_config::Store;
-use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
+use gately_core::{
+    crypto::{base64url_encode, sha256},
+    normalize_safe_path, GitHubTokenProvider, Settings,
+};
 use gately_http::{match_path, Handler};
 use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
@@ -51,11 +54,105 @@ struct AuthState {
     tokens: Mutex<TokenManager>,
 }
 
+const PASSKEY_CHALLENGE_TTL_SECS: i64 = 180;
+const PASSKEY_MAX_PENDING: usize = 4096;
+const PASSKEY_CLEANUP_THRESHOLD: usize = 2048;
+const PASSKEY_MAX_PER_SOURCE: usize = 16;
+
+#[derive(Debug, Clone)]
+struct ChallengeEntry {
+    expires: i64,
+    source: String,
+}
+
+#[derive(Debug, Default)]
+struct ChallengeStore {
+    pending: HashMap<String, ChallengeEntry>,
+    per_source: HashMap<String, usize>,
+}
+
+impl ChallengeStore {
+    fn issue(&mut self, source: &str) -> Option<String> {
+        let now = unix_seconds();
+        if self.pending.len() >= PASSKEY_CLEANUP_THRESHOLD
+            || self.source_count(source) >= PASSKEY_MAX_PER_SOURCE
+        {
+            self.clean_expired(now);
+        }
+        if self.source_count(source) >= PASSKEY_MAX_PER_SOURCE {
+            return None;
+        }
+        if self.pending.len() >= PASSKEY_MAX_PENDING {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(challenge, _)| challenge.clone());
+            if let Some(challenge) = oldest {
+                self.drop_entry(&challenge);
+            }
+        }
+        let challenge = webauthn::new_challenge();
+        self.pending.insert(
+            challenge.clone(),
+            ChallengeEntry {
+                expires: now + PASSKEY_CHALLENGE_TTL_SECS,
+                source: source.to_owned(),
+            },
+        );
+        *self.per_source.entry(source.to_owned()).or_default() += 1;
+        Some(challenge)
+    }
+
+    fn consume(&mut self, challenge: &str) -> bool {
+        let Some(entry) = self.pending.remove(challenge) else {
+            return false;
+        };
+        self.release(&entry.source);
+        unix_seconds() < entry.expires
+    }
+
+    fn clean_expired(&mut self, now: i64) {
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(challenge, _)| challenge.clone())
+            .collect();
+        for challenge in expired {
+            self.drop_entry(&challenge);
+        }
+    }
+
+    fn source_count(&self, source: &str) -> usize {
+        self.per_source.get(source).copied().unwrap_or(0)
+    }
+
+    fn drop_entry(&mut self, challenge: &str) {
+        if let Some(entry) = self.pending.remove(challenge) {
+            self.release(&entry.source);
+        }
+    }
+
+    fn release(&mut self, source: &str) {
+        let Some(count) = self.per_source.get_mut(source) else {
+            return;
+        };
+        if *count <= 1 {
+            self.per_source.remove(source);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 /// 传给 HTTP 服务器的线程安全句柄；认证与业务处理都在这里完成。
 pub struct AppHandler {
     app: Arc<Mutex<App>>,
     auth: Option<AuthState>,
     pending_totp: Mutex<String>,
+    passkey_challenges: Mutex<ChallengeStore>,
+    passkey_reg_challenges: Mutex<ChallengeStore>,
 }
 
 impl AppHandler {
@@ -64,6 +161,8 @@ impl AppHandler {
             app: Arc::new(Mutex::new(app)),
             auth: None,
             pending_totp: Mutex::new(String::new()),
+            passkey_challenges: Mutex::new(ChallengeStore::default()),
+            passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
         }
     }
 
@@ -88,6 +187,8 @@ impl AppHandler {
                 tokens: Mutex::new(tokens),
             }),
             pending_totp: Mutex::new(String::new()),
+            passkey_challenges: Mutex::new(ChallengeStore::default()),
+            passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
         }
     }
 
@@ -192,7 +293,7 @@ impl AppHandler {
                 };
             }
             "POST" => return self.handle_admin_post(&mut app, &path, request),
-            "DELETE" => return self.handle_admin_delete(&mut app, &path),
+            "DELETE" => return self.handle_admin_delete(&mut app, &path, request),
             "PUT" => {}
             _ => return None,
         }
@@ -360,6 +461,237 @@ impl AppHandler {
         json_response(serde_json::to_value(accounts.passkeys()).unwrap())
     }
 
+    fn handle_passkey_begin(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let (ids, username) = {
+            let accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (accounts.passkey_ids(), accounts.username().to_owned())
+        };
+        let challenge = {
+            let mut store = self
+                .passkey_reg_challenges
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match store.issue("") {
+                Some(challenge) => challenge,
+                None => return json_error(429, "请求过于频繁，请稍后再试"),
+            }
+        };
+        let host = request.header("host").unwrap_or("localhost");
+        json_response(json!({
+            "challenge": challenge,
+            "rp": {"id": webauthn::rp_id(host), "name": "Gately"},
+            "user": {
+                "id": passkey_user_handle(),
+                "name": username.clone(),
+                "displayName": username,
+            },
+            "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+            "excludeCredentials": ids
+                .into_iter()
+                .map(|id| json!({"type": "public-key", "id": id}))
+                .collect::<Vec<_>>(),
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "userVerification": "required",
+            },
+            "attestation": "none",
+            "timeout": 120000,
+        }))
+    }
+
+    fn handle_passkey_register(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let challenge = body
+            .get("challenge")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        {
+            let mut store = self
+                .passkey_reg_challenges
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !store.consume(&challenge) {
+                return json_error(400, "挑战已过期，请重新开始");
+            }
+        }
+        let supplied_name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+        let name = if supplied_name.is_empty() {
+            "Passkey"
+        } else {
+            supplied_name
+        };
+        if name.chars().count() > 40 {
+            return json_error(400, "名称过长");
+        }
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let fallback = Value::Null;
+        let credential = body.get("credential").unwrap_or(&fallback);
+        let host = request.header("host").unwrap_or("localhost");
+        let parsed = match webauthn::parse_registration(credential, &challenge, host, name) {
+            Ok(parsed) => parsed,
+            Err(error) => return json_error(400, &error),
+        };
+        let view = {
+            let mut accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match accounts.add_passkey(password, parsed) {
+                Ok(()) => serde_json::to_value(accounts.passkeys()).unwrap(),
+                Err(error) => return auth_error_response(error),
+            }
+        };
+        json_response(view)
+    }
+
+    fn handle_passkey_delete(&self, request: &Request, id: &str) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let view = {
+            let mut accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match accounts.remove_passkey(password, id) {
+                Ok(()) => serde_json::to_value(accounts.passkeys()).unwrap(),
+                Err(AuthError::InvalidInput(text)) if text == "Passkey 不存在" => {
+                    return json_error(404, &text)
+                }
+                Err(error) => return auth_error_response(error),
+            }
+        };
+        json_response(view)
+    }
+
+    fn handle_passkey_login_begin(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let has_passkey = {
+            let accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            !accounts.passkey_ids().is_empty()
+        };
+        if !has_passkey {
+            return json_error(400, "尚未注册 Passkey");
+        }
+        let source = challenge_source(client_ip(request));
+        let challenge = {
+            let mut store = self
+                .passkey_challenges
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match store.issue(&source) {
+                Some(challenge) => challenge,
+                None => return json_error(429, "请求过于频繁，请稍后再试"),
+            }
+        };
+        let host = request.header("host").unwrap_or("localhost");
+        json_response(json!({
+            "challenge": challenge,
+            "rpId": webauthn::rp_id(host),
+            "userVerification": "required",
+            "timeout": 120000,
+            "allowCredentials": [],
+        }))
+    }
+
+    fn handle_passkey_login_finish(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let challenge = body
+            .get("challenge")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        {
+            let mut store = self
+                .passkey_challenges
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !store.consume(&challenge) {
+                return json_error(400, "挑战已过期，请重新开始");
+            }
+        }
+        let fallback = Value::Null;
+        let credential = body.get("credential").unwrap_or(&fallback);
+        let credential_id = credential
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let host = request.header("host").unwrap_or("localhost");
+        let (username, result) = {
+            let mut accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let username = accounts.username().to_owned();
+            let result = accounts.login_passkey(client_ip(request), &credential_id, |stored| {
+                webauthn::verify_assertion(stored, credential, &challenge, host)
+                    .map_err(AuthError::InvalidInput)
+            });
+            (username, result)
+        };
+        let session = match result {
+            Ok(session) => session,
+            Err(error) if matches!(error, AuthError::Locked | AuthError::Busy) => {
+                return json_error(429, &error.to_string())
+            }
+            Err(error) => return json_error(401, &error.to_string()),
+        };
+        let mut response = json_response(json!({
+            "username": username,
+            "expires": rfc3339_from_unix(session.expires),
+        }));
+        let secure = if request_secure(request) {
+            "; Secure"
+        } else {
+            ""
+        };
+        response.headers.push((
+            "set-cookie".into(),
+            format!(
+                "{COOKIE_NAME}={}; Path=/; Expires={}; HttpOnly; SameSite=Strict{secure}",
+                session.token,
+                http_date_from_unix(session.expires)
+            ),
+        ));
+        response
+    }
+
     fn handle_account_put(&self, request: &Request) -> Response {
         let Some(auth) = self.auth.as_ref() else {
             return json_error(401, "未登录或登录已过期");
@@ -414,6 +746,10 @@ impl AppHandler {
     fn handle_admin_post(&self, app: &mut App, path: &str, request: &Request) -> Option<Response> {
         match path {
             "/api/account/password-check" => Some(self.handle_password_check(request)),
+            "/api/account/passkeys/begin" => Some(self.handle_passkey_begin(request)),
+            "/api/account/passkeys" => Some(self.handle_passkey_register(request)),
+            "/api/login/passkey/begin" => Some(self.handle_passkey_login_begin(request)),
+            "/api/login/passkey/finish" => Some(self.handle_passkey_login_finish(request)),
             "/api/account/sessions/revoke" => Some(self.handle_sessions_revoke()),
             "/api/account/totp/setup" => Some(self.handle_totp_setup()),
             "/api/account/totp/enable" => Some(self.handle_totp_enable(request)),
@@ -428,7 +764,15 @@ impl AppHandler {
         }
     }
 
-    fn handle_admin_delete(&self, _app: &mut App, path: &str) -> Option<Response> {
+    fn handle_admin_delete(
+        &self,
+        _app: &mut App,
+        path: &str,
+        request: &Request,
+    ) -> Option<Response> {
+        if let Some(params) = match_path("/api/account/passkeys/{id}", path) {
+            return Some(self.handle_passkey_delete(request, &params[0].1));
+        }
         let params = match_path("/api/account/users/{name}", path)?;
         Some(self.handle_user_delete(&params[0].1))
     }
@@ -845,6 +1189,31 @@ fn client_ip(request: &Request) -> &str {
         .trim()
 }
 
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn challenge_source(ip: &str) -> String {
+    match ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V6(address)) => {
+            let segments = address.segments();
+            format!(
+                "{:x}:{:x}:{:x}:{:x}::/64",
+                segments[0], segments[1], segments[2], segments[3]
+            )
+        }
+        _ => ip.trim().to_owned(),
+    }
+}
+
+fn passkey_user_handle() -> String {
+    let digest = sha256(b"gately-admin");
+    base64url_encode(&digest[..16])
+}
+
 fn json_error(status: u16, message: &str) -> Response {
     Response::json(status, json!({"error": message}).to_string())
 }
@@ -893,6 +1262,38 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     (year + i64::from(month <= 2), month, day)
+}
+
+fn rfc3339_from_unix(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn http_date_from_unix(unix: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[(days + 4).rem_euclid(7) as usize],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 fn format_version_time(id: &str) -> String {
@@ -2388,7 +2789,9 @@ mod tests {
         validate_disabled, App, AppHandler, Options, RouteStatus, Snapshot,
     };
     use gately_apitoken::{Input, Manager as TokenManager};
-    use gately_auth::{AccountManager, DEFAULT_PASSWORD};
+    use gately_auth::{
+        webauthn::test_support::SoftKey, AccountManager, COOKIE_NAME, DEFAULT_PASSWORD,
+    };
     use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{Module, ModuleError, Request, Response, Route, Runtime};
@@ -3785,5 +4188,360 @@ mod tests {
                 403
             );
         }
+    }
+
+    const PASSKEY_HOST: &str = "example.com:8443";
+    const PASSKEY_ORIGIN: &str = "https://example.com:8443";
+
+    fn with_passkey_host(request: &mut Request) {
+        request
+            .headers
+            .push(("host".into(), PASSKEY_HOST.to_owned()));
+        request
+            .headers
+            .push(("x-forwarded-for".into(), "1.2.3.4".to_owned()));
+    }
+
+    fn passkey_bearer(method: &str, path: &str, token: &str) -> Request {
+        let mut request = bearer(method, path, token);
+        with_passkey_host(&mut request);
+        request
+    }
+
+    fn passkey_bearer_json(
+        method: &str,
+        path: &str,
+        token: &str,
+        value: serde_json::Value,
+    ) -> Request {
+        let mut request = bearer_json(method, path, token, value);
+        with_passkey_host(&mut request);
+        request
+    }
+
+    fn passkey_public(method: &str, path: &str) -> Request {
+        let mut request = Request::new(method, path);
+        with_passkey_host(&mut request);
+        request
+    }
+
+    fn passkey_public_json(method: &str, path: &str, value: serde_json::Value) -> Request {
+        let mut request = Request::new(method, path);
+        request.body = serde_json::to_vec(&value).unwrap();
+        with_passkey_host(&mut request);
+        request
+    }
+
+    fn cookie_token(response: &Response) -> String {
+        let header = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .unwrap();
+        header
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_owned()
+    }
+
+    #[test]
+    fn passkey_endpoints_lifecycle_and_permissions() {
+        let fixtures = auth_fixtures();
+        let key = SoftKey::new();
+
+        let begin = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(begin.status, 400);
+        assert_eq!(json_body(&begin)["error"], "尚未注册 Passkey");
+
+        let list = fixtures.handler.handle(&passkey_bearer(
+            "GET",
+            "/api/account/passkeys",
+            &fixtures.session,
+        ));
+        assert_eq!(list.status, 200);
+        assert_eq!(json_body(&list), json!([]));
+
+        let begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        assert_eq!(begin.status, 200);
+        let begin_body = json_body(&begin);
+        assert_eq!(begin_body["challenge"].as_str().unwrap().len(), 43);
+        assert_eq!(begin_body["rp"]["id"], "example.com");
+        assert_eq!(begin_body["rp"]["name"], "Gately");
+        assert_eq!(begin_body["user"]["name"], "admin");
+        assert_eq!(begin_body["user"]["displayName"], "admin");
+        assert_eq!(begin_body["pubKeyCredParams"][0]["type"], "public-key");
+        assert_eq!(begin_body["pubKeyCredParams"][0]["alg"], -7);
+        assert_eq!(
+            begin_body["authenticatorSelection"]["residentKey"],
+            "required"
+        );
+        assert_eq!(
+            begin_body["authenticatorSelection"]["userVerification"],
+            "required"
+        );
+        assert_eq!(begin_body["attestation"], "none");
+        assert_eq!(begin_body["timeout"], 120000);
+        assert_eq!(begin_body["excludeCredentials"], json!([]));
+        let registration_challenge = begin_body["challenge"].as_str().unwrap().to_owned();
+        let credential = key.registration(&registration_challenge, PASSKEY_ORIGIN, PASSKEY_HOST);
+
+        let wrong_password = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "desk",
+                "password": "wrong-password",
+                "challenge": registration_challenge,
+                "credential": credential,
+            }),
+        ));
+        assert_eq!(wrong_password.status, 400);
+        let replayed_challenge = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "desk",
+                "password": DEFAULT_PASSWORD,
+                "challenge": registration_challenge,
+                "credential": credential,
+            }),
+        ));
+        assert_eq!(replayed_challenge.status, 400);
+        assert_eq!(
+            json_body(&replayed_challenge)["error"],
+            "挑战已过期，请重新开始"
+        );
+
+        let begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        let registration_challenge = json_body(&begin)["challenge"].as_str().unwrap().to_owned();
+        let credential = key.registration(&registration_challenge, PASSKEY_ORIGIN, PASSKEY_HOST);
+        let registered = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "desk",
+                "password": DEFAULT_PASSWORD,
+                "challenge": registration_challenge,
+                "credential": credential,
+            }),
+        ));
+        assert_eq!(
+            registered.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&registered.body)
+        );
+        let stored = json_body(&registered);
+        assert_eq!(stored.as_array().unwrap().len(), 1);
+        assert_eq!(stored[0]["name"], "desk");
+        assert_eq!(stored[0]["id"], credential["id"]);
+        let credential_id = stored[0]["id"].as_str().unwrap().to_owned();
+
+        let login_begin = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(login_begin.status, 200);
+        let login_body = json_body(&login_begin);
+        assert_eq!(login_body["rpId"], "example.com");
+        assert_eq!(login_body["userVerification"], "required");
+        assert_eq!(login_body["timeout"], 120000);
+        assert_eq!(login_body["allowCredentials"], json!([]));
+        let login_challenge = login_body["challenge"].as_str().unwrap().to_owned();
+        let assertion = key.assertion(&login_challenge, PASSKEY_ORIGIN, PASSKEY_HOST, 1);
+        let finish_request = passkey_public_json(
+            "POST",
+            "/api/login/passkey/finish",
+            json!({"challenge": login_challenge, "credential": assertion}),
+        );
+        let finished = fixtures.handler.handle(&finish_request);
+        assert_eq!(
+            finished.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&finished.body)
+        );
+        let login_body = json_body(&finished);
+        assert_eq!(login_body["username"], "admin");
+        assert!(login_body["expires"].as_str().unwrap().ends_with('Z'));
+        let cookie = finished
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .unwrap()
+            .1
+            .clone();
+        assert!(cookie.starts_with(&format!("{COOKIE_NAME}=")));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Expires="));
+        let issued = cookie_token(&finished);
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/session", &issued))
+                .status,
+            200
+        );
+
+        let replayed = fixtures.handler.handle(&finish_request);
+        assert_eq!(replayed.status, 400);
+        assert_eq!(json_body(&replayed)["error"], "挑战已过期，请重新开始");
+
+        let delete_path = format!("/api/account/passkeys/{credential_id}");
+        for token in [&fixtures.viewer, &fixtures.status_token] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("GET", "/api/account/passkeys", token))
+                    .status,
+                403
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("POST", "/api/account/passkeys/begin", token))
+                    .status,
+                403
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&passkey_bearer_json(
+                        "DELETE",
+                        &delete_path,
+                        token,
+                        json!({"password": DEFAULT_PASSWORD}),
+                    ))
+                    .status,
+                403
+            );
+        }
+        let mut anonymous = Request::new("GET", "/api/account/passkeys");
+        with_passkey_host(&mut anonymous);
+        assert_eq!(fixtures.handler.handle(&anonymous).status, 401);
+
+        let deleted = fixtures.handler.handle(&passkey_bearer_json(
+            "DELETE",
+            &delete_path,
+            &fixtures.session,
+            json!({"password": DEFAULT_PASSWORD}),
+        ));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(json_body(&deleted), json!([]));
+        let begin = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(begin.status, 400);
+    }
+
+    #[test]
+    fn passkey_name_validation_and_challenge_limits() {
+        let fixtures = auth_fixtures();
+        let key = SoftKey::new();
+
+        let begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        let challenge = json_body(&begin)["challenge"].as_str().unwrap().to_owned();
+        let credential = key.registration(&challenge, PASSKEY_ORIGIN, PASSKEY_HOST);
+        let too_long = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "x".repeat(41),
+                "password": DEFAULT_PASSWORD,
+                "challenge": challenge.clone(),
+                "credential": credential.clone(),
+            }),
+        ));
+        assert_eq!(too_long.status, 400);
+        assert_eq!(json_body(&too_long)["error"], "名称过长");
+        let expired = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "ok",
+                "password": DEFAULT_PASSWORD,
+                "challenge": challenge,
+                "credential": credential.clone(),
+            }),
+        ));
+        assert_eq!(expired.status, 400);
+        assert_eq!(json_body(&expired)["error"], "挑战已过期，请重新开始");
+
+        let begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        let challenge = json_body(&begin)["challenge"].as_str().unwrap().to_owned();
+        let credential = key.registration(&challenge, PASSKEY_ORIGIN, PASSKEY_HOST);
+        let registered = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "password": DEFAULT_PASSWORD,
+                "challenge": challenge,
+                "credential": credential,
+            }),
+        ));
+        assert_eq!(registered.status, 200);
+        assert_eq!(json_body(&registered)[0]["name"], "Passkey");
+
+        let begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        assert_eq!(
+            json_body(&begin)["excludeCredentials"][0]["id"],
+            credential["id"]
+        );
+
+        for _ in 0..16 {
+            let response = fixtures
+                .handler
+                .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+            assert_eq!(response.status, 200);
+        }
+        let limited = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(limited.status, 429);
+        assert_eq!(json_body(&limited)["error"], "请求过于频繁，请稍后再试");
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&passkey_bearer(
+                    "POST",
+                    "/api/account/passkeys/begin",
+                    &fixtures.session,
+                ))
+                .status,
+            200
+        );
     }
 }

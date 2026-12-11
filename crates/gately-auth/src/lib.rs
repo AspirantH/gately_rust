@@ -1,3 +1,5 @@
+pub mod webauthn;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Admin,

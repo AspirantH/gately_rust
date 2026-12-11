@@ -17,3 +17,6 @@ gately-openports = { path = "../gately-openports" }
 gately-servername = { path = "../gately-servername" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+gately-auth = { path = "../gately-auth", features = ["test-support"] }
