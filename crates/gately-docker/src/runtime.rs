@@ -4,13 +4,14 @@
 
 use crate::*;
 use gately_config::Store;
+use gately_logbuf::LogBuffer;
 use gately_module::{
     Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Runtime,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,9 @@ use std::thread;
 #[cfg(unix)]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+static TEST_SELF_PREFIXES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -82,8 +86,16 @@ struct CheckOutcome {
 }
 
 #[derive(Debug, Default)]
+struct SelfUpgradeResult {
+    up_to_date: bool,
+    #[allow(dead_code)]
+    helper: String,
+}
+
+#[derive(Debug, Default)]
 struct State {
     store: Option<Store>,
+    logs: Option<Arc<LogBuffer>>,
     settings: Settings,
     tasks: BTreeMap<String, Task>,
     cancels: BTreeMap<String, Arc<AtomicBool>>,
@@ -93,6 +105,9 @@ struct State {
     compose_cache: Option<(bool, String, SystemTime)>,
     compose_cli_override: Option<ComposeCli>,
     compose_cli_forced_missing: bool,
+    self_executable_override: Option<String>,
+    collect_cancel: Arc<AtomicBool>,
+    collect_started: bool,
     client: Option<Client>,
     initialized: bool,
     started: bool,
@@ -622,7 +637,23 @@ impl Module {
         let guard =
             acquire_container(&self.state, &id).ok_or_else(|| json_error(409, "正在升级"))?;
         if is_self_id(&id) {
-            return Err(json_error(400, SELF_REBUILD_ERROR));
+            let outcome = self
+                .start_self_upgrade(&client, &settings, &id)
+                .map_err(|error| json_error(502, &error.0))?;
+            drop(guard);
+            if outcome.up_to_date {
+                let mut state = Self::lock(&self.state);
+                state.updates.insert(
+                    id.clone(),
+                    UpdateInfo {
+                        checked: Some(SystemTime::now()),
+                        ..UpdateInfo::default()
+                    },
+                );
+            }
+            return Ok(json_response(
+                json!({"id": id, "self": true, "upToDate": outcome.up_to_date}),
+            ));
         }
         let cancel = AtomicBool::new(false);
         let noop: &dyn Fn(String) = &|_| {};
@@ -660,7 +691,7 @@ impl Module {
                 task_set_items(&state, &task_id, &resolved);
                 let result = (|| -> Result<(), DockerError> {
                     let mut failed = 0usize;
-                    let mut self_target: Option<(usize, String)> = None;
+                    let mut self_target: Option<(usize, String, String)> = None;
                     for (index, cid) in resolved.iter().enumerate() {
                         if cancel.load(Ordering::SeqCst) {
                             return Err(DockerError::new("任务已中断"));
@@ -678,7 +709,7 @@ impl Module {
                             .filter(|name| !name.is_empty())
                             .unwrap_or_else(|| short_id(cid));
                         if is_self_id(cid) {
-                            self_target = Some((index, label));
+                            self_target = Some((index, label, cid.clone()));
                             continue;
                         }
                         let Some(guard) = acquire_container(&state, cid) else {
@@ -722,7 +753,7 @@ impl Module {
                             }
                         }
                     }
-                    if let Some((index, label)) = self_target {
+                    if let Some((index, label, cid)) = self_target {
                         if cancel.load(Ordering::SeqCst) {
                             return Err(DockerError::new("任务已中断"));
                         }
@@ -738,15 +769,49 @@ impl Module {
                                 Some("其它容器升级失败，Gately 自身暂不升级"),
                             );
                         } else {
-                            progress(format!("{label}: Gately 自身升级辅助容器尚未实现，已跳过"));
-                            task_set_item(
-                                &state,
-                                &task_id,
-                                index,
-                                ITEM_SKIPPED,
-                                Some("Gately 自身升级辅助容器尚未实现"),
-                            );
-                            failed += 1;
+                            if let Some(guard) = acquire_container(&state, &cid) {
+                                progress(format!("{label}: 开始升级 Gately 自身"));
+                                task_set_item(&state, &task_id, index, ITEM_RUNNING, None);
+                                let module = Self {
+                                    state: Arc::clone(&state),
+                                };
+                                let outcome =
+                                    module.start_self_upgrade(&client, &task_settings, &cid);
+                                drop(guard);
+                                match outcome {
+                                    Ok(result) if result.up_to_date => {
+                                        progress(format!("{label}: 已是最新"));
+                                        task_set_item(&state, &task_id, index, ITEM_DONE, None);
+                                    }
+                                    Ok(_) => {
+                                        progress(format!(
+                                            "{label}: 已交由辅助容器重建，Gately 即将重启"
+                                        ));
+                                        task_set_item(&state, &task_id, index, ITEM_DONE, None);
+                                    }
+                                    Err(error) => {
+                                        failed += 1;
+                                        progress(format!("{label}: 升级失败 {}", error.0));
+                                        task_set_item(
+                                            &state,
+                                            &task_id,
+                                            index,
+                                            ITEM_FAILED,
+                                            Some(&error.0),
+                                        );
+                                    }
+                                }
+                            } else {
+                                failed += 1;
+                                progress(format!("{label}: 正在被其它操作占用，已跳过"));
+                                task_set_item(
+                                    &state,
+                                    &task_id,
+                                    index,
+                                    ITEM_SKIPPED,
+                                    Some("正在被其它操作占用"),
+                                );
+                            }
                         }
                     }
                     if failed > 0 {
@@ -760,6 +825,163 @@ impl Module {
             },
         );
         Ok(json_response(json!({"task": task_id})))
+    }
+
+    fn log_message(&self, source: &str, level: &str, message: impl Into<String>) {
+        let logs = {
+            let state = Self::lock(&self.state);
+            state.logs.clone()
+        };
+        if let Some(logs) = logs {
+            logs.push(level, source, message);
+        }
+    }
+
+    fn self_executable(&self) -> Result<String, DockerError> {
+        let override_path = {
+            let state = Self::lock(&self.state);
+            state.self_executable_override.clone()
+        };
+        if let Some(path) = override_path {
+            return Ok(path);
+        }
+        std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .map_err(|error| DockerError::new(format!("无法确定程序路径: {error}")))
+    }
+
+    fn helper_docker_access(
+        &self,
+        host: &str,
+        info: &Value,
+    ) -> Result<(String, Vec<String>), DockerError> {
+        let Some(sock) = host.strip_prefix("unix://") else {
+            return Ok((host.to_string(), Vec::new()));
+        };
+        let mounts = array_items(info.get("Mounts"))
+            .iter()
+            .map(|item| MountBinding {
+                source: field_string(item, "Source"),
+                destination: field_string(item, "Destination"),
+            })
+            .collect::<Vec<_>>();
+        let binds = helper_docker_access(&mounts, sock)?;
+        Ok((host.to_string(), binds))
+    }
+
+    fn self_upgrade_running(&self, client: &Client, name: &str) -> Result<bool, DockerError> {
+        let list = client
+            .get_json("/containers/json?all=1")
+            .map_err(|error| DockerError::new(error.message))?;
+        Ok(array_items(Some(&list)).iter().any(|item| {
+            field_string_map(item.get("Labels"))
+                .get(SELF_UPGRADE_LABEL)
+                .is_some_and(|target| target == name)
+                && helper_pending_state(&field_string(item, "State"))
+        }))
+    }
+
+    fn start_self_upgrade(
+        &self,
+        client: &Client,
+        settings: &Settings,
+        id: &str,
+    ) -> Result<SelfUpgradeResult, DockerError> {
+        let info = client
+            .get_json(&format!("/containers/{}/json", esc_path(id)))
+            .map_err(|error| DockerError::new(error.message))?;
+        let (reference, current, name) = container_image(&info)?;
+        let name = name.trim_start_matches('/').to_string();
+        let (host, binds) = self.helper_docker_access(&settings.host, &info)?;
+        let executable = self.self_executable()?;
+        if self.self_upgrade_running(client, &name)? {
+            return Err(DockerError::new(
+                "已有升级正在进行，Gately 即将重启，请稍后刷新页面".to_string(),
+            ));
+        }
+        self.log_message(
+            &name,
+            "info",
+            format!("开始升级 Gately 自身，拉取 {reference}"),
+        );
+        let logs = {
+            let state = Self::lock(&self.state);
+            state.logs.clone()
+        };
+        let cancel = AtomicBool::new(false);
+        let progress: &dyn Fn(String) = &|line| {
+            if let Some(logs) = &logs {
+                logs.push("info", &name, line);
+            }
+        };
+        pull_image_with_mirrors(client, settings, &reference, &cancel, progress)
+            .map_err(|error| DockerError::new(format!("拉取镜像失败: {}", error.0)))?;
+        let latest =
+            image_id(client, &reference).map_err(|error| DockerError::new(error.message))?;
+        if latest.is_empty() || latest == current {
+            self.log_message(
+                &name,
+                "info",
+                format!("镜像 {reference} 已是最新，无需升级"),
+            );
+            return Ok(SelfUpgradeResult {
+                up_to_date: true,
+                helper: String::new(),
+            });
+        }
+        let network_mode = field_string(
+            info.get("HostConfig").unwrap_or(&Value::Null),
+            "NetworkMode",
+        );
+        let body = json!({
+            "Image": current,
+            "Entrypoint": [executable],
+            "Cmd": [SELF_UPGRADE_COMMAND, "-host", &host, "-container", id],
+            "Labels": {SELF_UPGRADE_LABEL: &name},
+            "HostConfig": {
+                "Binds": strings_value(binds),
+                "NetworkMode": network_mode,
+            },
+        });
+        let helper_name = format!("{name}-upgrade-{}", compact_timestamp(SystemTime::now()));
+        let path = format!("/containers/create?name={}", query_escape(&helper_name));
+        let payload = body.to_string();
+        let created = client
+            .request("POST", &path, Some(payload.as_bytes()))
+            .map_err(|error| {
+                DockerError::new(format!("创建升级辅助容器失败: {}", error.message))
+            })?;
+        let helper_id = serde_json::from_slice::<Value>(&created)
+            .ok()
+            .and_then(|value| value.get("Id").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        if helper_id.is_empty() {
+            return Err(DockerError::new("创建升级辅助容器失败: 未返回容器 ID"));
+        }
+        if let Err(error) = client.request(
+            "POST",
+            &format!("/containers/{}/start", esc_path(&helper_id)),
+            None,
+        ) {
+            let _ = client.request(
+                "DELETE",
+                &format!("/containers/{}?force=1", esc_path(&helper_id)),
+                None,
+            );
+            return Err(DockerError::new(format!(
+                "启动升级辅助容器失败: {}",
+                error.message
+            )));
+        }
+        self.log_message(
+            &name,
+            "info",
+            format!("已拉取新镜像，由辅助容器 {helper_name} 重建容器，Gately 即将重启"),
+        );
+        Ok(SelfUpgradeResult {
+            up_to_date: false,
+            helper: helper_id,
+        })
     }
 
     fn file_req(&self, raw: &str) -> Result<(Client, String), Response> {
@@ -2863,7 +3085,214 @@ fn can_view_secrets(request: &HttpRequest) -> bool {
     }
 }
 
+pub fn run_self_upgrade_cli(args: &[String]) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    run_self_upgrade_cli_to(args, &mut stdout)
+}
+
+fn run_self_upgrade_cli_to<W: Write>(args: &[String], out: &mut W) -> i32 {
+    run_self_upgrade_cli_to_with_delay(args, out, SELF_UPGRADE_DELAY)
+}
+
+fn run_self_upgrade_cli_to_with_delay<W: Write>(
+    args: &[String],
+    out: &mut W,
+    delay: Duration,
+) -> i32 {
+    let mut host = String::new();
+    let mut container = String::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-host" => {
+                if let Some(value) = args.get(index + 1) {
+                    host = value.clone();
+                    index += 1;
+                }
+            }
+            "-container" => {
+                if let Some(value) = args.get(index + 1) {
+                    container = value.clone();
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if container.is_empty() {
+        let _ = writeln!(out, "[error] 缺少要升级的容器");
+        return 2;
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let progress = {
+        let lines = Arc::clone(&lines);
+        move |line: String| {
+            if let Ok(mut lines) = lines.lock() {
+                lines.push(format!("[info] {line}"));
+            }
+        }
+    };
+    let result = run_self_upgrade_with_delay(&host, &container, delay, &progress);
+    let lines = lines
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(out, "[error] 升级失败: {}", error.0);
+            1
+        }
+    }
+}
+
+fn run_self_upgrade_with_delay(
+    host: &str,
+    id: &str,
+    delay: Duration,
+    progress: &dyn Fn(String),
+) -> Result<(), DockerError> {
+    if !delay.is_zero() {
+        thread::sleep(delay);
+    }
+    let client = Client::new(host)
+        .map_err(|error| DockerError::new(format!("连接 Docker 失败: {}", error.0)))?;
+    let info = client
+        .get_json(&format!("/containers/{}/json", esc_path(id)))
+        .map_err(|error| DockerError::new(error.message))?;
+    let name = field_string(&info, "Name")
+        .trim_start_matches('/')
+        .to_string();
+    let (body, extra) = recreate_body(&info)?;
+    progress(format!("开始按新镜像重建容器 {name}"));
+    rebuild_container(&client, &info, &name, &name, body, extra, progress).map(|_| ())
+}
+
+fn collect_self_upgrades(state: &Arc<Mutex<State>>, cancel: &AtomicBool) {
+    collect_self_upgrades_with(
+        state,
+        cancel,
+        HELPER_COLLECT_INTERVAL,
+        HELPER_COLLECT_ROUNDS,
+    );
+}
+
+fn collect_self_upgrades_with(
+    state: &Arc<Mutex<State>>,
+    cancel: &AtomicBool,
+    interval: Duration,
+    rounds: usize,
+) {
+    for _ in 0..rounds {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let client = {
+            let locked = Module::lock(state);
+            let settings = locked.settings.clone();
+            match Module::client_from_settings(&settings) {
+                Ok(client) => client,
+                Err(_) => return,
+            }
+        };
+        let pending = match collect_self_upgrades_once(state, &client) {
+            Ok(pending) => pending,
+            Err(_) => return,
+        };
+        if !pending {
+            return;
+        }
+        thread::sleep(interval);
+    }
+}
+
+fn collect_self_upgrades_once(
+    state: &Arc<Mutex<State>>,
+    client: &Client,
+) -> Result<bool, DockerError> {
+    let list = client
+        .get_json("/containers/json?all=1")
+        .map_err(|error| DockerError::new(error.message))?;
+    let items = array_items(Some(&list));
+    let Some(self_item) = items
+        .iter()
+        .find(|item| is_self_id(&field_string(item, "Id")))
+    else {
+        return Ok(false);
+    };
+    let target = container_name(self_item);
+    let module = Module {
+        state: Arc::clone(state),
+    };
+    let logs = {
+        let locked = Module::lock(state);
+        locked.logs.clone()
+    };
+    let mut pending = false;
+    for item in items {
+        let label = field_string_map(item.get("Labels"))
+            .get(SELF_UPGRADE_LABEL)
+            .cloned()
+            .unwrap_or_default();
+        if label != target {
+            continue;
+        }
+        let id = field_string(item, "Id");
+        if helper_pending_state(&field_string(item, "State")) {
+            pending = true;
+            continue;
+        }
+        let path = format!(
+            "/containers/{}/logs?stdout=1&stderr=1&tail=500&timestamps=0",
+            esc_path(&id)
+        );
+        let Ok(bytes) = client.request("GET", &path, None) else {
+            continue;
+        };
+        if let Some(logs) = &logs {
+            for line in demux(&bytes).lines() {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() {
+                    continue;
+                }
+                let (level, message) = helper_log_line(line).unwrap_or(("info", line));
+                logs.push(level, &target, message);
+            }
+        }
+        if let Err(error) = client.request(
+            "DELETE",
+            &format!("/containers/{}?force=1&v=1", esc_path(&id)),
+            None,
+        ) {
+            module.log_message(
+                &target,
+                "warn",
+                format!(
+                    "删除升级辅助容器 {} 失败: {}",
+                    container_name(item),
+                    error.message
+                ),
+            );
+        }
+    }
+    Ok(pending)
+}
+
 fn detect_self_prefixes() -> BTreeSet<String> {
+    #[cfg(test)]
+    {
+        let injected = TEST_SELF_PREFIXES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !injected.is_empty() {
+            return injected;
+        }
+    }
     let mut prefixes = BTreeSet::new();
     for path in ["/proc/self/mountinfo", "/proc/self/cgroup"] {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -3132,6 +3561,7 @@ impl ModuleTrait for Module {
         let settings = serde_json::from_slice::<Settings>(&bytes).unwrap_or_default();
         let mut state = Self::lock(&self.state);
         state.store = Some(store);
+        state.logs = Some(Arc::clone(&env.logs));
         state.settings = settings;
         state.initialized = true;
         Ok(())
@@ -3141,9 +3571,19 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Err(ModuleError("runtime cancelled".into()));
         }
-        let mut state = Self::lock(&self.state);
-        state.started = true;
-        state.stopped = false;
+        let cancel = {
+            let mut state = Self::lock(&self.state);
+            state.started = true;
+            state.stopped = false;
+            if state.collect_started {
+                return Ok(());
+            }
+            state.collect_started = true;
+            state.collect_cancel.store(false, Ordering::SeqCst);
+            Arc::clone(&state.collect_cancel)
+        };
+        let state = Arc::clone(&self.state);
+        thread::spawn(move || collect_self_upgrades(&state, &cancel));
         Ok(())
     }
 
@@ -3151,6 +3591,7 @@ impl ModuleTrait for Module {
         let mut state = Self::lock(&self.state);
         state.started = false;
         state.stopped = true;
+        state.collect_cancel.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -5347,6 +5788,479 @@ echo finished\n";
         assert!(task_lines(&task).contains("got-int"));
         assert!(!task_lines(&task).contains("finished"));
         let _ = fs::remove_dir_all(&cli_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static SELF_TEST_LOCK: Mutex<()> = Mutex::new(());
+    const SELF_TEST_ID: &str = "self000000000000000000000000000000000000000000000000000000000001";
+
+    type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    struct SelfDaemon {
+        addr: std::net::SocketAddr,
+        seen: Seen,
+        list: Arc<Mutex<String>>,
+    }
+
+    impl SelfDaemon {
+        fn host(&self) -> String {
+            format!("tcp://{}", self.addr)
+        }
+
+        fn configure(&self, module: &Module) {
+            configure_daemon(module, self.addr, "");
+        }
+    }
+
+    fn self_container_json(mount_sock: bool) -> String {
+        let data_mount =
+            r#"{"Type":"bind","Source":"/opt/gately/data","Destination":"/etc/gately"}"#;
+        let mounts = if mount_sock {
+            format!(
+                "[{data_mount},{{\"Type\":\"bind\",\"Source\":\"/run/docker.sock\",\"Destination\":\"/var/run/docker.sock\"}}]"
+            )
+        } else {
+            format!("[{data_mount}]")
+        };
+        format!(
+            r#"{{"Id":"{SELF_TEST_ID}","Name":"/gately","Image":"sha256:gold","Config":{{"Image":"ghcr.io/wangwanjie/gately:latest"}},"HostConfig":{{"NetworkMode":"host"}},"Mounts":{mounts},"State":{{"Running":true}}}}"#
+        )
+    }
+
+    fn containers_list(extra: &str) -> String {
+        format!(
+            r#"[{{"Id":"{SELF_TEST_ID}","Names":["/gately"],"State":"running","Labels":{{}}}}{extra}]"#
+        )
+    }
+
+    fn self_http_error_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn spawn_self_daemon(
+        inspect: String,
+        list: String,
+        latest_image: String,
+        log_text: String,
+        fail_start: Option<String>,
+    ) -> SelfDaemon {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let list = Arc::new(Mutex::new(list));
+        let daemon_list = Arc::clone(&list);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(64).flatten() {
+                let Some(record) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(record.clone());
+                let request = &record.0;
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/json?all=1 ") {
+                    let list = daemon_list
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .clone();
+                    http_response(&list)
+                } else if request.contains(&format!("/containers/{SELF_TEST_ID}/json ")) {
+                    http_response(&inspect)
+                } else if request.contains("/containers/c1full/json ") {
+                    http_response(
+                        r#"{"Id":"c1full","Name":"/nginx","Image":"sha256:old","State":{"Running":true},"Config":{"Image":"nginx:1"},"HostConfig":{},"NetworkSettings":{"Networks":{}}}"#,
+                    )
+                } else if request.contains("/images/create?") {
+                    http_response("{\"status\":\"Pull complete\"}\n")
+                } else if request.contains("/images/") && request.contains("/json ") {
+                    http_response(&format!("{{\"Id\":\"{latest_image}\"}}"))
+                } else if request.contains("/containers/create?") {
+                    let body = String::from_utf8_lossy(&record.1);
+                    let id = if body.contains(SELF_UPGRADE_LABEL) {
+                        "helper1"
+                    } else {
+                        "newc1"
+                    };
+                    http_response(&format!("{{\"Id\":\"{id}\"}}"))
+                } else if request.contains("/logs?stdout=1") {
+                    http_response(&log_text)
+                } else if fail_start
+                    .as_ref()
+                    .is_some_and(|id| request.contains(&format!("/containers/{id}/start ")))
+                {
+                    self_http_error_response(r#"{"message":"port is already allocated"}"#)
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        SelfDaemon { addr, seen, list }
+    }
+
+    fn prime_self(module: &Module) -> MutexGuard<'static, ()> {
+        let guard = SELF_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        {
+            let mut prefixes = TEST_SELF_PREFIXES
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            prefixes.clear();
+            prefixes.insert(SELF_TEST_ID.to_string());
+        }
+        Module::lock(&module.state).self_executable_override =
+            Some("/usr/local/bin/gately".to_string());
+        guard
+    }
+
+    fn seen_has(seen: &Seen, needle: &str) -> bool {
+        seen.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|(request, body)| {
+                request.contains(needle) || String::from_utf8_lossy(body).contains(needle)
+            })
+    }
+
+    fn seen_find(seen: &Seen, needle: &str) -> Option<(String, String)> {
+        seen.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find_map(|(request, body)| {
+                request
+                    .contains(needle)
+                    .then(|| (request.clone(), String::from_utf8_lossy(body).into_owned()))
+            })
+    }
+
+    #[test]
+    fn self_upgrade_starts_helper_with_current_image_and_config() {
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(""),
+            "sha256:new".to_string(),
+            String::new(),
+            None,
+        );
+        let dir = temp_dir("self-helper");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/{id}/upgrade");
+        request.params.push(("id".into(), SELF_TEST_ID.into()));
+        let response = module.handle(&request);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["id"].as_str(), Some(SELF_TEST_ID));
+        assert_eq!(body["self"].as_bool(), Some(true));
+        assert_eq!(body["upToDate"].as_bool(), Some(false));
+
+        let (_, payload) = seen_find(&daemon.seen, "/containers/create?").expect("helper create");
+        let payload: Value = serde_json::from_str(&payload).expect("create payload");
+        assert_eq!(payload["Image"].as_str(), Some("sha256:gold"));
+        assert_eq!(
+            payload["Entrypoint"][0].as_str(),
+            Some("/usr/local/bin/gately")
+        );
+        assert_eq!(payload["Cmd"][0].as_str(), Some(SELF_UPGRADE_COMMAND));
+        assert_eq!(payload["Cmd"][1].as_str(), Some("-host"));
+        assert_eq!(payload["Cmd"][2].as_str(), Some(daemon.host().as_str()));
+        assert_eq!(payload["Cmd"][3].as_str(), Some("-container"));
+        assert_eq!(payload["Cmd"][4].as_str(), Some(SELF_TEST_ID));
+        assert_eq!(
+            payload["Labels"][SELF_UPGRADE_LABEL].as_str(),
+            Some("gately")
+        );
+        assert_eq!(payload["HostConfig"]["NetworkMode"].as_str(), Some("host"));
+        assert_eq!(
+            payload["HostConfig"]["Binds"].as_array().map(Vec::len),
+            Some(0)
+        );
+        assert!(seen_has(&daemon.seen, "/containers/helper1/start "));
+        assert!(!seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID}/stop ")
+        ));
+        assert!(!seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID}/rename?")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_upgrade_rejects_concurrent_helper_before_pull() {
+        let extra = format!(
+            r#",{{"Id":"h1","Names":["/gately-upgrade-1"],"State":"running","Labels":{{"{SELF_UPGRADE_LABEL}":"gately"}}}}"#
+        );
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(&extra),
+            "sha256:new".to_string(),
+            String::new(),
+            None,
+        );
+        let dir = temp_dir("self-concurrent");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/{id}/upgrade");
+        request.params.push(("id".into(), SELF_TEST_ID.into()));
+        let response = module.handle(&request);
+        assert_eq!(response.status, 502);
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("已有升级正在进行"));
+        assert!(!seen_has(&daemon.seen, "/images/create?"));
+        assert!(!seen_has(&daemon.seen, "/containers/create?"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_upgrade_up_to_date_skips_helper() {
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(""),
+            "sha256:gold".to_string(),
+            String::new(),
+            None,
+        );
+        let dir = temp_dir("self-current");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/{id}/upgrade");
+        request.params.push(("id".into(), SELF_TEST_ID.into()));
+        let response = module.handle(&request);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["upToDate"].as_bool(), Some(true));
+        assert!(!seen_has(&daemon.seen, "/containers/create?"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_upgrade_requires_socket_mount_before_pull() {
+        let daemon = spawn_self_daemon(
+            self_container_json(false),
+            containers_list(""),
+            "sha256:new".to_string(),
+            String::new(),
+            None,
+        );
+        let dir = temp_dir("self-no-socket");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+        let settings = state_settings(&module.state).expect("settings");
+        let client = Module::client_from_settings(&settings).expect("client");
+        let mut unix_settings = settings;
+        unix_settings.host = "unix:///var/run/docker.sock".to_string();
+
+        let error = module
+            .start_self_upgrade(&client, &unix_settings, SELF_TEST_ID)
+            .expect_err("socket mount");
+        assert!(error.0.contains("套接字"));
+        assert!(!seen_has(&daemon.seen, "/images/create?"));
+        assert!(!seen_has(&daemon.seen, "/containers/create?"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_docker_access_mounts_socket_directory() {
+        let dir = temp_dir("helper-access");
+        let module = module(&dir);
+        let info = json!({"Mounts": [{"Source": "/run", "Destination": "/var/run"}]});
+        let (host, binds) = module
+            .helper_docker_access("unix:///var/run/docker.sock", &info)
+            .expect("socket directory");
+        assert_eq!(host, "unix:///var/run/docker.sock");
+        assert_eq!(binds, vec!["/run:/var/run"]);
+
+        let bad = json!({"Mounts": [{"Source": "/x", "Destination": "/var/run/docker"}]});
+        assert!(module
+            .helper_docker_access("unix:///var/run/docker.sock", &bad)
+            .is_err());
+
+        let (tcp_host, tcp_binds) = module
+            .helper_docker_access("tcp://10.0.0.2:2375", &json!({}))
+            .expect("tcp host");
+        assert_eq!(tcp_host, "tcp://10.0.0.2:2375");
+        assert!(tcp_binds.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_upgrade_defers_self_until_others_finish() {
+        let extra = r#",{"Id":"c1full","Names":["/nginx"],"State":"running","Labels":{}}"#;
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(extra),
+            "sha256:new".to_string(),
+            String::new(),
+            None,
+        );
+        let dir = temp_dir("self-batch");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+
+        let mut request = HttpRequest::new("POST", "/api/docker/containers/upgrade-batch");
+        request.body = format!(r#"{{"ids":["{SELF_TEST_ID}","c1full"]}}"#).into_bytes();
+        let response = module.handle(&request);
+        assert_eq!(response.status, 200);
+        let id = json_body(&response)["task"]
+            .as_str()
+            .expect("task id")
+            .to_string();
+        let task = wait_task(&module, &id);
+        assert_eq!(task["status"].as_str(), Some(TASK_DONE));
+        let lines = task_lines(&task);
+        let other = lines.find("nginx: 升级完成").expect("other container done");
+        let self_start = lines
+            .find("gately: 开始升级 Gately 自身")
+            .expect("self upgrade last");
+        assert!(other < self_start);
+        assert!(lines.contains("辅助容器"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_upgrade_helper_rebuilds_container() {
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(""),
+            "sha256:new".to_string(),
+            String::new(),
+            None,
+        );
+        let args = vec![
+            "-host".to_string(),
+            daemon.host(),
+            "-container".to_string(),
+            SELF_TEST_ID.to_string(),
+        ];
+        let mut out = Vec::new();
+        let code = run_self_upgrade_cli_to_with_delay(&args, &mut out, Duration::ZERO);
+        assert_eq!(code, 0);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("[info] 开始按新镜像重建容器 gately"));
+        assert!(text.contains("[info] 重建完成"));
+        assert!(seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID}/stop ")
+        ));
+        assert!(seen_has(&daemon.seen, "/containers/create?name=gately "));
+        assert!(seen_has(&daemon.seen, "/containers/newc1/start "));
+        assert!(seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID} ")
+        ));
+    }
+
+    #[test]
+    fn self_upgrade_helper_restores_old_container_on_failure() {
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(""),
+            "sha256:new".to_string(),
+            String::new(),
+            Some("newc1".to_string()),
+        );
+        let args = vec![
+            "-host".to_string(),
+            daemon.host(),
+            "-container".to_string(),
+            SELF_TEST_ID.to_string(),
+        ];
+        let mut out = Vec::new();
+        let code = run_self_upgrade_cli_to_with_delay(&args, &mut out, Duration::ZERO);
+        assert_eq!(code, 1);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("[error] 升级失败"));
+        assert!(text.contains("port is already allocated"));
+        assert!(seen_has(&daemon.seen, "/containers/newc1 "));
+        assert!(seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID}/rename?name=gately ")
+        ));
+        assert!(seen_has(
+            &daemon.seen,
+            &format!("/containers/{SELF_TEST_ID}/start ")
+        ));
+    }
+
+    #[test]
+    fn collect_self_upgrades_ingests_finished_helpers() {
+        let extra = format!(
+            r#",{{"Id":"h1","Names":["/gately-upgrade-1"],"State":"exited","Labels":{{"{SELF_UPGRADE_LABEL}":"gately"}}}},{{"Id":"h2","Names":["/gately-upgrade-2"],"State":"running","Labels":{{"{SELF_UPGRADE_LABEL}":"gately"}}}},{{"Id":"h3","Names":["/other-upgrade-1"],"State":"exited","Labels":{{"{SELF_UPGRADE_LABEL}":"other"}}}}"#
+        );
+        let daemon = spawn_self_daemon(
+            self_container_json(true),
+            containers_list(&extra),
+            "sha256:new".to_string(),
+            "[info] 开始按新镜像重建容器 gately\n[warn] 删除旧容器 x 失败，请手动清理: busy\n[error] 升级失败: boom\n"
+                .to_string(),
+            None,
+        );
+        let dir = temp_dir("self-collect");
+        let module = module(&dir);
+        let _guard = prime_self(&module);
+        daemon.configure(&module);
+        let settings = state_settings(&module.state).expect("settings");
+        let client = Module::client_from_settings(&settings).expect("client");
+
+        let pending = collect_self_upgrades_once(&module.state, &client).expect("collect");
+        assert!(pending);
+        let logs = Module::lock(&module.state)
+            .logs
+            .as_ref()
+            .expect("logs")
+            .lines(100);
+        let mut entries = logs
+            .iter()
+            .map(|entry| format!("{} {} {}", entry.level, entry.source, entry.message))
+            .collect::<Vec<_>>();
+        entries.reverse();
+        assert_eq!(
+            entries,
+            vec![
+                "info gately 开始按新镜像重建容器 gately",
+                "warn gately 删除旧容器 x 失败，请手动清理: busy",
+                "error gately 升级失败: boom",
+            ]
+        );
+        assert!(seen_has(&daemon.seen, "/containers/h1?force=1&v=1 "));
+        assert!(!seen_has(&daemon.seen, "/containers/h2/logs?"));
+        assert!(!seen_has(&daemon.seen, "/containers/h2?force=1"));
+        assert!(!seen_has(&daemon.seen, "/containers/h3"));
+
+        let extra = format!(
+            r#",{{"Id":"h1","Names":["/gately-upgrade-1"],"State":"exited","Labels":{{"{SELF_UPGRADE_LABEL}":"gately"}}}},{{"Id":"h2","Names":["/gately-upgrade-2"],"State":"exited","Labels":{{"{SELF_UPGRADE_LABEL}":"gately"}}}},{{"Id":"h3","Names":["/other-upgrade-1"],"State":"exited","Labels":{{"{SELF_UPGRADE_LABEL}":"other"}}}}"#
+        );
+        *daemon
+            .list
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = containers_list(&extra);
+        let cancel = AtomicBool::new(false);
+        collect_self_upgrades_with(
+            &module.state,
+            &cancel,
+            Duration::from_millis(10),
+            HELPER_COLLECT_ROUNDS,
+        );
+        assert!(seen_has(&daemon.seen, "/containers/h2?force=1&v=1 "));
+        assert!(!seen_has(&daemon.seen, "/containers/h3"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

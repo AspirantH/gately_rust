@@ -264,6 +264,7 @@ name = "gately"
 version = "0.7.6-dev"
 dependencies = [
  "gately-app",
+ "gately-docker",
  "gately-http",
  "gately-knockgate",
  "gately-module",

@@ -18,7 +18,7 @@ mod client;
 pub use client::Client;
 
 mod runtime;
-pub use runtime::Module;
+pub use runtime::{run_self_upgrade_cli, Module};
 
 pub const ID: &str = "docker";
 pub const TITLE: &str = "Docker";
@@ -57,6 +57,11 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(120);
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub const SELF_REBUILD_ERROR: &str = "不能在 Gately 内升级或重建 Gately 自身所在的容器，请在宿主机上执行 docker pull 后重建容器（Compose 部署执行 docker compose pull && docker compose up -d）";
+pub const SELF_UPGRADE_COMMAND: &str = "docker-self-upgrade";
+pub const SELF_UPGRADE_LABEL: &str = "cn.gately.self-upgrade";
+pub const SELF_UPGRADE_DELAY: Duration = Duration::from_secs(3);
+pub const HELPER_COLLECT_INTERVAL: Duration = Duration::from_secs(5);
+pub const HELPER_COLLECT_ROUNDS: usize = 24;
 
 pub const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
 pub const LABEL_COMPOSE_SERVICE: &str = "com.docker.compose.service";
@@ -1848,6 +1853,23 @@ pub fn helper_docker_access(
         "未在 Gately 容器的挂载中找到 Docker 套接字 {}，无法创建升级辅助容器，请在宿主机上执行 docker pull 后重建容器",
         sock
     )))
+}
+
+pub fn helper_pending_state(state: &str) -> bool {
+    matches!(state, "running" | "created" | "restarting")
+}
+
+pub fn helper_log_line(line: &str) -> Option<(&'static str, &str)> {
+    for (prefix, level) in [
+        ("[info] ", "info"),
+        ("[warn] ", "warn"),
+        ("[error] ", "error"),
+    ] {
+        if let Some(message) = line.strip_prefix(prefix) {
+            return Some((level, message));
+        }
+    }
+    None
 }
 
 pub fn compose_status(total: usize, running: usize) -> &'static str {

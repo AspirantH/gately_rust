@@ -58,8 +58,11 @@ fn parse_args(args: &[String]) -> Cli {
 }
 
 fn main() {
-    gately_knockgate::install();
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(gately_docker::SELF_UPGRADE_COMMAND) {
+        std::process::exit(gately_docker::run_self_upgrade_cli(&args[1..]));
+    }
+    gately_knockgate::install();
     let cli = parse_args(&args);
     if cli.demo {
         env::set_var("GATELY_DEMO", "1");
