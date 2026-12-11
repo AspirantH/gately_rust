@@ -47,6 +47,10 @@ pub const MAX_TASKS: usize = 50;
 pub const MAX_UPDATE_NAMES: usize = 20;
 pub const MAX_UNUSED_VOLUMES: usize = 200;
 pub const MAX_BATCH_UPGRADE: usize = 200;
+pub const ARCHIVE_LIST_MAX_BYTES: usize = 64 << 20;
+pub const ARCHIVE_LIST_MAX_ENTRIES: usize = 20_000;
+pub const READ_FILE_LIMIT: usize = 1 << 20;
+pub const UPLOAD_MAX_BYTES: usize = 2 << 30;
 pub const SUMMARY_TTL: Duration = Duration::from_secs(10);
 pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1156,6 +1160,511 @@ pub fn trim_partial_rune(mut data: Vec<u8>) -> Vec<u8> {
         count += 1;
     }
     data
+}
+
+pub const MODE_DIR: u32 = 1 << 31;
+pub const MODE_SYMLINK: u32 = 1 << 27;
+pub const MODE_DEVICE: u32 = 1 << 26;
+pub const MODE_NAMED_PIPE: u32 = 1 << 25;
+pub const MODE_SOCKET: u32 = 1 << 24;
+pub const MODE_SETUID: u32 = 1 << 23;
+pub const MODE_SETGID: u32 = 1 << 22;
+pub const MODE_CHAR_DEVICE: u32 = 1 << 21;
+pub const MODE_STICKY: u32 = 1 << 20;
+
+/// Docker HEAD archive 返回的 `X-Docker-Container-Path-Stat` 内容。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PathStat {
+    pub name: String,
+    pub size: i64,
+    pub mode: u32,
+    pub mtime: String,
+    pub link_target: String,
+}
+
+pub fn parse_path_stat(raw: &str) -> Result<PathStat, DockerError> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|error| DockerError::new(format!("路径信息解码失败: {error}")))?;
+    serde_json::from_slice(&decoded)
+        .map_err(|error| DockerError::new(format!("路径信息解析失败: {error}")))
+}
+
+pub fn path_stat_is_dir(stat: &PathStat) -> bool {
+    stat.mode & MODE_DIR != 0
+}
+
+pub fn path_stat_is_symlink(stat: &PathStat) -> bool {
+    stat.mode & MODE_SYMLINK != 0
+}
+
+pub fn posix_join(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        posix_clean(&format!("/{name}"))
+    } else {
+        posix_clean(&format!("{dir}/{name}"))
+    }
+}
+
+pub fn posix_base(path: &str) -> String {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn rfc3339_unix_seconds(seconds: i64) -> String {
+    let stamp = if seconds <= 0 {
+        UNIX_EPOCH
+    } else {
+        UNIX_EPOCH + Duration::from_secs(seconds as u64)
+    };
+    system_time_rfc3339(stamp)
+}
+
+pub fn mode_from_stat(typ: &str, octal: &str) -> u32 {
+    let perm = u32::from_str_radix(octal, 8).unwrap_or(0);
+    let mut mode = perm & 0o777;
+    if perm & 0o4000 != 0 {
+        mode |= MODE_SETUID;
+    }
+    if perm & 0o2000 != 0 {
+        mode |= MODE_SETGID;
+    }
+    if perm & 0o1000 != 0 {
+        mode |= MODE_STICKY;
+    }
+    if typ == "directory" {
+        mode |= MODE_DIR;
+    } else if typ == "symbolic link" {
+        mode |= MODE_SYMLINK;
+    } else if typ.contains("fifo") {
+        mode |= MODE_NAMED_PIPE;
+    } else if typ.contains("socket") {
+        mode |= MODE_SOCKET;
+    } else if typ.contains("character") {
+        mode |= MODE_DEVICE | MODE_CHAR_DEVICE;
+    } else if typ.contains("block") {
+        mode |= MODE_DEVICE;
+    }
+    mode
+}
+
+pub fn tar_file_mode(permission: u32, typeflag: u8) -> u32 {
+    let mut mode = permission & 0o777;
+    match typeflag {
+        b'5' => mode |= MODE_DIR,
+        b'2' => mode |= MODE_SYMLINK,
+        b'3' => mode |= MODE_CHAR_DEVICE,
+        b'4' => mode |= MODE_DEVICE,
+        b'6' => mode |= MODE_NAMED_PIPE,
+        b'D' => mode |= MODE_SOCKET,
+        _ => {}
+    }
+    mode
+}
+
+pub fn format_file_mode(mode: u32) -> String {
+    let first = if mode & MODE_DIR != 0 {
+        'd'
+    } else if mode & MODE_SYMLINK != 0 {
+        'l'
+    } else if mode & MODE_NAMED_PIPE != 0 {
+        'p'
+    } else if mode & MODE_SOCKET != 0 {
+        's'
+    } else if mode & MODE_CHAR_DEVICE != 0 {
+        'c'
+    } else if mode & MODE_DEVICE != 0 {
+        'D'
+    } else {
+        '-'
+    };
+    let mut out = String::with_capacity(10);
+    out.push(first);
+    for shift in [6, 3, 0] {
+        let read = (mode >> (shift + 2)) & 1 != 0;
+        let write = (mode >> (shift + 1)) & 1 != 0;
+        let exec = (mode >> shift) & 1 != 0;
+        out.push(if read { 'r' } else { '-' });
+        out.push(if write { 'w' } else { '-' });
+        out.push(if exec { 'x' } else { '-' });
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub dir: bool,
+    pub size: i64,
+    pub mode: String,
+    pub modified: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub link: String,
+}
+
+pub fn sort_file_entries(entries: &mut [FileEntry]) {
+    entries.sort_by(|left, right| {
+        left.dir
+            .cmp(&right.dir)
+            .reverse()
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+}
+
+pub fn parse_list_output(dir: &str, output: &[u8]) -> Vec<FileEntry> {
+    let text = String::from_utf8_lossy(output);
+    let mut links = BTreeMap::new();
+    let mut link_dirs = BTreeSet::new();
+    let mut files = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("F|") {
+            let parts = rest.splitn(5, '|').collect::<Vec<_>>();
+            if parts.len() == 5 {
+                files.push(parts);
+            }
+        } else if let Some(rest) = line.strip_prefix("L|") {
+            let parts = rest.splitn(2, '|').collect::<Vec<_>>();
+            if parts.len() == 2 {
+                links.insert(
+                    parts[0].trim_start_matches("./").to_string(),
+                    parts[1].to_string(),
+                );
+            }
+        } else if let Some(rest) = line.strip_prefix("D|") {
+            link_dirs.insert(rest.trim_start_matches("./").to_string());
+        }
+    }
+    let mut list = Vec::new();
+    for parts in files {
+        let name = parts[4].trim_start_matches("./").to_string();
+        if name.is_empty() || name == "." {
+            continue;
+        }
+        let size = parts[1].parse::<i64>().unwrap_or(0);
+        let mtime = parts[3].parse::<i64>().unwrap_or(0);
+        let mode = mode_from_stat(parts[0], parts[2]);
+        let dir_entry = mode & MODE_DIR != 0 || link_dirs.contains(&name);
+        list.push(FileEntry {
+            path: posix_join(dir, &name),
+            name,
+            dir: dir_entry,
+            size,
+            mode: format_file_mode(mode),
+            modified: rfc3339_unix_seconds(mtime),
+            link: links
+                .get(parts[4].trim_start_matches("./"))
+                .cloned()
+                .unwrap_or_default(),
+        });
+        if list.len() >= ARCHIVE_LIST_MAX_ENTRIES {
+            break;
+        }
+    }
+    sort_file_entries(&mut list);
+    list
+}
+
+#[derive(Debug, Clone)]
+pub struct TarEntry<'a> {
+    pub name: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: usize,
+    pub mtime: i64,
+    pub typeflag: u8,
+    pub linkname: String,
+    pub data: &'a [u8],
+}
+
+fn tar_string(field: &[u8]) -> String {
+    let end = field
+        .iter()
+        .rposition(|byte| *byte != 0 && *byte != b' ')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn tar_octal(field: &[u8]) -> u64 {
+    let text = tar_string(field);
+    u64::from_str_radix(text.trim(), 8).unwrap_or(0)
+}
+
+pub fn parse_tar_entries(data: &[u8], max_entries: usize, max_bytes: usize) -> Vec<TarEntry<'_>> {
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset + 512 <= data.len() && entries.len() < max_entries && offset <= max_bytes {
+        let header = &data[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let expected = tar_octal(&header[148..156]) as u32;
+        let mut checksum = 0u32;
+        for (index, byte) in header.iter().enumerate() {
+            checksum += if (148..156).contains(&index) {
+                b' ' as u32
+            } else {
+                *byte as u32
+            };
+        }
+        if expected != checksum {
+            break;
+        }
+        let name = tar_string(&header[0..100]);
+        let prefix = tar_string(&header[345..500]);
+        let name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let size = tar_octal(&header[124..136]) as usize;
+        let body_start = offset + 512;
+        let body_end = match body_start.checked_add(size) {
+            Some(end) if end <= data.len() => end,
+            _ => break,
+        };
+        entries.push(TarEntry {
+            name,
+            mode: tar_octal(&header[100..108]) as u32,
+            uid: tar_octal(&header[108..116]) as u32,
+            gid: tar_octal(&header[116..124]) as u32,
+            size,
+            mtime: tar_octal(&header[136..148]) as i64,
+            typeflag: header[156],
+            linkname: tar_string(&header[157..257]),
+            data: &data[body_start..body_end],
+        });
+        let blocks = size.div_ceil(512);
+        offset = body_end.saturating_add(blocks.saturating_mul(512) - size);
+    }
+    entries
+}
+
+pub fn entries_from_tar(data: &[u8], root: &str, dir: &str) -> Vec<FileEntry> {
+    let prefix = if root == "/" {
+        String::new()
+    } else {
+        posix_base(root)
+    };
+    let mut list = Vec::new();
+    for entry in parse_tar_entries(data, ARCHIVE_LIST_MAX_ENTRIES, ARCHIVE_LIST_MAX_BYTES) {
+        let (mut relative, ok) = safe_tar_rel(&entry.name);
+        if !ok || relative.is_empty() {
+            continue;
+        }
+        if !prefix.is_empty() {
+            if relative == prefix {
+                continue;
+            }
+            if let Some(rest) = relative.strip_prefix(&format!("{prefix}/")) {
+                relative = rest.to_string();
+            }
+        }
+        if relative.contains('/') {
+            continue;
+        }
+        let mode = tar_file_mode(entry.mode, entry.typeflag);
+        list.push(FileEntry {
+            path: posix_join(dir, &relative),
+            name: relative,
+            dir: entry.typeflag == b'5',
+            size: entry.size as i64,
+            mode: format_file_mode(mode),
+            modified: rfc3339_unix_seconds(entry.mtime),
+            link: if entry.typeflag == b'2' {
+                entry.linkname.clone()
+            } else {
+                String::new()
+            },
+        });
+        if list.len() >= ARCHIVE_LIST_MAX_ENTRIES {
+            break;
+        }
+    }
+    sort_file_entries(&mut list);
+    list
+}
+
+pub fn build_file_tar(
+    name: &str,
+    data: &[u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    typeflag: u8,
+) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    write_tar_str(&mut header[0..100], name);
+    write_tar_octal(&mut header[100..108], mode as u64);
+    write_tar_octal(&mut header[108..116], uid as u64);
+    write_tar_octal(&mut header[116..124], gid as u64);
+    write_tar_octal(&mut header[124..136], data.len() as u64);
+    write_tar_octal(
+        &mut header[136..148],
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    );
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    write_tar_str(&mut header[157..257], "");
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u64 = header.iter().map(|byte| *byte as u64).sum();
+    let checksum_text = format!("{checksum:06o}");
+    header[148..154].copy_from_slice(checksum_text.as_bytes());
+    header[154] = 0;
+    header[155] = b' ';
+    let mut out = header.to_vec();
+    out.extend_from_slice(data);
+    let padding = (512 - data.len() % 512) % 512;
+    out.resize(out.len() + padding, 0);
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// 用未压缩 DEFLATE 块生成标准 gzip 流，避免为目录下载引入额外依赖。
+pub fn gzip_store(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    let chunks = data.chunks(65_535).collect::<Vec<_>>();
+    if chunks.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    } else {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let length = chunk.len() as u16;
+            out.push(u8::from(index + 1 == chunks.len()));
+            out.extend_from_slice(&length.to_le_bytes());
+            out.extend_from_slice(&(!length).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+pub fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = &value[index + 1..index + 3];
+                if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub body: Vec<u8>,
+}
+
+pub fn multipart_boundary(content_type: &str) -> Option<String> {
+    content_type.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        if !name.eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        Some(value.trim().trim_matches('"').to_string())
+    })
+}
+
+pub fn parse_multipart(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
+    let delimiter = format!("--{boundary}");
+    let mut parts = Vec::new();
+    let mut rest = body;
+    while let Some(start) = find_bytes(rest, delimiter.as_bytes()) {
+        let after = &rest[start + delimiter.len()..];
+        if after.starts_with(b"--") {
+            break;
+        }
+        let Some(header_end) = find_bytes(after, b"\r\n\r\n") else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&after[..header_end]);
+        let payload = &after[header_end + 4..];
+        let Some(next) = find_bytes(payload, format!("\r\n{delimiter}").as_bytes()) else {
+            break;
+        };
+        let mut name = String::new();
+        let mut filename = None;
+        for line in header.split("\r\n") {
+            if let Some((key, value)) = line.split_once(':') {
+                if !key.trim().eq_ignore_ascii_case("content-disposition") {
+                    continue;
+                }
+                for param in value.split(';').skip(1) {
+                    let param = param.trim();
+                    if let Some(raw) = param.strip_prefix("name=\"") {
+                        name = raw.trim_end_matches('"').to_string();
+                    } else if let Some(raw) = param.strip_prefix("filename=\"") {
+                        filename = Some(raw.trim_end_matches('"').to_string());
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            parts.push(MultipartPart {
+                name,
+                filename,
+                body: payload[..next].to_vec(),
+            });
+        }
+        rest = &payload[next + 2..];
+    }
+    parts
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn demux_frames(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
@@ -3725,6 +4234,59 @@ mod tests {
             trim_partial_rune("你好".as_bytes()[..4].to_vec()),
             "你".as_bytes()
         );
+    }
+
+    #[test]
+    fn file_archive_helpers_match_go_shapes() {
+        let stat_json = serde_json::json!({
+            "name": "etc",
+            "size": 4096,
+            "mode": MODE_DIR | 0o755,
+            "mtime": "2026-01-01T00:00:00Z",
+            "linkTarget": ""
+        })
+        .to_string();
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            stat_json.as_bytes(),
+        );
+        let stat = parse_path_stat(&encoded).expect("path stat");
+        assert!(path_stat_is_dir(&stat));
+        assert_eq!(format_file_mode(MODE_DIR | 0o755), "drwxr-xr-x");
+        assert_eq!(format_file_mode(0o640), "-rw-r-----");
+
+        let output = b"F|directory|0|755|1767225600|./sub\nF|regular file|12|640|1767225600|./hosts\nL|./alias|hosts\nD|./alias\n";
+        let entries = parse_list_output("/etc", output);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "sub");
+        assert!(entries[0].dir);
+        assert_eq!(entries[1].path, "/etc/hosts");
+        assert_eq!(entries[1].mode, "-rw-r-----");
+        assert_eq!(entries[1].size, 12);
+
+        let archive = build_file_tar("hosts", b"x", 0o640, 1000, 1001, b'0');
+        let parsed = parse_tar_entries(&archive, 4, 64 * 1024);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "hosts");
+        assert_eq!(parsed[0].uid, 1000);
+        assert_eq!(parsed[0].gid, 1001);
+        assert_eq!(parsed[0].data, b"x");
+
+        let gz = gzip_store(b"hello");
+        assert_eq!(&gz[..3], &[0x1f, 0x8b, 8]);
+        assert!(gz.windows(5).any(|window| window == b"hello"));
+        assert_eq!(
+            u32::from_le_bytes(gz[gz.len() - 4..].try_into().unwrap()),
+            5
+        );
+
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n/etc\r\n--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"evil.txt\"\r\n\r\nuploaded\r\n--X--\r\n";
+        let parts = parse_multipart(body, "X");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].body, b"/etc");
+        assert_eq!(parts[1].filename.as_deref(), Some("evil.txt"));
+        assert_eq!(parts[1].body, b"uploaded");
+        assert_eq!(percent_decode("%2Fetc%2Fhosts"), "/etc/hosts");
     }
 
     #[test]

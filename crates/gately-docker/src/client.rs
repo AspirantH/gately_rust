@@ -15,6 +15,10 @@ use std::time::Duration;
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
+type ResponseHeaders = Vec<(String, String)>;
+type ResponseWithHeaders = (Vec<u8>, ResponseHeaders);
+type RawResponse = (u16, ResponseHeaders, Vec<u8>);
+
 #[derive(Debug)]
 enum Target {
     Tcp {
@@ -121,6 +125,18 @@ impl Client {
     ) -> Result<Vec<u8>, ApiError> {
         let full_path = self.full_path(path)?;
         self.raw_request(method, &full_path, body, &[])
+    }
+
+    /// 发起请求并返回响应头，供 HEAD archive 的路径统计等多路复用头使用。
+    pub fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<ResponseWithHeaders, ApiError> {
+        let full_path = self.full_path(path)?;
+        self.raw_request_inner(method, &full_path, body, headers)
     }
 
     /// 消费 Docker 的换行分隔 JSON 流；`error` / `errorDetail.message` 会转成任务错误。
@@ -238,6 +254,17 @@ impl Client {
         body: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<Vec<u8>, ApiError> {
+        self.raw_request_inner(method, path, body, headers)
+            .map(|(data, _)| data)
+    }
+
+    fn raw_request_inner(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Result<ResponseWithHeaders, ApiError> {
         let target = self.target().map_err(ApiError::from)?;
         let host_header = match &target {
             Target::Tcp { host, .. } => host.clone(),
@@ -269,11 +296,12 @@ impl Client {
             .and_then(|()| socket.write_all(body))
             .and_then(|()| socket.flush())
             .map_err(|error| ApiError::new(format!("写入 Docker 请求失败: {error}")))?;
-        let (status, data) = read_response(&mut socket).map_err(ApiError::from)?;
+        let (status, response_headers, data) =
+            read_response(&mut socket).map_err(ApiError::from)?;
         if !(200..300).contains(&status) {
             return Err(api_error(status, &data));
         }
-        Ok(data)
+        Ok((data, response_headers))
     }
 }
 
@@ -326,7 +354,7 @@ fn read_line(stream: &mut impl Read) -> Result<String, DockerError> {
     String::from_utf8(bytes).map_err(|error| DockerError::new(error.to_string()))
 }
 
-fn read_response(stream: &mut impl Read) -> Result<(u16, Vec<u8>), DockerError> {
+fn read_response(stream: &mut impl Read) -> Result<RawResponse, DockerError> {
     let status_line = read_line(stream)?;
     let status = status_line
         .split_whitespace()
@@ -347,7 +375,7 @@ fn read_response(stream: &mut impl Read) -> Result<(u16, Vec<u8>), DockerError> 
         .iter()
         .any(|(name, value)| name == "transfer-encoding" && value.contains("chunked"))
     {
-        return Ok((status, read_chunked(stream)?));
+        return Ok((status, headers, read_chunked(stream)?));
     }
     if let Some(length) = headers
         .iter()
@@ -361,14 +389,14 @@ fn read_response(stream: &mut impl Read) -> Result<(u16, Vec<u8>), DockerError> 
         stream
             .read_exact(&mut body)
             .map_err(|error| DockerError::new(format!("读取 Docker 响应失败: {error}")))?;
-        return Ok((status, body));
+        return Ok((status, headers, body));
     }
     let mut body = Vec::new();
     stream
         .take(MAX_RESPONSE as u64)
         .read_to_end(&mut body)
         .map_err(|error| DockerError::new(format!("读取 Docker 响应失败: {error}")))?;
-    Ok((status, body))
+    Ok((status, headers, body))
 }
 
 fn read_chunked(stream: &mut impl Read) -> Result<Vec<u8>, DockerError> {

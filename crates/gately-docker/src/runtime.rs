@@ -187,6 +187,16 @@ impl Module {
                 self.cancel_task(request)
             }
             ("GET", "/containers") => self.container_list(),
+            ("GET", p) if p.ends_with("/files/list") => self.file_list(request),
+            ("GET", p) if p.ends_with("/files/read") => self.file_read(request),
+            ("GET", p) if p.ends_with("/files/download") => self.file_download(request),
+            ("POST", p) if p.ends_with("/files/write") => self.file_write(request),
+            ("POST", p) if p.ends_with("/files/mkdir") => self.file_mkdir(request),
+            ("POST", p) if p.ends_with("/files/rename") => self.file_rename(request),
+            ("POST", p) if p.ends_with("/files/upload") => self.file_upload(request),
+            ("DELETE", p) if p.starts_with("/containers/") && p.ends_with("/files") => {
+                self.file_delete(request)
+            }
             ("GET", "/images") => self.image_list(),
             ("GET", "/networks") => self.network_list(),
             ("GET", "/volumes") => self.volume_list(),
@@ -694,6 +704,233 @@ impl Module {
             },
         );
         Ok(json_response(json!({"task": task_id})))
+    }
+
+    fn file_req(&self, raw: &str) -> Result<(Client, String), Response> {
+        let path = clean_container_path(raw).map_err(|error| json_error(400, &error.0))?;
+        let settings = state_settings(&self.state)?;
+        Ok((Self::client_from_settings(&settings)?, path))
+    }
+
+    fn file_list(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let raw = query_value_decoded(request, "path").unwrap_or_else(|| "/".to_string());
+        let (client, dir) = self.file_req(&raw)?;
+        let id = request.param("id").unwrap_or_default();
+        if container_is_running(&client, id)? {
+            let script = list_script();
+            if let Ok((stdout, _, code)) = exec_run(
+                &client,
+                id,
+                &["sh".into(), "-c".into(), script, "sh".into(), dir.clone()],
+            ) {
+                if code == 3 {
+                    return Err(json_error(404, &format!("目录不存在或无权访问: {dir}")));
+                }
+                if code == 0 || !stdout.is_empty() {
+                    return Ok(json_response(to_value(&parse_list_output(&dir, &stdout))));
+                }
+            }
+        }
+        let (resolved, stat) = file_resolve(&client, id, &dir)?;
+        if !path_stat_is_dir(&stat) {
+            return Err(json_error(400, &format!("{dir} 不是目录")));
+        }
+        let archive = file_archive_get(&client, id, &resolved)?;
+        Ok(json_response(to_value(&entries_from_tar(
+            &archive, &resolved, &dir,
+        ))))
+    }
+
+    fn file_read(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let raw = query_value_decoded(request, "path").unwrap_or_default();
+        let (client, path) = self.file_req(&raw)?;
+        let id = request.param("id").unwrap_or_default();
+        let (resolved, stat) = file_resolve(&client, id, &path)?;
+        if stat.mode & (MODE_DIR | MODE_SYMLINK | MODE_DEVICE | MODE_NAMED_PIPE | MODE_SOCKET) != 0
+        {
+            return Err(json_error(400, &format!("{path} 不是普通文件")));
+        }
+        let archive = file_archive_get(&client, id, &resolved)?;
+        let entry = parse_tar_entries(&archive, 1, READ_FILE_LIMIT + 1)
+            .into_iter()
+            .next()
+            .ok_or_else(|| json_error(502, "读取归档失败"))?;
+        let mut data = entry
+            .data
+            .get(..READ_FILE_LIMIT + 1)
+            .unwrap_or(entry.data)
+            .to_vec();
+        let truncated = data.len() > READ_FILE_LIMIT;
+        if truncated {
+            data = trim_partial_rune(data[..READ_FILE_LIMIT].to_vec());
+        }
+        if data.contains(&0) || std::str::from_utf8(&data).is_err() {
+            return Err(json_error(
+                400,
+                "该文件是二进制文件，不支持文本查看，请下载",
+            ));
+        }
+        Ok(json_response(json!({
+            "content": String::from_utf8_lossy(&data),
+            "size": entry.size,
+            "truncated": truncated,
+        })))
+    }
+
+    fn file_download(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let raw = query_value_decoded(request, "path").unwrap_or_default();
+        let (client, path) = self.file_req(&raw)?;
+        let id = request.param("id").unwrap_or_default();
+        let (resolved, stat) = file_resolve(&client, id, &path)?;
+        let archive = file_archive_get(&client, id, &resolved)?;
+        let name = if path_stat_is_dir(&stat) {
+            if path == "/" {
+                "root.tar.gz".to_string()
+            } else {
+                format!("{}.tar.gz", posix_base(&path))
+            }
+        } else {
+            let entry = parse_tar_entries(&archive, 1, ARCHIVE_LIST_MAX_BYTES)
+                .into_iter()
+                .next()
+                .ok_or_else(|| json_error(502, "读取归档失败"))?;
+            if entry.typeflag != b'0' {
+                return Err(json_error(400, &format!("{path} 不是普通文件")));
+            }
+            return Ok(binary_response(
+                200,
+                entry.data.to_vec(),
+                "application/octet-stream",
+                &content_disposition(&posix_base(&path)),
+                Some(entry.data.len()),
+            ));
+        };
+        Ok(binary_response(
+            200,
+            gzip_store(&archive),
+            "application/gzip",
+            &content_disposition(&name),
+            None,
+        ))
+    }
+
+    fn file_write(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let path = required_string(&body, "path", "路径不能为空")?;
+        let content = body
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let (client, path) = self.file_req(&path)?;
+        if path == "/" {
+            return Err(json_error(400, "不能写入根目录"));
+        }
+        let id = request.param("id").unwrap_or_default();
+        put_file(
+            &client,
+            id,
+            &posix_clean(&format!("{}/..", path)),
+            &posix_base(&path),
+            content.as_bytes(),
+        )?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn file_mkdir(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let raw = required_string(&body, "path", "路径不能为空")?;
+        let (client, path) = self.file_req(&raw)?;
+        if path == "/" {
+            return Err(json_error(400, "根目录已存在"));
+        }
+        let id = request.param("id").unwrap_or_default();
+        if file_stat(&client, id, &path).is_ok() {
+            return Err(json_error(409, &format!("{path} 已存在")));
+        }
+        let name = format!("{}/", posix_base(&path));
+        let archive = build_file_tar(&name, &[], 0o755, 0, 0, b'5');
+        file_archive_put(&client, id, &posix_clean(&format!("{}/..", path)), &archive)?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn file_upload(&self, request: &HttpRequest) -> Result<Response, Response> {
+        if request.body.len() > UPLOAD_MAX_BYTES {
+            return Err(json_error(400, "上传内容过大"));
+        }
+        let boundary = request
+            .header("content-type")
+            .and_then(multipart_boundary)
+            .ok_or_else(|| json_error(400, "缺少 multipart 边界"))?;
+        let parts = parse_multipart(&request.body, &boundary);
+        if parts.is_empty() {
+            return Err(json_error(400, "解析上传内容失败"));
+        }
+        let raw = parts
+            .iter()
+            .find(|part| part.name == "path")
+            .map(|part| String::from_utf8_lossy(&part.body).into_owned())
+            .unwrap_or_default();
+        let (client, dir) = self.file_req(&raw)?;
+        let id = request.param("id").unwrap_or_default();
+        let files = parts
+            .iter()
+            .filter(|part| part.name == "file" && part.filename.is_some())
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            return Err(json_error(400, "没有上传文件"));
+        }
+        let names = files
+            .iter()
+            .map(|part| {
+                upload_file_name(part.filename.as_deref().unwrap_or_default())
+                    .map_err(|error| json_error(400, &error.0))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (resolved, stat) = file_resolve(&client, id, &dir)?;
+        if !path_stat_is_dir(&stat) {
+            return Err(json_error(400, &format!("{dir} 不是目录")));
+        }
+        for (part, name) in files.iter().zip(names) {
+            put_file(&client, id, &resolved, &name, &part.body)?;
+        }
+        Ok(json_response(json!({"ok": true, "count": files.len()})))
+    }
+
+    fn file_rename(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let body = parse_body::<Value>(request)?;
+        let from_raw = required_string(&body, "from", "源路径不能为空")?;
+        let to_raw = required_string(&body, "to", "目标路径不能为空")?;
+        let (client, _) = self.file_req(&from_raw)?;
+        let from = clean_container_path(&from_raw).map_err(|error| json_error(400, &error.0))?;
+        let to = clean_container_path(&to_raw).map_err(|error| json_error(400, &error.0))?;
+        if from == "/" || to == "/" {
+            return Err(json_error(400, "不能重命名根目录"));
+        }
+        let id = request.param("id").unwrap_or_default();
+        file_exec(
+            &client,
+            id,
+            &["mv".into(), from.clone(), to.clone()],
+            "重命名",
+        )?;
+        Ok(json_response(json!({"ok": true})))
+    }
+
+    fn file_delete(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let raw = query_value_decoded(request, "path").unwrap_or_default();
+        let (client, path) = self.file_req(&raw)?;
+        if path == "/" {
+            return Err(json_error(400, "不能删除根目录"));
+        }
+        let id = request.param("id").unwrap_or_default();
+        file_exec(
+            &client,
+            id,
+            &["rm".into(), "-rf".into(), path.clone()],
+            "删除",
+        )?;
+        Ok(json_response(json!({"ok": true})))
     }
 
     fn check_all(&self) -> Result<Response, Response> {
@@ -1287,6 +1524,227 @@ fn repo_digests(client: &Client, reference: &str) -> Result<(Vec<String>, bool),
         Err(error) if error.status == Some(404) => Ok((Vec::new(), false)),
         Err(error) => Err(error),
     }
+}
+
+fn query_value_decoded(request: &HttpRequest, name: &str) -> Option<String> {
+    query_value(request, name).map(|value| percent_decode(&value))
+}
+
+fn binary_response(
+    status: u16,
+    body: Vec<u8>,
+    content_type: &str,
+    disposition: &str,
+    length: Option<usize>,
+) -> Response {
+    let mut response = Response::new(status, body);
+    response
+        .headers
+        .push(("content-type".into(), content_type.to_string()));
+    response
+        .headers
+        .push(("content-disposition".into(), disposition.to_string()));
+    if let Some(length) = length {
+        response
+            .headers
+            .push(("content-length".into(), length.to_string()));
+    }
+    response
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn file_api_error(error: ApiError) -> Response {
+    if error.status == Some(404) {
+        json_error(404, &format!("路径不存在: {}", error.message))
+    } else {
+        api_error_response(error)
+    }
+}
+
+fn file_stat(client: &Client, id: &str, path: &str) -> Result<PathStat, Response> {
+    let target = format!(
+        "/containers/{}/archive?path={}",
+        esc_path(id),
+        query_escape(path)
+    );
+    let (_, headers) = client
+        .request_with_headers("HEAD", &target, &[], None)
+        .map_err(file_api_error)?;
+    let raw = header_value(&headers, "X-Docker-Container-Path-Stat")
+        .ok_or_else(|| json_error(502, "Docker 未返回路径信息"))?;
+    parse_path_stat(raw).map_err(|error| json_error(502, &error.0))
+}
+
+fn file_resolve(client: &Client, id: &str, path: &str) -> Result<(String, PathStat), Response> {
+    let mut current = path.to_string();
+    for _ in 0..8 {
+        let stat = file_stat(client, id, &current)?;
+        if !path_stat_is_symlink(&stat) || stat.link_target.is_empty() {
+            return Ok((current, stat));
+        }
+        current = if stat.link_target.starts_with('/') {
+            posix_clean(&stat.link_target)
+        } else {
+            posix_join(&posix_clean(&format!("{current}/..")), &stat.link_target)
+        };
+    }
+    Err(json_error(502, "符号链接层级过深"))
+}
+
+fn file_archive_get(client: &Client, id: &str, path: &str) -> Result<Vec<u8>, Response> {
+    let target = format!(
+        "/containers/{}/archive?path={}",
+        esc_path(id),
+        query_escape(path)
+    );
+    client.get_bytes(&target).map_err(file_api_error)
+}
+
+fn file_archive_put(client: &Client, id: &str, dir: &str, archive: &[u8]) -> Result<(), Response> {
+    let target = format!(
+        "/containers/{}/archive?path={}&noOverwriteDirNonDir=1",
+        esc_path(id),
+        query_escape(dir)
+    );
+    client
+        .request_with_headers(
+            "PUT",
+            &target,
+            &[("Content-Type", "application/x-tar")],
+            Some(archive),
+        )
+        .map_err(file_api_error)?;
+    Ok(())
+}
+
+fn put_file(client: &Client, id: &str, dir: &str, name: &str, data: &[u8]) -> Result<(), Response> {
+    let full = posix_join(dir, name);
+    let (target_dir, target_name, mode, uid, gid) =
+        if let Ok((resolved, stat)) = file_resolve(client, id, &full) {
+            if path_stat_is_dir(&stat) {
+                return Err(json_error(400, &format!("{full} 是目录")));
+            }
+            let archive = file_archive_get(client, id, &resolved).unwrap_or_default();
+            let entry = parse_tar_entries(&archive, 1, READ_FILE_LIMIT + 1)
+                .into_iter()
+                .next();
+            (
+                posix_clean(&format!("{resolved}/..")),
+                posix_base(&resolved),
+                stat.mode & 0o777,
+                entry.as_ref().map(|value| value.uid).unwrap_or(0),
+                entry.as_ref().map(|value| value.gid).unwrap_or(0),
+            )
+        } else {
+            (dir.to_string(), name.to_string(), 0o644, 0, 0)
+        };
+    let archive = build_file_tar(&target_name, data, mode, uid, gid, b'0');
+    file_archive_put(client, id, &target_dir, &archive)
+}
+
+fn container_is_running(client: &Client, id: &str) -> Result<bool, Response> {
+    let info = client
+        .get_json(&format!("/containers/{}/json", esc_path(id)))
+        .map_err(api_error_response)?;
+    let state = info.get("State");
+    Ok(state
+        .and_then(|value| value.get("Running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && !state
+            .and_then(|value| value.get("Paused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+}
+
+fn list_script() -> String {
+    concat!(
+        "cd \"$1\" 2>/dev/null || exit 3\n",
+        "find . -mindepth 1 -maxdepth 1 -exec stat -c 'F|%F|%s|%a|%Y|%n' {} +\n",
+        "find . -mindepth 1 -maxdepth 1 -type l -exec sh -c 'for f; do printf \"L|%s|%s\\n\" \"$f\" \"$(readlink \"$f\")\"; if [ -d \"$f\" ]; then printf \"D|%s\\n\" \"$f\"; fi; done' sh {} +\n",
+        "exit 0"
+    )
+    .to_string()
+}
+
+fn exec_run(
+    client: &Client,
+    id: &str,
+    cmd: &[String],
+) -> Result<(Vec<u8>, Vec<u8>, i64), Response> {
+    let create = json!({
+        "AttachStdout": true,
+        "AttachStderr": true,
+        "Tty": false,
+        "Cmd": cmd,
+    })
+    .to_string();
+    let created = client
+        .request(
+            "POST",
+            &format!("/containers/{}/exec", esc_path(id)),
+            Some(create.as_bytes()),
+        )
+        .map_err(api_error_response)?;
+    let created = serde_json::from_slice::<Value>(&created).unwrap_or(Value::Null);
+    let exec_id = field_string(&created, "Id");
+    if exec_id.is_empty() {
+        return Err(json_error(502, "创建 exec 未返回 ID"));
+    }
+    let start = br#"{"Detach":false,"Tty":false}"#;
+    let output = client
+        .request(
+            "POST",
+            &format!("/exec/{}/start", esc_path(&exec_id)),
+            Some(start),
+        )
+        .map_err(api_error_response)?;
+    let (stdout, stderr) = demux_split(&output);
+    for _ in 0..20 {
+        let info = client
+            .get_json(&format!("/exec/{}/json", esc_path(&exec_id)))
+            .map_err(api_error_response)?;
+        if !info
+            .get("Running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok((stdout, stderr, field_i64(&info, "ExitCode")));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(json_error(502, "命令未在预期时间内结束"))
+}
+
+fn file_exec(client: &Client, id: &str, cmd: &[String], desc: &str) -> Result<Vec<u8>, Response> {
+    if !container_is_running(client, id)? {
+        return Err(json_error(
+            409,
+            &format!("容器未运行，无法{desc}（该操作需要在容器内执行命令，请先启动容器）"),
+        ));
+    }
+    let (stdout, stderr, code) = exec_run(client, id, cmd)?;
+    if code != 0 {
+        let message = String::from_utf8_lossy(&stderr).trim().to_string();
+        let message = if message.is_empty() {
+            String::from_utf8_lossy(&stdout).trim().to_string()
+        } else {
+            message
+        };
+        let message = if message.is_empty() {
+            format!("退出码 {code}")
+        } else {
+            message
+        };
+        return Err(json_error(502, &format!("{desc}失败: {message}")));
+    }
+    Ok(stdout)
 }
 
 fn acquire_container(state: &Arc<Mutex<State>>, id: &str) -> Option<ContainerGuard> {
@@ -2167,6 +2625,32 @@ mod tests {
         )
     }
 
+    fn stat_header(name: &str, size: i64, mode: u32, link: &str) -> String {
+        let value = json!({
+            "name": name,
+            "size": size,
+            "mode": mode,
+            "mtime": "2026-01-01T00:00:00Z",
+            "linkTarget": link,
+        })
+        .to_string();
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, value.as_bytes())
+    }
+
+    fn http_stat_response(header: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Docker-Container-Path-Stat: {header}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn tar_without_end(archive: Vec<u8>) -> Vec<u8> {
+        if archive.len() >= 1024 {
+            archive[..archive.len() - 1024].to_vec()
+        } else {
+            archive
+        }
+    }
+
     fn configure_daemon(module: &Module, addr: std::net::SocketAddr, extra: &str) {
         let mut request = HttpRequest::new("PUT", "/api/docker/settings");
         request.body = format!(r#"{{"host":"tcp://{addr}"{extra}}}"#).into_bytes();
@@ -2753,7 +3237,7 @@ mod tests {
     fn unimplemented_container_subroutes_are_not_proxied() {
         let dir = temp_dir("subroute");
         let module = module(&dir);
-        let mut request = HttpRequest::new("GET", "/api/docker/containers/c1/files/read");
+        let mut request = HttpRequest::new("GET", "/api/docker/containers/c1/files/unknown");
         request.params.push(("id".to_string(), "c1".to_string()));
         assert_eq!(module.handle(&request).status, 501);
         let _ = fs::remove_dir_all(&dir);
@@ -3127,6 +3611,351 @@ mod tests {
         assert_eq!(creates, 1);
         drop(requests);
         assert!(Module::lock(&module.state).busy.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn file_request(method: &str, suffix: &str, query: &str, body: Vec<u8>) -> HttpRequest {
+        let path = if suffix.is_empty() {
+            "/api/docker/containers/c1/files".to_string()
+        } else {
+            format!("/api/docker/containers/c1/files/{suffix}")
+        };
+        let mut request = HttpRequest::new(method, path);
+        request.params.push(("id".into(), "c1".into()));
+        request.query = query.to_string();
+        request.body = body;
+        request
+    }
+
+    #[test]
+    fn container_file_archive_routes_follow_go_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let puts = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let recorder = Arc::clone(&puts);
+        let hosts = "127.0.0.1 localhost\n";
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(128).flatten() {
+                let Some((header, body)) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                let response = if header.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if header.contains("GET /v") && header.contains("/containers/c1/json ") {
+                    http_response(r#"{"Id":"c1","State":{"Running":false}}"#)
+                } else if header.contains("HEAD ") && header.contains("path=%2Fetc ") {
+                    http_stat_response(&stat_header("etc", 4096, MODE_DIR | 0o755, ""))
+                } else if header.contains("HEAD ") && header.contains("path=%2Fetc%2Fhosts ") {
+                    http_stat_response(&stat_header("hosts", hosts.len() as i64, 0o640, ""))
+                } else if header.contains("HEAD ") && header.contains("path=%2Fetc%2Falias ") {
+                    http_stat_response(&stat_header("alias", 5, MODE_SYMLINK | 0o777, "hosts"))
+                } else if header.contains("HEAD ") && header.contains("path=%2Fbin.dat ") {
+                    http_stat_response(&stat_header("bin.dat", 3, 0o644, ""))
+                } else if header.contains("GET ") && header.contains("path=%2Fetc ") {
+                    let mut tar = Vec::new();
+                    tar.extend_from_slice(&tar_without_end(build_file_tar(
+                        "etc/",
+                        &[],
+                        0o755,
+                        0,
+                        0,
+                        b'5',
+                    )));
+                    tar.extend_from_slice(&tar_without_end(build_file_tar(
+                        "etc/hosts",
+                        hosts.as_bytes(),
+                        0o644,
+                        0,
+                        0,
+                        b'0',
+                    )));
+                    tar.extend_from_slice(&tar_without_end(build_file_tar(
+                        "etc/sub/",
+                        &[],
+                        0o755,
+                        0,
+                        0,
+                        b'5',
+                    )));
+                    tar.extend_from_slice(&build_file_tar("etc/sub/x", b"x", 0o644, 0, 0, b'0'));
+                    let text = String::from_utf8_lossy(&tar);
+                    http_response(&text)
+                } else if header.contains("GET ")
+                    && (header.contains("path=%2Fetc%2Fhosts ")
+                        || header.contains("path=%2Fetc%2Falias "))
+                {
+                    let tar = build_file_tar("hosts", hosts.as_bytes(), 0o640, 1000, 1001, b'0');
+                    http_response(&String::from_utf8_lossy(&tar))
+                } else if header.contains("GET ") && header.contains("path=%2Fbin.dat ") {
+                    let tar = build_file_tar("bin.dat", b"a\0b", 0o644, 0, 0, b'0');
+                    http_response(&String::from_utf8_lossy(&tar))
+                } else if header.contains("PUT ") && header.contains("/archive?") {
+                    recorder
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push((header.clone(), body.clone()));
+                    http_response("")
+                } else {
+                    let body = r#"{"message":"no such path"}"#;
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("container-files");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+
+        let list = module.handle(&file_request("GET", "list", "path=%2Fetc", Vec::new()));
+        assert_eq!(list.status, 200, "{}", String::from_utf8_lossy(&list.body));
+        let entries = json_body(&list).as_array().expect("entries").clone();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "sub");
+        assert_eq!(entries[0]["dir"], true);
+        assert_eq!(entries[1]["path"], "/etc/hosts");
+        assert_eq!(
+            module
+                .handle(&file_request("GET", "list", "path=relative", Vec::new()))
+                .status,
+            400
+        );
+        assert_eq!(
+            module
+                .handle(&file_request("GET", "list", "path=%2Fnope", Vec::new()))
+                .status,
+            404
+        );
+
+        let read = module.handle(&file_request(
+            "GET",
+            "read",
+            "path=%2Fetc%2Falias",
+            Vec::new(),
+        ));
+        assert_eq!(read.status, 200);
+        assert_eq!(json_body(&read)["content"], hosts);
+        assert_eq!(json_body(&read)["truncated"], false);
+        assert_eq!(
+            module
+                .handle(&file_request("GET", "read", "path=%2Fbin.dat", Vec::new()))
+                .status,
+            400
+        );
+        assert_eq!(
+            module
+                .handle(&file_request("GET", "read", "path=%2Fetc", Vec::new()))
+                .status,
+            400
+        );
+
+        let download = module.handle(&file_request(
+            "GET",
+            "download",
+            "path=%2Fetc%2Fhosts",
+            Vec::new(),
+        ));
+        assert_eq!(download.status, 200);
+        assert_eq!(download.body, hosts.as_bytes());
+        assert!(header_value(&download.headers, "content-disposition")
+            .is_some_and(|value| value.contains("hosts")));
+        let archive = module.handle(&file_request("GET", "download", "path=%2Fetc", Vec::new()));
+        assert_eq!(archive.status, 200);
+        assert_eq!(&archive.body[..3], &[0x1f, 0x8b, 8]);
+        assert!(header_value(&archive.headers, "content-disposition")
+            .is_some_and(|value| value.contains("etc.tar.gz")));
+
+        let write = module.handle(&file_request(
+            "POST",
+            "write",
+            "",
+            json!({"path":"/etc/hosts","content":"new content"})
+                .to_string()
+                .into_bytes(),
+        ));
+        assert_eq!(write.status, 200);
+        let writes = puts.lock().unwrap_or_else(|error| error.into_inner());
+        let existing = writes
+            .iter()
+            .rev()
+            .find_map(|(header, body)| {
+                parse_tar_entries(body, 1, 4096)
+                    .into_iter()
+                    .next()
+                    .filter(|_| header.contains("path=%2Fetc&"))
+            })
+            .expect("existing file tar");
+        assert_eq!(existing.name, "hosts");
+        assert_eq!(existing.data, b"new content");
+        assert_eq!(existing.mode & 0o777, 0o640);
+        assert_eq!(existing.uid, 1000);
+        assert_eq!(existing.gid, 1001);
+        drop(writes);
+
+        assert_eq!(
+            module
+                .handle(&file_request(
+                    "POST",
+                    "mkdir",
+                    "",
+                    json!({"path":"/etc/hosts"}).to_string().into_bytes()
+                ))
+                .status,
+            409
+        );
+        let mkdir = module.handle(&file_request(
+            "POST",
+            "mkdir",
+            "",
+            json!({"path":"/etc/newdir"}).to_string().into_bytes(),
+        ));
+        assert_eq!(mkdir.status, 200);
+        let guard = puts.lock().unwrap_or_else(|error| error.into_inner());
+        let dir_entry = guard
+            .iter()
+            .rev()
+            .find_map(|(_, body)| parse_tar_entries(body, 1, 4096).into_iter().next())
+            .expect("mkdir tar");
+        assert_eq!(dir_entry.typeflag, b'5');
+        assert_eq!(dir_entry.name, "newdir/");
+        drop(guard);
+
+        let boundary = "gately-boundary";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n/etc\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil.txt\"\r\n\r\nuploaded\r\n--{boundary}--\r\n"
+        )
+        .into_bytes();
+        let mut upload = file_request("POST", "upload", "", body);
+        upload.headers.push((
+            "content-type".into(),
+            format!("multipart/form-data; boundary={boundary}"),
+        ));
+        let response = module.handle(&upload);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_eq!(json_body(&response)["count"], 1);
+        let guard = puts.lock().unwrap_or_else(|error| error.into_inner());
+        let uploaded = guard
+            .iter()
+            .rev()
+            .find_map(|(_, body)| parse_tar_entries(body, 1, 4096).into_iter().next())
+            .expect("upload tar");
+        assert_eq!(uploaded.name, "evil.txt");
+        assert_eq!(uploaded.data, b"uploaded");
+        drop(guard);
+
+        let rename = module.handle(&file_request(
+            "POST",
+            "rename",
+            "",
+            json!({"from":"/a","to":"/b"}).to_string().into_bytes(),
+        ));
+        assert_eq!(rename.status, 409);
+        assert!(String::from_utf8_lossy(&rename.body).contains("未运行"));
+        assert_eq!(
+            module
+                .handle(&file_request(
+                    "DELETE",
+                    "",
+                    "path=%2Fetc%2Fhosts",
+                    Vec::new()
+                ))
+                .status,
+            409
+        );
+        assert_eq!(
+            module
+                .handle(&file_request("DELETE", "", "path=%2F", Vec::new()))
+                .status,
+            400
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_file_rename_and_delete_use_running_exec() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().take(32).flatten() {
+                let Some((request, _)) = record_request_with_body(&mut stream) else {
+                    continue;
+                };
+                recorder
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(request.clone());
+                let response = if request.contains("/version ") {
+                    http_response(r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#)
+                } else if request.contains("/containers/c1/json ") {
+                    http_response(r#"{"Id":"c1","State":{"Running":true}}"#)
+                } else if request.contains("/containers/c1/exec ") {
+                    http_response(r#"{"Id":"e1"}"#)
+                } else if request.contains("/exec/e1/start ") {
+                    http_response("ok")
+                } else if request.contains("/exec/e1/json ") {
+                    http_response(r#"{"Running":false,"ExitCode":0}"#)
+                } else {
+                    http_response("{}")
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("container-file-exec");
+        let module = module(&dir);
+        configure_daemon(&module, addr, "");
+        let rename = module.handle(&file_request(
+            "POST",
+            "rename",
+            "",
+            json!({"from":"/a","to":"/b"}).to_string().into_bytes(),
+        ));
+        assert_eq!(
+            rename.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&rename.body)
+        );
+        let delete = module.handle(&file_request(
+            "DELETE",
+            "",
+            "path=%2Fetc%2Fhosts",
+            Vec::new(),
+        ));
+        assert_eq!(delete.status, 200);
+        assert_eq!(
+            module
+                .handle(&file_request("DELETE", "", "path=%2F", Vec::new()))
+                .status,
+            400
+        );
+
+        let requests = seen.lock().unwrap_or_else(|error| error.into_inner());
+        let creates = requests
+            .iter()
+            .filter(|request| request.contains("/containers/c1/exec "))
+            .count();
+        assert_eq!(creates, 2);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.contains("/exec/e1/start "))
+                .count(),
+            2
+        );
+        drop(requests);
         let _ = fs::remove_dir_all(&dir);
     }
 }
