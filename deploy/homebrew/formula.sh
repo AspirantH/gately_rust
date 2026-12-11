@@ -4,7 +4,7 @@
 # 用法：deploy/homebrew/formula.sh <版本> <checksums.txt> [下载地址前缀]
 #   版本            发布标签，如 v0.7.4
 #   checksums.txt   发布产物的 SHA-256 列表（sha256sum 格式）
-#   下载地址前缀    默认 https://github.com/wangwanjie/gately/releases/download/<版本>，本地测试时可指向 file:// 目录
+#   下载地址前缀    默认 https://github.com/AspirantH/gately_rust/releases/download/<版本>，本地测试时可指向 file:// 目录
 #   输出            Formula 内容写到标准输出
 #
 # Formula 直接安装发布页的预编译程序（macOS arm64 / Intel 与 Linux x86_64 / arm64，与 Homebrew 支持的平台一致），
@@ -19,7 +19,7 @@ if [ $# -lt 2 ]; then
 fi
 TAG=$1
 SUMS=$2
-BASE=${3:-https://github.com/wangwanjie/gately/releases/download/${TAG}}
+BASE=${3:-https://github.com/AspirantH/gately_rust/releases/download/${TAG}}
 
 case "${TAG}" in
 v[0-9]*) ;;

@@ -23,7 +23,7 @@ DEST="${GATELY_APT_DEST:-/data/gately-website/site/apt/}"
 WORKDIR="${GATELY_APT_DIR:-${HOME}/.local/share/gately-apt}"
 export GNUPGHOME="${GATELY_APT_GNUPGHOME:-${HOME}/.config/gately/apt-gnupg}"
 KEEP="${GATELY_APT_KEEP:-3}"
-GH_REPO=wangwanjie/gately
+GH_REPO=AspirantH/gately_rust
 # 发布的 Go 架构，对应 Debian 的 amd64 / arm64 / armhf / riscv64
 GOARCHES=(amd64 arm64 arm riscv64)
 KEY_UID="Gately Archive Signing Key <apt@gately.cn>"

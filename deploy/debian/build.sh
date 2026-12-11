@@ -85,7 +85,7 @@ cat >"${ROOT}/DEBIAN/control" <<EOF
 Package: gately
 Version: ${DEB_VER}
 Architecture: ${DEB_ARCH}
-Maintainer: Gately <https://github.com/wangwanjie/gately>
+Maintainer: Gately <https://github.com/AspirantH/gately_rust>
 Installed-Size: ${SIZE}
 Recommends: ca-certificates
 Section: net

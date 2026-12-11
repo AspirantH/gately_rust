@@ -75,8 +75,8 @@ EOF
 chmod 0755 "$SCRIPTS"/*
 
 DESC='LuCI support for Gately: service status, start / stop, start on boot, admin port and a shortcut to the Gately admin interface.'
-URL='https://github.com/wangwanjie/gately'
-MAINT='Gately <https://github.com/wangwanjie/gately>'
+URL='https://github.com/AspirantH/gately_rust'
+MAINT='Gately <https://github.com/AspirantH/gately_rust>'
 
 # ---- ipk ----
 IPK="$WORK/ipk"

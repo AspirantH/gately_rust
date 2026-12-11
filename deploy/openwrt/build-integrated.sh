@@ -225,8 +225,8 @@ EOF
 chmod 0755 "$SCRIPTS"/*
 
 DESC='Gately integrated OpenWrt package: Gately binary, LuCI app and Simplified Chinese translation.'
-URL='https://github.com/AspirantH/gately'
-MAINT='Gately <https://github.com/AspirantH/gately>'
+URL='https://github.com/AspirantH/gately_rust'
+MAINT='Gately <https://github.com/AspirantH/gately_rust>'
 
 # ---- ipk ----
 IPK="$WORK/ipk"

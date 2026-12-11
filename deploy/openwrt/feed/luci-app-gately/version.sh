@@ -5,7 +5,7 @@ set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../../../.." 2>/dev/null && pwd || printf '%s' "$SCRIPT_DIR")
-REPO="AspirantH/gately"
+REPO="AspirantH/gately_rust"
 
 latest_tag() {
 	# 以 GitHub latest release 为准，避免本地 clone 未 fetch 新 tag 时打到旧版本。

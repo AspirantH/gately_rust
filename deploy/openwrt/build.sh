@@ -217,8 +217,8 @@ EOF
 chmod 0755 "$SCRIPTS"/*
 
 DESC='Open-source network gateway: port forwarding, reverse proxy, DDNS, ACME certificates, WAF and more. Web UI on port 16680; config in /etc/gately.'
-URL='https://github.com/wangwanjie/gately'
-MAINT='Gately <https://github.com/wangwanjie/gately>'
+URL='https://github.com/AspirantH/gately_rust'
+MAINT='Gately <https://github.com/AspirantH/gately_rust>'
 
 # ---- ipk：外层 tar.gz 包含 debian-binary、data.tar.gz、control.tar.gz（与 OpenWrt 的 ipkg-build 一致） ----
 IPK="$WORK/ipk"
