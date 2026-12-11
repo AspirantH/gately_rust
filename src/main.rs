@@ -1,7 +1,9 @@
-use gately_app::Options;
+use gately_app::{AppHandler, Options};
+use gately_http::Server;
 use gately_module::Runtime;
 use gately_registry::{catalog, requires, Registry};
 use std::env;
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 struct Cli {
@@ -81,20 +83,27 @@ fn main() {
                     if cli.api_docs {
                         println!("gately-rust api docs generation not implemented yet");
                     }
+                    let settings = app.settings().clone();
                     app.init_all();
                     let runtime = Runtime::new();
                     app.start_all(&runtime);
-                    let running = app
-                        .modules()
-                        .iter()
-                        .filter(|module| module.running())
-                        .count();
-                    println!(
-                        "gately-rust skeleton: {} modules registered, {} running, HTTP server not implemented yet",
-                        app.modules().len(),
-                        running
-                    );
-                    app.stop_all();
+                    let handler = Arc::new(AppHandler::new(app));
+                    match Server::bind(settings, handler.clone()) {
+                        Ok(server) => {
+                            match server.local_addr() {
+                                Ok(addr) => println!("gately-rust listening on {addr}"),
+                                Err(err) => eprintln!("local address error: {err}"),
+                            }
+                            if let Err(err) = server.run(&runtime) {
+                                eprintln!("http server error: {err}");
+                            }
+                        }
+                        Err(err) => eprintln!("listen error: {err}"),
+                    }
+                    let app = handler.app();
+                    app.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .stop_all();
                     runtime.cancel();
                 }
                 Err(err) => eprintln!("configuration error: {err}"),

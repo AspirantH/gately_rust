@@ -69,6 +69,95 @@ impl Route {
     }
 }
 
+/// 与 HTTP 框架无关的普通请求，供模块处理函数与传输层共用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    /// 去掉查询串与安全入口前缀后的路径。
+    pub path: String,
+    pub query: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// 路由匹配得到的路径参数，键为花括号内的名称。
+    pub params: Vec<(String, String)>,
+}
+
+impl Request {
+    pub fn new(method: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// 模块处理函数的输出；具体协议编码由传输层负责。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        let mut response = Self::new(status, body.into().into_bytes());
+        response
+            .headers
+            .push(("content-type".into(), "text/plain; charset=utf-8".into()));
+        response
+    }
+
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        let mut response = Self::new(status, body.into().into_bytes());
+        response.headers.push((
+            "content-type".into(),
+            "application/json; charset=utf-8".into(),
+        ));
+        response
+    }
+
+    pub fn empty(status: u16) -> Self {
+        Self::new(status, Vec::new())
+    }
+
+    pub fn not_found() -> Self {
+        Self::text(404, "404 Not Found")
+    }
+
+    pub fn forbidden() -> Self {
+        Self::text(403, "403 Forbidden")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModuleError(pub String);
 
@@ -89,6 +178,11 @@ pub trait Module: Send + Sync {
     fn stop(&mut self) -> Result<(), ModuleError>;
     fn routes(&self) -> Vec<Route> {
         Vec::new()
+    }
+
+    /// 处理一条已通过路由匹配与状态检查的请求；未实现时返回 `None`。
+    fn handle(&self, _request: &Request) -> Option<Response> {
+        None
     }
 }
 

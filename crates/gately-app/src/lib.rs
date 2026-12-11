@@ -4,13 +4,14 @@
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
 use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
+use gately_http::{match_path, Handler};
 use gately_logbuf::LogBuffer;
-use gately_module::{Env, Module, Runtime};
+use gately_module::{Env, Module, Request, Response, Runtime};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppError(pub String);
@@ -28,6 +29,32 @@ pub enum RouteStatus {
     Ok,
     Disabled,
     Absent,
+}
+
+/// 传给 HTTP 服务器的线程安全句柄；业务处理仍由 `App` 自身完成。
+pub struct AppHandler {
+    app: Arc<Mutex<App>>,
+}
+
+impl AppHandler {
+    pub fn new(app: App) -> Self {
+        Self {
+            app: Arc::new(Mutex::new(app)),
+        }
+    }
+
+    pub fn app(&self) -> Arc<Mutex<App>> {
+        Arc::clone(&self.app)
+    }
+}
+
+impl Handler for AppHandler {
+    fn handle(&self, request: &Request) -> Response {
+        self.app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .handle_request(request)
+    }
 }
 
 pub struct Options {
@@ -249,6 +276,85 @@ impl App {
         }
     }
 
+    /// 按模块前缀分发请求：未编译模块 404，已禁用模块 403，已路由但未实现 501。
+    pub fn handle_request(&self, request: &Request) -> Response {
+        let Some(path) = self.strip_safe_path(&request.path) else {
+            return Response::not_found();
+        };
+        if request.method.eq_ignore_ascii_case("GET") && path == "/" {
+            return Response::text(200, "Gately Rust");
+        }
+        if request.method.eq_ignore_ascii_case("GET") && path == "/api/status" {
+            let running = self.entries.iter().filter(|entry| entry.running).count();
+            return Response::json(
+                200,
+                format!(
+                    "{{\"version\":\"{}\",\"modules\":{},\"running\":{}}}",
+                    env!("CARGO_PKG_VERSION"),
+                    self.entries.len(),
+                    running
+                ),
+            );
+        }
+
+        let Some(rest) = path.strip_prefix("/api/") else {
+            return Response::not_found();
+        };
+        let id = rest.split('/').next().unwrap_or("");
+        if id.is_empty() {
+            return Response::not_found();
+        }
+        match self.route_status(id) {
+            RouteStatus::Absent => return Response::not_found(),
+            RouteStatus::Disabled => return Response::forbidden(),
+            RouteStatus::Ok => {}
+        }
+
+        let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
+            return Response::not_found();
+        };
+        let mut params = None;
+        for route in entry.module.routes() {
+            if !route.method.eq_ignore_ascii_case(&request.method) {
+                continue;
+            }
+            let pattern = if route.path.is_empty() {
+                format!("/api/{id}")
+            } else if route.path.starts_with('/') {
+                route.path.clone()
+            } else {
+                format!("/api/{id}/{}", route.path)
+            };
+            if let Some(found) = match_path(&pattern, path) {
+                params = Some(found);
+                break;
+            }
+        }
+        let Some(params) = params else {
+            return Response::not_found();
+        };
+
+        let mut routed = request.clone();
+        routed.path = path.to_owned();
+        routed.params = params;
+        entry
+            .module
+            .handle(&routed)
+            .unwrap_or_else(|| Response::text(501, "501 Not Implemented"))
+    }
+
+    fn strip_safe_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let prefix = self.settings.safe_path.trim();
+        if prefix.is_empty() {
+            return Some(path);
+        }
+        if path == prefix {
+            return Some("/");
+        }
+        path.strip_prefix(prefix)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+
     /// 保存设置：校验依赖、更新 GitHubToken provider 并返回是否需要重启。
     pub fn update_settings(&mut self, mut next: Settings) -> Result<bool, AppError> {
         next.normalize();
@@ -411,14 +517,47 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_enabled, validate_disabled, App, Options, RouteStatus};
-    use gately_module::{Module, ModuleError, Route, Runtime};
+    use super::{resolve_enabled, validate_disabled, App, AppHandler, Options, RouteStatus};
+    use gately_http::Handler;
+    use gately_module::{Module, ModuleError, Request, Response, Route, Runtime};
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard};
 
     fn lifecycle_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    struct PingModule;
+
+    impl Module for PingModule {
+        fn id(&self) -> &'static str {
+            "ping"
+        }
+
+        fn title(&self) -> &'static str {
+            "ping"
+        }
+
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn routes(&self) -> Vec<Route> {
+            vec![Route::new("GET", "")]
+        }
+
+        fn handle(&self, _: &Request) -> Option<Response> {
+            Some(Response::text(200, "pong"))
+        }
     }
 
     struct RecordingModule {
@@ -621,6 +760,61 @@ mod tests {
         assert_eq!(app.route_status("webservice"), RouteStatus::Disabled);
         assert_eq!(app.route_status("waf"), RouteStatus::Absent);
         assert_eq!(app.route_status("missing"), RouteStatus::Absent);
+    }
+
+    #[test]
+    fn handler_maps_module_routes_and_status() {
+        let mut opts = Options::new("data");
+        opts.modules = vec![
+            Box::new(PingModule),
+            Box::new(RecordingModule::new(
+                "off",
+                Arc::new(Mutex::new(Vec::new())),
+            )),
+        ];
+        opts.settings = Some(gately_core::Settings {
+            disabled_modules: vec!["off".into()],
+            ..gately_core::Settings::default()
+        });
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        let pong = handler.handle(&Request::new("GET", "/api/ping"));
+        assert_eq!(pong.status, 200);
+        assert_eq!(pong.body, b"pong");
+
+        let disabled = handler.handle(&Request::new("GET", "/api/off"));
+        assert_eq!(disabled.status, 403);
+
+        let absent = handler.handle(&Request::new("GET", "/api/missing"));
+        assert_eq!(absent.status, 404);
+
+        let missing_route = handler.handle(&Request::new("GET", "/api/ping/unknown"));
+        assert_eq!(missing_route.status, 404);
+    }
+
+    #[test]
+    fn handler_honors_safe_path_and_status_route() {
+        let mut opts = Options::new("data");
+        opts.modules = vec![Box::new(PingModule)];
+        opts.settings = Some(gately_core::Settings {
+            safe_path: "/entry".into(),
+            ..gately_core::Settings::default()
+        });
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        assert_eq!(
+            handler.handle(&Request::new("GET", "/api/ping")).status,
+            404
+        );
+        assert_eq!(
+            handler
+                .handle(&Request::new("GET", "/entry/api/ping"))
+                .status,
+            200
+        );
+        let status = handler.handle(&Request::new("GET", "/entry/api/status"));
+        assert_eq!(status.status, 200);
+        assert!(String::from_utf8_lossy(&status.body).contains("\"modules\":1"));
     }
 
     #[test]
