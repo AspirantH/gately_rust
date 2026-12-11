@@ -123,6 +123,7 @@ pub fn parse_request(input: &[u8]) -> Result<Option<Request>, ParseError> {
         headers,
         body: input[body_start..body_start + content_length].to_vec(),
         params: Vec::new(),
+        identity: None,
     }))
 }
 

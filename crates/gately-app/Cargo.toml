@@ -5,6 +5,9 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+gately-apitoken = { path = "../gately-apitoken" }
+gately-auth = { path = "../gately-auth" }
+gately-config = { path = "../gately-config" }
 gately-core = { path = "../gately-core" }
 gately-http = { path = "../gately-http" }
 gately-logbuf = { path = "../gately-logbuf" }

@@ -71,6 +71,7 @@ use gately_core::crypto::{
     base32_decode, base32_encode, base64url_decode, base64url_encode, constant_time_eq, hmac_sha1,
     hmac_sha256, sha256,
 };
+use gately_module::Request;
 
 pub const WEAK_TOO_SHORT: &str = "tooShort";
 pub const WEAK_TOO_LONG: &str = "tooLong";
@@ -451,6 +452,27 @@ pub fn totp_url(secret: &str, account: &str) -> String {
         percent_encode(&format!("Gately:{account}"), false),
         percent_encode(secret, true)
     )
+}
+
+pub fn cookie_value<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let header = request.header("cookie")?;
+    for part in header.split(';') {
+        let (key, value) = part.trim().split_once('=')?;
+        if key == name {
+            return Some(value.trim());
+        }
+    }
+    None
+}
+
+/// 与 Go `auth.TokenFromRequest` 一致：先取 `Bearer `，再取会话 Cookie。
+pub fn token_from_request(request: &Request) -> &str {
+    if let Some(header) = request.header("authorization") {
+        if let Some(token) = header.strip_prefix("Bearer ") {
+            return token;
+        }
+    }
+    cookie_value(request, COOKIE_NAME).unwrap_or("")
 }
 
 pub const COOKIE_NAME: &str = "gately_token";

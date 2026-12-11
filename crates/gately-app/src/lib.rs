@@ -3,10 +3,15 @@
 //! HTTP 服务尚未接入；这里先把 `Init → enabled 解析 → Start(正序) → Stop(逆序)`、
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
+use gately_apitoken::{
+    matches_scopes, required_scope, Manager as TokenManager, ANY, DENIED, LEVEL_READ,
+};
+use gately_auth::{token_from_request, AccountManager, Role, ROLE_ADMIN, ROLE_READONLY};
+use gately_config::Store;
 use gately_core::{normalize_safe_path, GitHubTokenProvider, Settings};
 use gately_http::{match_path, Handler};
 use gately_logbuf::LogBuffer;
-use gately_module::{Env, Module, Request, Response, Runtime};
+use gately_module::{Env, Identity, Module, Request, Response, Runtime};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -31,29 +36,165 @@ pub enum RouteStatus {
     Absent,
 }
 
-/// 传给 HTTP 服务器的线程安全句柄；业务处理仍由 `App` 自身完成。
+struct AuthState {
+    accounts: Mutex<AccountManager>,
+    tokens: Mutex<TokenManager>,
+}
+
+/// 传给 HTTP 服务器的线程安全句柄；认证与业务处理都在这里完成。
 pub struct AppHandler {
     app: Arc<Mutex<App>>,
+    auth: Option<AuthState>,
 }
 
 impl AppHandler {
     pub fn new(app: App) -> Self {
         Self {
             app: Arc::new(Mutex::new(app)),
+            auth: None,
+        }
+    }
+
+    /// 用配置目录中的账号与 API 令牌存储构造带认证的处理器。
+    pub fn with_auth(app: App, config_dir: impl AsRef<Path>) -> Result<Self, AppError> {
+        let store =
+            Store::open(config_dir.as_ref().to_path_buf()).map_err(|error| AppError(error.0))?;
+        let mut accounts =
+            AccountManager::open(store.clone()).map_err(|error| AppError(error.to_string()))?;
+        accounts
+            .ensure_initialized(None)
+            .map_err(|error| AppError(error.to_string()))?;
+        let tokens = TokenManager::open(store, &[]).map_err(|error| AppError(error.to_string()))?;
+        Ok(Self::with_managers(app, accounts, tokens))
+    }
+
+    pub fn with_managers(app: App, accounts: AccountManager, tokens: TokenManager) -> Self {
+        Self {
+            app: Arc::new(Mutex::new(app)),
+            auth: Some(AuthState {
+                accounts: Mutex::new(accounts),
+                tokens: Mutex::new(tokens),
+            }),
         }
     }
 
     pub fn app(&self) -> Arc<Mutex<App>> {
         Arc::clone(&self.app)
     }
+
+    fn authenticate(&self, request: &Request) -> Result<Request, Response> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(request.clone());
+        };
+        if is_public_route(&request.method, &request.path) {
+            return Ok(request.clone());
+        }
+
+        if let Some(raw) = bearer_token(request) {
+            let mut tokens = auth
+                .tokens
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Ok(token) = tokens.authenticate(raw, client_ip(request)) {
+                let need = required_scope(&request.method, &request.path);
+                if !matches_scopes(&token.scopes, &need) {
+                    let message = if need == DENIED {
+                        "该接口不允许使用 API 令牌访问，请使用登录会话"
+                    } else {
+                        "令牌权限不足"
+                    };
+                    return Err(json_error(403, message));
+                }
+                let user = format!("api-token:{}", token.name);
+                return Ok(request.clone().with_identity(Identity {
+                    user,
+                    role: String::new(),
+                }));
+            }
+        }
+
+        let accounts = auth
+            .accounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(identity) = accounts.identify(token_from_request(request)) else {
+            return Err(json_error(401, "未登录或登录已过期"));
+        };
+        let role = match identity.role {
+            Role::Admin => ROLE_ADMIN,
+            Role::Readonly => ROLE_READONLY,
+        };
+        drop(accounts);
+
+        let authenticated = request.clone().with_identity(Identity {
+            user: identity.user,
+            role: role.to_owned(),
+        });
+        if role == ROLE_READONLY && !readonly_allowed(&authenticated) {
+            return Err(json_error(403, "只读账号不能执行此操作"));
+        }
+        Ok(authenticated)
+    }
+}
+
+fn is_public_route(method: &str, path: &str) -> bool {
+    if !path.starts_with("/api/") || path.split('/').any(|segment| segment == "public") {
+        return true;
+    }
+    matches!(
+        (method, path),
+        ("POST", "/api/login")
+            | ("POST", "/api/logout")
+            | ("POST", "/api/login/passkey/begin")
+            | ("POST", "/api/login/passkey/finish")
+            | ("GET", "/api/login/providers")
+            | ("GET", "/api/demo")
+            | ("POST", "/api/login/demo")
+            | ("POST", "/api/login/fnos")
+            | ("GET", "/api/third/start")
+            | ("GET", "/api/third/callback")
+    )
+}
+
+fn bearer_token(request: &Request) -> Option<&str> {
+    let header = request.header("authorization")?;
+    if !header.get(..7)?.eq_ignore_ascii_case("Bearer ") {
+        return None;
+    }
+    Some(header[7..].trim())
+}
+
+fn client_ip(request: &Request) -> &str {
+    request
+        .header("x-forwarded-for")
+        .and_then(|value| value.split(',').next())
+        .or_else(|| request.header("x-real-ip"))
+        .unwrap_or("")
+        .trim()
+}
+
+fn json_error(status: u16, message: &str) -> Response {
+    Response::json(status, format!("{{\"error\":\"{message}\"}}"))
+}
+
+fn readonly_allowed(request: &Request) -> bool {
+    if request.method.eq_ignore_ascii_case("GET") && request.path == "/api/account/ui-theme" {
+        return true;
+    }
+    let need = required_scope(&request.method, &request.path);
+    need == ANY || need.ends_with(&format!(":{LEVEL_READ}"))
 }
 
 impl Handler for AppHandler {
     fn handle(&self, request: &Request) -> Response {
+        let request = match self.authenticate(request) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
         self.app
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .handle_request(request)
+            .handle_request(&request)
     }
 }
 
@@ -518,10 +659,14 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{resolve_enabled, validate_disabled, App, AppHandler, Options, RouteStatus};
+    use gately_apitoken::{Input, Manager as TokenManager};
+    use gately_auth::{AccountManager, DEFAULT_PASSWORD};
+    use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{Module, ModuleError, Request, Response, Route, Runtime};
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn lifecycle_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
@@ -843,5 +988,135 @@ mod tests {
         next.github_token = "new".into();
         assert!(!app.update_settings(next).unwrap());
         assert_eq!(app.token_provider().current(), "new");
+    }
+
+    struct AuthFixtures {
+        handler: AppHandler,
+        session: String,
+        viewer: String,
+        status_token: String,
+        logs_token: String,
+    }
+
+    fn auth_fixtures() -> AuthFixtures {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-app-auth-{nanos}"));
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        accounts.add_user("viewer", "RiverBlue42!").unwrap();
+        let session = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let viewer = accounts
+            .login("1.2.3.4", "viewer", "RiverBlue42!")
+            .unwrap()
+            .token;
+
+        let mut tokens =
+            TokenManager::open(store, &["status".to_owned(), "logs".to_owned()]).unwrap();
+        let (_, status_token) = tokens
+            .create(Input::new("status", vec!["status:read".into()]))
+            .unwrap();
+        let (_, logs_token) = tokens
+            .create(Input::new("logs", vec!["logs:read".into()]))
+            .unwrap();
+
+        let mut opts = Options::new(dir);
+        opts.modules = vec![Box::new(PingModule)];
+        let app = App::new(opts).unwrap();
+        AuthFixtures {
+            handler: AppHandler::with_managers(app, accounts, tokens),
+            session,
+            viewer,
+            status_token,
+            logs_token,
+        }
+    }
+
+    fn bearer(method: &str, path: &str, token: &str) -> Request {
+        let mut request = Request::new(method, path);
+        request
+            .headers
+            .push(("authorization".into(), format!("Bearer {token}")));
+        request
+    }
+
+    #[test]
+    fn auth_middleware_accepts_sessions_and_api_tokens() {
+        let fixtures = auth_fixtures();
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/status"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", "invalid"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.session))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.status_token))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.logs_token))
+                .status,
+            403
+        );
+
+        let mut cookie = Request::new("GET", "/api/status");
+        cookie.headers.push((
+            "cookie".into(),
+            format!("gately_token={}; other=1", fixtures.session),
+        ));
+        assert_eq!(fixtures.handler.handle(&cookie).status, 200);
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("POST", "/api/login"))
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn readonly_sessions_cannot_write() {
+        let fixtures = auth_fixtures();
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.viewer))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/account", &fixtures.viewer))
+                .status,
+            403
+        );
     }
 }

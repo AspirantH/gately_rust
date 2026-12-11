@@ -98,6 +98,9 @@ dependencies = [
 name = "gately-app"
 version = "0.1.0"
 dependencies = [
+ "gately-apitoken",
+ "gately-auth",
+ "gately-config",
  "gately-core",
  "gately-http",
  "gately-logbuf",
@@ -116,6 +119,7 @@ dependencies = [
  "bcrypt",
  "gately-config",
  "gately-core",
+ "gately-module",
  "getrandom",
  "serde",
  "serde_json",

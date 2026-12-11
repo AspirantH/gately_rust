@@ -69,6 +69,13 @@ impl Route {
     }
 }
 
+/// 认证中间件写入的当前请求身份；API 令牌认证时角色为空。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub user: String,
+    pub role: String,
+}
+
 /// 与 HTTP 框架无关的普通请求，供模块处理函数与传输层共用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -81,6 +88,8 @@ pub struct Request {
     pub body: Vec<u8>,
     /// 路由匹配得到的路径参数，键为花括号内的名称。
     pub params: Vec<(String, String)>,
+    /// 认证中间件注入的身份；未认证请求为 `None`。
+    pub identity: Option<Identity>,
 }
 
 impl Request {
@@ -93,6 +102,7 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             params: Vec::new(),
+            identity: None,
         }
     }
 
@@ -108,6 +118,11 @@ impl Request {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
     }
 }
 

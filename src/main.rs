@@ -87,7 +87,13 @@ fn main() {
                     app.init_all();
                     let runtime = Runtime::new();
                     app.start_all(&runtime);
-                    let handler = Arc::new(AppHandler::new(app));
+                    let handler = match AppHandler::with_auth(app, &config_dir) {
+                        Ok(handler) => Arc::new(handler),
+                        Err(err) => {
+                            eprintln!("authentication setup error: {err}");
+                            return;
+                        }
+                    };
                     match Server::bind(settings, handler.clone()) {
                         Ok(server) => {
                             match server.local_addr() {

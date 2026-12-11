@@ -8,6 +8,7 @@ license = "Apache-2.0"
 bcrypt = "0.15"
 gately-config = { path = "../gately-config" }
 gately-core = { path = "../gately-core" }
+gately-module = { path = "../gately-module" }
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
