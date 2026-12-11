@@ -414,7 +414,12 @@ mod tests {
     use super::{resolve_enabled, validate_disabled, App, Options, RouteStatus};
     use gately_module::{Module, ModuleError, Route, Runtime};
     use std::collections::{HashMap, HashSet};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    fn lifecycle_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
 
     struct RecordingModule {
         id: &'static str,
@@ -547,8 +552,7 @@ mod tests {
 
     #[test]
     fn start_all_marks_openports_startup_window() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = lifecycle_lock();
         let ready = Arc::new(Mutex::new(Vec::new()));
         let mut opts = Options::new("data");
         opts.settings = Some(gately_core::Settings {
@@ -577,6 +581,7 @@ mod tests {
 
     #[test]
     fn lifecycle_runs_init_start_and_reverse_stop() {
+        let _guard = lifecycle_lock();
         let events = Arc::new(Mutex::new(Vec::new()));
         let mut opts = Options::new("data");
         opts.modules = vec![

@@ -272,13 +272,31 @@ mod tests {
     }
 
     #[test]
-    fn system_reader_returns_zero_without_redirect() {
+    fn system_reader_handles_unredirected_connection() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
-        assert_eq!(SystemOrigDstPort.port(&client), 0);
+        let port = SystemOrigDstPort.port(&client);
+        // Linux 的 conntrack 即使没有 REDIRECT 也可能返回真实目的端口；读不到时仍按 Go 返回 0。
+        #[cfg(target_os = "linux")]
+        assert!(
+            port == 0 || port == addr.port(),
+            "unexpected original port {port}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(port, 0);
         drop(server);
         drop(client);
+    }
+
+    fn connect_or_rst(addr: SocketAddr) -> io::Result<Option<TcpStream>> {
+        match TcpStream::connect(addr) {
+            Ok(stream) => Ok(Some(stream)),
+            // Linux 上 SO_LINGER 0 的 RST 可能先于拨号确认到达，Go 版同样接受这一结果。
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     #[test]
@@ -304,17 +322,19 @@ mod tests {
         assert!(ports.ok());
         assert_ne!(ports.trap, ports.scan);
 
-        let v4 = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, ports.trap))).unwrap();
-        let v6 = TcpStream::connect(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ports.scan));
+        let v4 = connect_or_rst(SocketAddr::from((Ipv4Addr::LOCALHOST, ports.trap)))
+            .expect("IPv4 握手连接失败");
+        let v6 = connect_or_rst(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ports.scan));
+        let has_v6 = v6.is_ok();
 
-        let got = wait_for(&events, if v6.is_ok() { 2 } else { 1 });
+        let got = wait_for(&events, if has_v6 { 2 } else { 1 });
         let trap = got
             .iter()
             .find(|event| event.kind == HandshakeKind::Trap)
             .expect("应收到诱饵端口连接");
         assert_eq!(trap.addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(trap.port, 4321);
-        if v6.is_ok() {
+        if has_v6 {
             let scan = got
                 .iter()
                 .find(|event| event.kind == HandshakeKind::Scan)
@@ -323,7 +343,7 @@ mod tests {
             assert_eq!(scan.port, 4321);
         }
         drop(v4);
-        drop(v6);
+        drop(v6.ok().flatten());
 
         listener.stop();
         listener.wait();
