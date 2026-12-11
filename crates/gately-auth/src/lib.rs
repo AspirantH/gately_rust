@@ -434,6 +434,355 @@ fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+// ---- 登录限流状态机 ----
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_FAILURES: usize = 5;
+pub const FAIL_WINDOW_SECS: i64 = 15 * 60;
+pub const LOCK_DURATION_SECS: i64 = 15 * 60;
+pub const MAX_LOCK_DURATION_SECS: i64 = 24 * 60 * 60;
+pub const STRIKE_MEMORY_SECS: i64 = 24 * 60 * 60;
+pub const MAX_TRACKED: usize = 20_000;
+pub const GLOBAL_WINDOW_SECS: i64 = 10 * 60;
+pub const DEFAULT_GLOBAL_LIMIT: usize = 20;
+pub const ACCOUNT_KEY: &str = "__account__";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginError {
+    InvalidCredentials,
+    Locked,
+    TotpRequired,
+    Busy,
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("用户名或密码错误"),
+            Self::Locked => f.write_str("登录失败次数过多，请稍后再试"),
+            Self::TotpRequired => f.write_str("请输入两步验证码"),
+            Self::Busy => f.write_str("检测到大量登录失败，来自陌生地址的登录暂时受限"),
+        }
+    }
+}
+
+impl std::error::Error for LoginError {}
+
+#[derive(Debug, Clone)]
+struct FailState {
+    count: usize,
+    inflight: usize,
+    first: i64,
+    locked_until: i64,
+    strikes: usize,
+    last_strike: i64,
+}
+
+impl FailState {
+    fn new(now: i64) -> Self {
+        Self {
+            count: 0,
+            inflight: 0,
+            first: now,
+            locked_until: 0,
+            strikes: 0,
+            last_strike: 0,
+        }
+    }
+}
+
+type NowFn = Box<dyn Fn() -> i64 + Send + Sync>;
+type KnownFn = Box<dyn Fn(&str) -> bool + Send + Sync>;
+type TripFn = Box<dyn Fn(usize) + Send + Sync>;
+
+/// Go `auth.Manager` 中登录失败限流部分的等价实现。
+pub struct LoginGuard {
+    fails: HashMap<String, FailState>,
+    now: NowFn,
+    known: Option<KnownFn>,
+    on_trip: Option<TripFn>,
+    max_fail: usize,
+    lock_secs: i64,
+    global_limit: usize,
+    g_start: i64,
+    g_fails: usize,
+    g_inflight: usize,
+    g_tripped: bool,
+    last_sweep: i64,
+}
+
+impl LoginGuard {
+    pub fn new() -> Self {
+        Self::with_clock(default_unix_time)
+    }
+
+    pub fn with_clock(now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self {
+            fails: HashMap::new(),
+            now: Box::new(now),
+            known: None,
+            on_trip: None,
+            max_fail: MAX_FAILURES,
+            lock_secs: LOCK_DURATION_SECS,
+            global_limit: 0,
+            g_start: 0,
+            g_fails: 0,
+            g_inflight: 0,
+            g_tripped: false,
+            last_sweep: 0,
+        }
+    }
+
+    pub fn set_limits(&mut self, max_fail: usize, lock_secs: i64) {
+        self.max_fail = max_fail.max(1);
+        self.lock_secs = lock_secs.max(1);
+    }
+
+    pub fn set_global_limit(&mut self, limit: usize) {
+        self.global_limit = limit;
+    }
+
+    pub fn set_known<F>(&mut self, known: F)
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.known = Some(Box::new(known));
+    }
+
+    pub fn set_on_trip<F>(&mut self, on_trip: F)
+    where
+        F: Fn(usize) + Send + Sync + 'static,
+    {
+        self.on_trip = Some(Box::new(on_trip));
+    }
+
+    /// 预占一次登录尝试；返回 `Err` 时调用方不应执行密码校验。
+    pub fn reserve(&mut self, ip: &str) -> Result<(), LoginError> {
+        let key = limit_key(ip);
+        let global = self.is_unknown(ip);
+        self.reserve_key(&key, global)
+    }
+
+    pub fn reserve_account(&mut self) -> Result<(), LoginError> {
+        self.reserve_key(ACCOUNT_KEY, false)
+    }
+
+    /// 密码正确但缺少第二步验证，或只读账号登录成功：释放预占但不清除失败计数。
+    pub fn cancel(&mut self, ip: &str) {
+        let key = limit_key(ip);
+        let global = self.is_unknown(ip);
+        self.cancel_key(&key, global);
+    }
+
+    pub fn cancel_account(&mut self) {
+        self.cancel_key(ACCOUNT_KEY, false);
+    }
+
+    pub fn release(&mut self, ip: &str, success: bool) {
+        let key = limit_key(ip);
+        let global = self.is_unknown(ip);
+        self.release_key(&key, success, global);
+    }
+
+    pub fn release_account(&mut self, success: bool) {
+        self.release_key(ACCOUNT_KEY, success, false);
+    }
+
+    /// 包装一次完整尝试，保证任何路径都释放预占名额。
+    pub fn attempt<T, F>(&mut self, ip: &str, operation: F) -> Result<T, LoginError>
+    where
+        F: FnOnce() -> Result<T, LoginError>,
+    {
+        self.reserve(ip)?;
+        match operation() {
+            Ok(value) => {
+                self.release(ip, true);
+                Ok(value)
+            }
+            Err(LoginError::TotpRequired) => {
+                self.cancel(ip);
+                Err(LoginError::TotpRequired)
+            }
+            Err(err) => {
+                self.release(ip, false);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn reserve_key(&mut self, key: &str, global: bool) -> Result<(), LoginError> {
+        let now = (self.now)();
+        if global {
+            if now - self.g_start > GLOBAL_WINDOW_SECS && self.g_inflight == 0 {
+                self.g_start = now;
+                self.g_fails = 0;
+                self.g_tripped = false;
+            }
+            if self.g_fails + self.g_inflight >= self.global_limit {
+                if !self.g_tripped {
+                    self.g_tripped = true;
+                    if let Some(on_trip) = &self.on_trip {
+                        on_trip(self.g_fails);
+                    }
+                }
+                return Err(LoginError::Busy);
+            }
+        }
+
+        let expired = match self.fails.get(key) {
+            Some(state) => now - state.first > FAIL_WINDOW_SECS && state.inflight == 0,
+            None => true,
+        };
+        if expired {
+            if let Some(state) = self.fails.get(key) {
+                if now < state.locked_until {
+                    return Err(LoginError::Locked);
+                }
+            }
+            if !self.fails.contains_key(key) && self.fails.len() >= MAX_TRACKED {
+                self.sweep(now, true);
+                if self.fails.len() >= MAX_TRACKED && global {
+                    return Err(LoginError::Busy);
+                }
+            }
+            let carried = self
+                .fails
+                .get(key)
+                .map(|state| (state.strikes, state.last_strike));
+            let mut next = FailState::new(now);
+            if let Some((strikes, last_strike)) = carried {
+                next.strikes = strikes;
+                next.last_strike = last_strike;
+            }
+            self.fails.insert(key.to_owned(), next);
+        }
+
+        let state = self.fails.get_mut(key).expect("fail state inserted above");
+        if now < state.locked_until || state.count + state.inflight >= self.max_fail {
+            return Err(LoginError::Locked);
+        }
+        if global {
+            self.g_inflight += 1;
+        }
+        state.inflight += 1;
+        Ok(())
+    }
+
+    pub fn cancel_key(&mut self, key: &str, global: bool) {
+        if let Some(state) = self.fails.get_mut(key) {
+            state.inflight = state.inflight.saturating_sub(1);
+        }
+        if global {
+            self.g_inflight = self.g_inflight.saturating_sub(1);
+        }
+    }
+
+    pub fn release_key(&mut self, key: &str, success: bool, global: bool) {
+        if global {
+            self.g_inflight = self.g_inflight.saturating_sub(1);
+            if !success {
+                self.g_fails += 1;
+            }
+        }
+        let now = (self.now)();
+        let Some(state) = self.fails.get_mut(key) else {
+            return;
+        };
+        state.inflight = state.inflight.saturating_sub(1);
+        if success {
+            state.count = 0;
+            if state.inflight == 0 && state.strikes == 0 {
+                self.fails.remove(key);
+            }
+            return;
+        }
+        state.count += 1;
+        if state.count >= self.max_fail {
+            if now - state.last_strike > STRIKE_MEMORY_SECS {
+                state.strikes = 0;
+            }
+            state.strikes += 1;
+            state.last_strike = now;
+            let limit = self.lock_secs.max(MAX_LOCK_DURATION_SECS);
+            let mut duration = self.lock_secs;
+            for _ in 1..state.strikes {
+                if duration >= limit {
+                    break;
+                }
+                duration = duration.saturating_mul(2).min(limit);
+            }
+            state.locked_until = now.saturating_add(duration);
+            state.count = 0;
+            state.first = now;
+        }
+        self.sweep(now, false);
+    }
+
+    fn is_unknown(&self, ip: &str) -> bool {
+        if self.global_limit == 0 {
+            return false;
+        }
+        self.known.as_ref().is_some_and(|known| !known(ip))
+    }
+
+    fn sweep(&mut self, now: i64, force: bool) {
+        if !force && now - self.last_sweep < 60 {
+            return;
+        }
+        self.last_sweep = now;
+        self.fails.retain(|_, state| {
+            state.inflight > 0
+                || now - state.first <= FAIL_WINDOW_SECS
+                || now <= state.locked_until
+                || (state.strikes > 0 && now - state.last_strike <= STRIKE_MEMORY_SECS)
+        });
+    }
+}
+
+impl Default for LoginGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn default_unix_time() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Go `auth.limitKey`：IPv6 按 /64 聚合，IPv4-mapped 地址先还原为 IPv4。
+pub fn limit_key(ip: &str) -> String {
+    let Ok(addr) = ip.parse::<IpAddr>() else {
+        return ip.to_owned();
+    };
+    match addr {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let segments = v6.segments();
+                Ipv6Addr::new(
+                    segments[0],
+                    segments[1],
+                    segments[2],
+                    segments[3],
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .to_string()
+                    + "/64"
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -540,5 +889,120 @@ mod tests {
         assert_eq!(identity.user, "viewer");
         assert_eq!(identity.role, Role::Readonly);
         assert_eq!(hash_version(&user.password_hash).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod login_guard_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn clock_at(secs: i64) -> Arc<AtomicI64> {
+        Arc::new(AtomicI64::new(secs))
+    }
+
+    fn guard_at(clock: Arc<AtomicI64>) -> LoginGuard {
+        LoginGuard::with_clock(move || clock.load(Ordering::Relaxed))
+    }
+
+    fn fail(guard: &mut LoginGuard, ip: &str) {
+        guard.reserve(ip).expect("应允许本次尝试");
+        guard.release(ip, false);
+    }
+
+    #[test]
+    fn limit_key_groups_ipv6_prefixes() {
+        assert_eq!(limit_key("192.0.2.1"), "192.0.2.1");
+        assert_eq!(limit_key("::ffff:192.0.2.1"), "192.0.2.1");
+        assert_eq!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:2::9"));
+        assert_ne!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:3::1"));
+        assert_eq!(limit_key("not-an-ip"), "not-an-ip");
+    }
+
+    #[test]
+    fn lockout_after_failures_and_expiry() {
+        let clock = clock_at(1000);
+        let mut guard = guard_at(Arc::clone(&clock));
+        for _ in 0..MAX_FAILURES {
+            fail(&mut guard, "1.2.3.4");
+        }
+        assert_eq!(guard.reserve("1.2.3.4"), Err(LoginError::Locked));
+
+        clock.store(1000 + FAIL_WINDOW_SECS + 1, Ordering::Relaxed);
+        assert!(guard.reserve("1.2.3.4").is_ok());
+        guard.cancel("1.2.3.4");
+    }
+
+    #[test]
+    fn cancel_keeps_failure_count() {
+        let clock = clock_at(1000);
+        let mut guard = guard_at(clock);
+        for _ in 0..4 {
+            fail(&mut guard, "1.2.3.4");
+        }
+        guard.reserve("1.2.3.4").unwrap();
+        guard.cancel("1.2.3.4");
+        fail(&mut guard, "1.2.3.4");
+        assert_eq!(guard.reserve("1.2.3.4"), Err(LoginError::Locked));
+    }
+
+    #[test]
+    fn success_clears_count_but_strikes_survive() {
+        let clock = clock_at(1000);
+        let mut guard = guard_at(Arc::clone(&clock));
+        for _ in 0..MAX_FAILURES {
+            fail(&mut guard, "1.2.3.4");
+        }
+        let first_lock = guard.fails["1.2.3.4"].locked_until - 1000;
+        assert_eq!(first_lock, LOCK_DURATION_SECS);
+
+        clock.store(1000 + FAIL_WINDOW_SECS + 1, Ordering::Relaxed);
+        guard.reserve("1.2.3.4").unwrap();
+        guard.release("1.2.3.4", true);
+
+        for _ in 0..MAX_FAILURES {
+            fail(&mut guard, "1.2.3.4");
+        }
+        let second_lock = guard.fails["1.2.3.4"].locked_until - (1000 + FAIL_WINDOW_SECS + 1);
+        assert_eq!(second_lock, LOCK_DURATION_SECS * 2);
+    }
+
+    #[test]
+    fn global_budget_rejects_unknown_sources() {
+        let clock = clock_at(1000);
+        let mut guard = guard_at(clock);
+        guard.set_global_limit(3);
+        guard.set_known(|ip| ip == "10.0.0.1");
+        let trips = Arc::new(AtomicUsize::new(0));
+        let trip_counter = Arc::clone(&trips);
+        guard.set_on_trip(move |_| {
+            trip_counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        for index in 0..3 {
+            let ip = format!("198.51.100.{index}");
+            fail(&mut guard, &ip);
+        }
+        assert_eq!(guard.reserve("198.51.100.9"), Err(LoginError::Busy));
+        assert_eq!(trips.load(Ordering::Relaxed), 1);
+
+        assert!(guard.reserve("10.0.0.1").is_ok());
+        guard.cancel("10.0.0.1");
+    }
+
+    #[test]
+    fn attempt_cancels_totp_pending_without_reset() {
+        let clock = clock_at(1000);
+        let mut guard = guard_at(clock);
+        for _ in 0..3 {
+            fail(&mut guard, "1.2.3.4");
+        }
+        let pending: Result<(), LoginError> =
+            guard.attempt("1.2.3.4", || Err(LoginError::TotpRequired));
+        assert_eq!(pending, Err(LoginError::TotpRequired));
+        fail(&mut guard, "1.2.3.4");
+        fail(&mut guard, "1.2.3.4");
+        assert_eq!(guard.reserve("1.2.3.4"), Err(LoginError::Locked));
     }
 }
