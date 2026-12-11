@@ -5,10 +5,14 @@
 
 use gately_core::{crypto::sha1, Settings};
 pub use gately_i18n::Lang;
-pub use gately_module::{Info, Request, Response, Route, Runtime};
+pub use gately_module::{
+    Info, Request, Response, Route, Runtime, WebSocketConnection, WebSocketFrame, WebSocketMessage,
+    WebSocketSink,
+};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -44,6 +48,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_WS_PAYLOAD: usize = 1 << 20;
 
 /// 内部传输标记：业务层用它把单条 WebSocket 文本消息交给连接层完成升级。
 pub const WEBSOCKET_HEADER: &str = "x-gately-websocket";
@@ -77,6 +83,33 @@ pub fn websocket_response(body: impl Into<Vec<u8>>) -> Response {
         status: 101,
         headers: vec![(WEBSOCKET_HEADER.to_owned(), "confirm".into())],
         body: body.into(),
+    }
+}
+
+/// 供一次性确认 WebSocket 使用：握手后发一条文本帧并正常关闭。
+pub fn one_shot_websocket(body: impl Into<Vec<u8>>) -> Arc<dyn WebSocketConnection> {
+    Arc::new(OneShotConnection(body.into()))
+}
+
+struct OneShotConnection(Vec<u8>);
+
+impl WebSocketConnection for OneShotConnection {
+    fn start(&self, _sink: Arc<dyn WebSocketSink>) -> Vec<WebSocketFrame> {
+        vec![
+            WebSocketFrame::Text(self.0.clone()),
+            WebSocketFrame::Close {
+                code: 1000,
+                reason: String::new(),
+            },
+        ]
+    }
+
+    fn on_message(&self, _message: WebSocketMessage) -> Vec<WebSocketFrame> {
+        Vec::new()
+    }
+
+    fn on_close(&self) -> Vec<WebSocketFrame> {
+        Vec::new()
     }
 }
 
@@ -218,16 +251,34 @@ pub fn encode_response(response: &Response, method: &str) -> Vec<u8> {
     out
 }
 
-fn encode_websocket_upgrade(body: &[u8], key: &str) -> Vec<u8> {
+fn websocket_handshake(key: &str) -> Vec<u8> {
     let digest = sha1(format!("{}{}", key.trim(), WS_GUID).as_bytes());
     let accept = base64_standard(&digest);
-    let mut out = format!(
+    format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     )
-    .into_bytes();
+    .into_bytes()
+}
+
+fn encode_websocket_upgrade(body: &[u8], key: &str) -> Vec<u8> {
+    let mut out = websocket_handshake(key);
     out.extend_from_slice(&websocket_frame(body, 0x1));
     out.extend_from_slice(&websocket_frame(&[], 0x8));
     out
+}
+
+fn encode_websocket_frame(frame: WebSocketFrame) -> Vec<u8> {
+    match frame {
+        WebSocketFrame::Text(payload) => websocket_frame(&payload, 0x1),
+        WebSocketFrame::Binary(payload) => websocket_frame(&payload, 0x2),
+        WebSocketFrame::Ping(payload) => websocket_frame(&payload, 0x9),
+        WebSocketFrame::Pong(payload) => websocket_frame(&payload, 0xa),
+        WebSocketFrame::Close { code, reason } => {
+            let mut payload = code.to_be_bytes().to_vec();
+            payload.extend_from_slice(reason.as_bytes());
+            websocket_frame(&payload, 0x8)
+        }
+    }
 }
 
 fn websocket_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
@@ -315,6 +366,11 @@ pub fn match_path(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
 
 pub trait Handler: Send + Sync {
     fn handle(&self, request: &Request) -> Response;
+
+    /// WebSocket 升级请求可返回模块接管的长连接；默认回退到一次性响应。
+    fn websocket(&self, _request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
+        None
+    }
 }
 
 impl<F> Handler for F
@@ -323,6 +379,43 @@ where
 {
     fn handle(&self, request: &Request) -> Response {
         self(request)
+    }
+}
+
+struct SocketSink {
+    stream: Mutex<TcpStream>,
+    closed: AtomicBool,
+}
+
+impl SocketSink {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream: Mutex::new(stream),
+            closed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl WebSocketSink for SocketSink {
+    fn send(&self, frame: WebSocketFrame) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(ErrorKind::BrokenPipe, "websocket closed"));
+        }
+        let bytes = encode_websocket_frame(frame.clone());
+        let mut stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        stream.write_all(&bytes)?;
+        stream.flush()?;
+        if matches!(frame, WebSocketFrame::Close { .. }) {
+            self.closed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -416,23 +509,45 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
         }
     };
 
-    let websocket_key = match &request {
-        Ok(request) if is_websocket_upgrade(request) => {
-            request.header("sec-websocket-key").map(str::to_owned)
+    let request = match request {
+        Ok(request) => request,
+        Err(ParseError::BadRequest) => {
+            let encoded = encode_response(&Response::text(400, "400 Bad Request"), "GET");
+            stream.write_all(&encoded)?;
+            return stream.flush();
         }
-        _ => None,
-    };
-    let (response, method) = match request {
-        Ok(request) => {
-            let method = request.method.clone();
-            let response = handler.handle(&request);
-            (response, method)
-        }
-        Err(ParseError::BadRequest) => (Response::text(400, "400 Bad Request"), "GET".into()),
         Err(ParseError::PayloadTooLarge) => {
-            (Response::text(413, "413 Payload Too Large"), "GET".into())
+            let encoded = encode_response(&Response::text(413, "413 Payload Too Large"), "GET");
+            stream.write_all(&encoded)?;
+            return stream.flush();
         }
     };
+    let method = request.method.clone();
+    let websocket_key = if is_websocket_upgrade(&request) {
+        request.header("sec-websocket-key").map(str::to_owned)
+    } else {
+        None
+    };
+    if let (Some(key), Some(connection)) = (websocket_key.clone(), handler.websocket(&request)) {
+        let pending = input
+            .get(request_consumed_bytes(&input)..)
+            .unwrap_or_default()
+            .to_vec();
+        let writer = stream.try_clone()?;
+        stream.write_all(&websocket_handshake(&key))?;
+        stream.flush()?;
+        let sink = Arc::new(SocketSink::new(writer));
+        let trait_sink: Arc<dyn WebSocketSink> = sink.clone();
+        let initial = connection.start(trait_sink);
+        let closed = write_frames(&sink, initial)?;
+        if !closed {
+            stream.set_read_timeout(Some(WS_READ_TIMEOUT))?;
+            serve_websocket(stream, sink, connection, pending)?;
+        }
+        return Ok(());
+    }
+
+    let response = handler.handle(&request);
     let upgrade = response
         .headers
         .iter()
@@ -449,6 +564,235 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
+}
+
+fn request_consumed_bytes(input: &[u8]) -> usize {
+    let split = match input.windows(4).position(|part| part == b"\r\n\r\n") {
+        Some(index) => index + 4,
+        None => return input.len(),
+    };
+    let head = String::from_utf8_lossy(&input[..split]);
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    (split + length).min(input.len())
+}
+
+fn write_frames(sink: &SocketSink, frames: Vec<WebSocketFrame>) -> io::Result<bool> {
+    let mut closed = false;
+    for frame in frames {
+        closed |= matches!(frame, WebSocketFrame::Close { .. });
+        sink.send(frame)?;
+    }
+    Ok(closed)
+}
+
+fn serve_websocket(
+    mut stream: TcpStream,
+    sink: Arc<SocketSink>,
+    connection: Arc<dyn WebSocketConnection>,
+    mut pending: Vec<u8>,
+) -> io::Result<()> {
+    let mut chunk = [0u8; 8192];
+    let mut message = Vec::new();
+    let mut message_opcode = 0u8;
+    loop {
+        if sink.is_closed() {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => pending.extend_from_slice(&chunk[..size]),
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                if sink.is_closed() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+        while let Some(frame) = take_websocket_frame(&pending)? {
+            let (frame, consumed) = frame;
+            pending.drain(..consumed);
+            match frame {
+                ParsedWebSocketFrame::Ping(payload) => sink.send(WebSocketFrame::Pong(payload))?,
+                ParsedWebSocketFrame::Pong => {}
+                ParsedWebSocketFrame::Close { code, reason } => {
+                    let mut outgoing = connection.on_close();
+                    outgoing.push(WebSocketFrame::Close { code, reason });
+                    write_frames(&sink, outgoing)?;
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Ok(());
+                }
+                ParsedWebSocketFrame::Data {
+                    fin,
+                    opcode,
+                    payload,
+                } => {
+                    if opcode == 0x0 {
+                        if message_opcode == 0 {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "unexpected continuation",
+                            ));
+                        }
+                        message.extend_from_slice(&payload);
+                    } else {
+                        if !message.is_empty() {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "interleaved frames",
+                            ));
+                        }
+                        message_opcode = opcode;
+                        message.extend_from_slice(&payload);
+                    }
+                    if !fin {
+                        continue;
+                    }
+                    let delivered = std::mem::take(&mut message);
+                    let opcode = std::mem::replace(&mut message_opcode, 0);
+                    let response = match opcode {
+                        0x1 => connection.on_message(WebSocketMessage::Text(delivered)),
+                        0x2 => connection.on_message(WebSocketMessage::Binary(delivered)),
+                        _ => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                "invalid data opcode",
+                            ))
+                        }
+                    };
+                    if write_frames(&sink, response)? {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut outgoing = connection.on_close();
+    if !sink.is_closed()
+        && !outgoing
+            .iter()
+            .any(|frame| matches!(frame, WebSocketFrame::Close { .. }))
+    {
+        outgoing.push(WebSocketFrame::Close {
+            code: 1000,
+            reason: String::new(),
+        });
+    }
+    write_frames(&sink, outgoing)?;
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ParsedWebSocketFrame {
+    Data {
+        fin: bool,
+        opcode: u8,
+        payload: Vec<u8>,
+    },
+    Ping(Vec<u8>),
+    Pong,
+    Close {
+        code: u16,
+        reason: String,
+    },
+}
+
+fn take_websocket_frame(input: &[u8]) -> io::Result<Option<(ParsedWebSocketFrame, usize)>> {
+    if input.len() < 2 {
+        return Ok(None);
+    }
+    let first = input[0];
+    let second = input[1];
+    if first & 0x70 != 0 || second & 0x80 == 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid or unmasked client frame",
+        ));
+    }
+    let fin = first & 0x80 != 0;
+    let opcode = first & 0x0f;
+    let mut length = (second & 0x7f) as usize;
+    let mut offset = 2;
+    if length == 126 {
+        if input.len() < offset + 2 {
+            return Ok(None);
+        }
+        length = u16::from_be_bytes([input[offset], input[offset + 1]]) as usize;
+        offset += 2;
+    } else if length == 127 {
+        if input.len() < offset + 8 {
+            return Ok(None);
+        }
+        let raw = <[u8; 8]>::try_from(&input[offset..offset + 8])
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid frame length"))?;
+        length = u64::from_be_bytes(raw) as usize;
+        offset += 8;
+    }
+    if length > MAX_WS_PAYLOAD || (opcode >= 0x8 && length > 125) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "websocket frame too large",
+        ));
+    }
+    if input.len() < offset + 4 + length {
+        return Ok(None);
+    }
+    let mask = [
+        input[offset],
+        input[offset + 1],
+        input[offset + 2],
+        input[offset + 3],
+    ];
+    let mut payload = input[offset + 4..offset + 4 + length].to_vec();
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[index % 4];
+    }
+    let consumed = offset + 4 + length;
+    let parsed = match opcode {
+        0x0..=0x2 => ParsedWebSocketFrame::Data {
+            fin,
+            opcode,
+            payload,
+        },
+        0x8 => {
+            let code = if payload.len() >= 2 {
+                u16::from_be_bytes([payload[0], payload[1]])
+            } else {
+                1000
+            };
+            let reason = if payload.len() > 2 {
+                String::from_utf8_lossy(&payload[2..]).into_owned()
+            } else {
+                String::new()
+            };
+            ParsedWebSocketFrame::Close { code, reason }
+        }
+        0x9 => ParsedWebSocketFrame::Ping(payload),
+        0xa => {
+            let _ = payload;
+            ParsedWebSocketFrame::Pong
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid websocket opcode",
+            ))
+        }
+    };
+    Ok(Some((parsed, consumed)))
 }
 
 #[cfg(test)]
@@ -615,5 +959,119 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
         assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
         assert!(got.ends_with(b"\x88\x00"));
+    }
+
+    fn masked_frame(payload: &[u8]) -> Vec<u8> {
+        masked_frame_op(payload, 0x1)
+    }
+
+    fn masked_frame_op(payload: &[u8], opcode: u8) -> Vec<u8> {
+        let mut out = vec![0x80 | opcode];
+        if payload.len() < 126 {
+            out.push(0x80 | payload.len() as u8);
+        } else {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        for (index, byte) in payload.iter().enumerate() {
+            out.push(byte ^ [0x12, 0x34, 0x56, 0x78][index % 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_masked_client_frames() {
+        let raw = masked_frame(b"hello");
+        let (frame, consumed) = take_websocket_frame(&raw)
+            .expect("frame")
+            .expect("complete");
+        assert_eq!(consumed, raw.len());
+        match frame {
+            ParsedWebSocketFrame::Data {
+                opcode, payload, ..
+            } => {
+                assert_eq!(opcode, 0x1);
+                assert_eq!(payload, b"hello");
+            }
+            _ => panic!("expected data frame"),
+        }
+    }
+
+    struct EchoConnection;
+
+    impl WebSocketConnection for EchoConnection {
+        fn start(&self, _sink: Arc<dyn WebSocketSink>) -> Vec<WebSocketFrame> {
+            vec![WebSocketFrame::Text(b"hello".to_vec())]
+        }
+
+        fn on_message(&self, message: WebSocketMessage) -> Vec<WebSocketFrame> {
+            let WebSocketMessage::Text(payload) = message else {
+                return Vec::new();
+            };
+            vec![WebSocketFrame::Text(payload)]
+        }
+
+        fn on_close(&self) -> Vec<WebSocketFrame> {
+            vec![WebSocketFrame::Text(b"bye".to_vec())]
+        }
+    }
+
+    struct EchoHandler;
+
+    impl Handler for EchoHandler {
+        fn handle(&self, _request: &Request) -> Response {
+            Response::text(200, "")
+        }
+
+        fn websocket(&self, _request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
+            Some(Arc::new(EchoConnection))
+        }
+    }
+
+    #[test]
+    fn server_streams_websocket_frames_until_close() {
+        let runtime = Runtime::new();
+        let settings = Settings {
+            listen: "127.0.0.1:0".into(),
+            ..Settings::default()
+        };
+        let server = Server::bind(settings, Arc::new(EchoHandler)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let running = Arc::clone(&runtime);
+        let thread = thread::spawn(move || server.run(&running).unwrap());
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(
+                b"GET /api/terminal HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .unwrap();
+        client.write_all(&masked_frame(b"ping")).unwrap();
+        client
+            .write_all(&masked_frame_op(&[0x03, 0xe8], 0x8))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut got = Vec::new();
+        match client.read_to_end(&mut got) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+            {
+                panic!("websocket did not close: {error}");
+            }
+            Err(error) => panic!("read failed: {error}"),
+        }
+        runtime.cancel();
+        thread.join().unwrap();
+
+        let head = String::from_utf8_lossy(&got);
+        assert!(head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(got.windows(7).any(|window| window == b"\x81\x05hello"));
+        assert!(got.windows(6).any(|window| window == b"\x81\x04ping"));
+        assert!(got.windows(5).any(|window| window == b"\x81\x03bye"));
+        assert!(got.windows(4).any(|window| window == b"\x88\x02\x03\xe8"));
     }
 }

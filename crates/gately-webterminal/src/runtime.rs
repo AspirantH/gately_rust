@@ -3,15 +3,18 @@
 //! 本阶段打通 settings、security/2FA、connections/credentials CRUD、secrets、
 //! globalshortcuts 与 splitlayout；会话/WebSocket/SFTP 在下一阶段接入执行器。
 
+use crate::session::{parse_query_size, rejected, Hub, OpenOptions};
 use crate::*;
 use gately_auth::{new_totp_secret, totp_url, validate_totp};
 use gately_config::Store;
 use gately_module::{
     Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Runtime,
+    WebSocketConnection,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +26,7 @@ struct State {
     store: Option<Store>,
     config: FileConfig,
     twofa: TwoFactorState,
+    hub: Arc<Hub>,
     initialized: bool,
     started: bool,
     stopped: bool,
@@ -34,6 +38,7 @@ impl Default for State {
             store: None,
             config: FileConfig::default(),
             twofa: TwoFactorState::new(),
+            hub: Arc::new(Hub::new(&Settings::default())),
             initialized: false,
             started: false,
             stopped: false,
@@ -140,9 +145,19 @@ impl Module {
             }
             ("PUT", p) if p.starts_with("/credentials/") => self.put_credential(request),
             ("DELETE", p) if p.starts_with("/credentials/") => self.delete_credential(request),
-            ("GET", p) if p.starts_with("/sessions") => Ok(not_implemented()),
-            ("PUT", p) if p.starts_with("/sessions") => Ok(not_implemented()),
-            ("DELETE", p) if p.starts_with("/sessions") => Ok(not_implemented()),
+            ("GET", "/sessions") => Ok(self.list_sessions()),
+            ("GET", p) if p.starts_with("/sessions/") && p.ends_with("/stats") => {
+                Ok(self.session_stats(request))
+            }
+            ("PUT", p) if p.starts_with("/sessions/") && p.ends_with("/remark") => {
+                self.remark_session(request)
+            }
+            ("GET", p) if p.starts_with("/sessions/") && p.split('/').count() == 3 => {
+                Ok(self.session_detail(request))
+            }
+            ("DELETE", p) if p.starts_with("/sessions/") && p.split('/').count() == 3 => {
+                Ok(self.end_session(request))
+            }
             ("GET", p) if p.starts_with("/sftp/") => Ok(not_implemented()),
             ("POST", p) if p.starts_with("/sftp/") => Ok(not_implemented()),
             ("DELETE", p) if p.starts_with("/sftp/") => Ok(not_implemented()),
@@ -153,7 +168,61 @@ impl Module {
 
     fn settings_view(&self) -> Response {
         let state = Self::lock(&self.state);
-        json_response(to_value(&state.config.settings))
+        json_response(json!({
+            "settings": to_value(&state.config.settings),
+            "activeSessions": state.hub.active_count(),
+        }))
+    }
+
+    fn list_sessions(&self) -> Response {
+        let state = Self::lock(&self.state);
+        json_response(Value::Array(state.hub.list()))
+    }
+
+    fn session_detail(&self, request: &HttpRequest) -> Response {
+        let id = request.param("id").unwrap_or_default();
+        let state = Self::lock(&self.state);
+        state
+            .hub
+            .detail(id)
+            .map(json_response)
+            .unwrap_or_else(|| json_error(404, "会话不存在"))
+    }
+
+    fn session_stats(&self, request: &HttpRequest) -> Response {
+        let id = request.param("id").unwrap_or_default();
+        let state = Self::lock(&self.state);
+        state
+            .hub
+            .stats(id)
+            .map(json_response)
+            .unwrap_or_else(|| json_error(404, "会话不存在"))
+    }
+
+    fn remark_session(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default().to_string();
+        let value = parse_body::<Value>(request)?;
+        let remark = value
+            .get("remark")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let state = Self::lock(&self.state);
+        state
+            .hub
+            .set_remark(&id, remark)
+            .map(json_response)
+            .ok_or_else(|| json_error(404, "会话不存在"))
+    }
+
+    fn end_session(&self, request: &HttpRequest) -> Response {
+        let id = request.param("id").unwrap_or_default();
+        let state = Self::lock(&self.state);
+        if state.hub.end(id, "会话已手动结束") {
+            json_response(json!({"ok": true}))
+        } else {
+            json_error(404, "会话不存在")
+        }
     }
 
     fn put_settings(&self, request: &HttpRequest) -> Result<Response, Response> {
@@ -164,6 +233,7 @@ impl Module {
             require_access(&mut state, request)?;
         }
         state.config.settings = settings;
+        state.hub.update_policy(&state.config.settings);
         Self::persist(&mut state)?;
         Ok(json_response(to_value(&state.config.settings)))
     }
@@ -712,6 +782,7 @@ impl ModuleTrait for Module {
         let mut state = Self::lock(&self.state);
         state.store = Some(store);
         state.config = config;
+        state.hub.update_policy(&state.config.settings);
         state.initialized = true;
         Ok(())
     }
@@ -720,6 +791,9 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Err(ModuleError("runtime cancelled".into()));
         }
+        let state = Self::lock(&self.state);
+        state.hub.start_janitor();
+        drop(state);
         let mut state = Self::lock(&self.state);
         state.started = true;
         state.stopped = false;
@@ -728,6 +802,8 @@ impl ModuleTrait for Module {
 
     fn stop(&mut self) -> Result<(), ModuleError> {
         let mut state = Self::lock(&self.state);
+        state.hub.stop_janitor();
+        state.hub.close_all();
         state.started = false;
         state.stopped = true;
         Ok(())
@@ -739,6 +815,58 @@ impl ModuleTrait for Module {
 
     fn handle(&self, request: &HttpRequest) -> Option<Response> {
         Some(self.handle(request))
+    }
+
+    fn websocket(&self, request: &HttpRequest) -> Option<Arc<dyn WebSocketConnection>> {
+        let path = request.path.strip_prefix("/api/webterminal")?;
+        let (cols, rows) = parse_query_size(&request.query);
+        let mut state = Self::lock(&self.state);
+        require_access(&mut state, request).ok()?;
+        let hub = Arc::clone(&state.hub);
+        if path.starts_with("/connections/") && path.ends_with("/ws") {
+            let key = request.param("key").unwrap_or_default();
+            let connection = state
+                .config
+                .connections
+                .iter()
+                .find(|item| item.key == key)
+                .cloned();
+            let allow_local_shell = state.config.settings.allow_local_shell;
+            drop(state);
+            let connection = connection?;
+            if connection.typ == TYPE_LOCAL && !allow_local_shell {
+                return Some(rejected("本机 Shell 未开启", 1008, "local shell disabled"));
+            }
+            if connection.typ != TYPE_LOCAL {
+                return Some(rejected(
+                    format!("{} 终端执行器尚未实现", connection.typ),
+                    1000,
+                    "",
+                ));
+            }
+            return hub
+                .open(OpenOptions {
+                    connection,
+                    cols,
+                    rows,
+                    notice: local_shell_notice(),
+                })
+                .ok();
+        }
+        if path.starts_with("/sessions/") && path.ends_with("/ws") {
+            let id = request.param("id").unwrap_or_default();
+            drop(state);
+            return hub.attach_id(id, cols, rows).ok();
+        }
+        None
+    }
+}
+
+fn local_shell_notice() -> Option<String> {
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        Some("当前运行环境为容器，部分系统命令可能不可用".to_string())
+    } else {
+        None
     }
 }
 
@@ -970,10 +1098,74 @@ mod tests {
         assert_eq!(json_body(&response)["maxSessions"], 7);
 
         let response = module.handle(&HttpRequest::new("GET", "/api/webterminal/settings"));
-        assert_eq!(json_body(&response)["maxSessions"], 7);
+        assert_eq!(json_body(&response)["settings"]["maxSessions"], 7);
+        assert_eq!(json_body(&response)["activeSessions"], 0);
         let saved = fs::read_to_string(dir.join("webterminal.json")).expect("config");
         assert!(saved.contains("\"maxSessions\": 7"));
         assert!(saved.contains("\"bufferSize\": 16384"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_routes_report_empty_hub() {
+        let dir = temp_dir("sessions");
+        let module = module(&dir);
+        let list = module.handle(&HttpRequest::new("GET", "/api/webterminal/sessions"));
+        assert_eq!(json_body(&list).as_array().map(Vec::len), Some(0));
+
+        let mut request = HttpRequest::new("GET", "/api/webterminal/sessions/{id}/stats");
+        request
+            .params
+            .push(("id".to_string(), "missing".to_string()));
+        assert_eq!(module.handle(&request).status, 404);
+
+        let mut request = HttpRequest::new("DELETE", "/api/webterminal/sessions/{id}");
+        request
+            .params
+            .push(("id".to_string(), "missing".to_string()));
+        assert_eq!(module.handle(&request).status, 404);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn websocket_gate_closes_local_shell_when_disabled() {
+        struct NoopSink;
+        impl gately_module::WebSocketSink for NoopSink {
+            fn send(&self, _frame: gately_module::WebSocketFrame) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = temp_dir("ws-gate");
+        let module = module(&dir);
+        let mut agreement = HttpRequest::new("POST", "/api/webterminal/security/agreement");
+        agreement.body = br#"{"agreementAccepted":true}"#.to_vec();
+        assert_eq!(module.handle(&agreement).status, 200);
+
+        let mut create = HttpRequest::new("POST", "/api/webterminal/connections");
+        create.body = br#"{"name":"local","type":"local"}"#.to_vec();
+        let response = module.handle(&create);
+        let key = json_body(&response)["key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+
+        let mut ws = HttpRequest::new("GET", "/api/webterminal/connections/{key}/ws");
+        ws.params.push(("key".to_string(), key));
+        let connection = module.websocket(&ws).expect("websocket connection");
+        let frames = connection.start(Arc::new(NoopSink));
+        assert!(frames.iter().any(|frame| match frame {
+            gately_module::WebSocketFrame::Text(text) =>
+                String::from_utf8_lossy(text).contains("本机 Shell 未开启"),
+            _ => false,
+        }));
+        assert!(frames.iter().any(|frame| matches!(
+            frame,
+            gately_module::WebSocketFrame::Close { code: 1008, .. }
+        )));
         let _ = fs::remove_dir_all(&dir);
     }
 

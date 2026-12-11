@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as FmtWrite};
 use std::time::{Duration, SystemTime};
 
+mod executor;
 mod runtime;
+mod session;
 pub use runtime::Module;
 
 pub const ID: &str = "webterminal";

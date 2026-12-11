@@ -15,7 +15,10 @@ use gately_core::{
     crypto::{base64url_encode, sha256},
     normalize_safe_path, GitHubTokenProvider, Settings,
 };
-use gately_http::{is_websocket_upgrade, match_path, websocket_response, Handler};
+use gately_http::{
+    is_websocket_upgrade, match_path, one_shot_websocket, websocket_response, Handler,
+    WebSocketConnection, WEBSOCKET_HEADER,
+};
 use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
 use gately_module::{Env, Identity, Module, Request, Response, Runtime};
@@ -148,6 +151,7 @@ impl ChallengeStore {
 }
 
 type RestartHook = Arc<dyn Fn() + Send + Sync>;
+type ResolvedRoute<'a> = (&'a ModuleEntry, String, Vec<(String, String)>);
 
 /// 传给 HTTP 服务器的线程安全句柄；认证与业务处理都在这里完成。
 pub struct AppHandler {
@@ -1582,6 +1586,20 @@ impl Handler for AppHandler {
             .unwrap_or_else(|error| error.into_inner())
             .handle_request(&request)
     }
+
+    fn websocket(&self, request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
+        let request = self.authenticate(request).ok()?;
+        if let Some(response) = self.handle_admin(&request) {
+            let confirm = response.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(WEBSOCKET_HEADER) && value == "confirm"
+            });
+            return confirm.then(|| one_shot_websocket(response.body));
+        }
+        self.app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .websocket(&request)
+    }
 }
 
 pub struct Options {
@@ -2091,31 +2109,19 @@ impl App {
         })
     }
 
-    /// 按模块前缀分发请求：未编译模块 404，已禁用模块 403，已路由但未实现 501。
-    pub fn handle_request(&self, request: &Request) -> Response {
-        let Some(path) = self.strip_safe_path(&request.path) else {
-            return Response::not_found();
-        };
-        if request.method.eq_ignore_ascii_case("GET") && path == "/" {
-            return Response::text(200, "Gately Rust");
-        }
-        let Some(rest) = path.strip_prefix("/api/") else {
-            return Response::not_found();
-        };
+    fn resolve_route<'a>(&'a self, request: &Request) -> Option<ResolvedRoute<'a>> {
+        let path = self.strip_safe_path(&request.path)?;
+        let rest = path.strip_prefix("/api/")?;
         let id = rest.split('/').next().unwrap_or("");
         if id.is_empty() {
-            return Response::not_found();
+            return None;
         }
         match self.route_status(id) {
-            RouteStatus::Absent => return Response::not_found(),
-            RouteStatus::Disabled => return Response::forbidden(),
             RouteStatus::Ok => {}
+            _ => return None,
         }
-
-        let Some(entry) = self.entries.iter().find(|entry| entry.id == id) else {
-            return Response::not_found();
-        };
-        let mut params = None;
+        let entry = self.entries.iter().find(|entry| entry.id == id)?;
+        let mut matched = None;
         for route in entry.module.routes() {
             if !route.method.eq_ignore_ascii_case(&request.method) {
                 continue;
@@ -2128,21 +2134,53 @@ impl App {
                 format!("/api/{id}/{}", route.path)
             };
             if let Some(found) = match_path(&pattern, path) {
-                params = Some(found);
+                matched = Some(found);
                 break;
             }
         }
-        let Some(params) = params else {
+        matched.map(|params| (entry, path.to_owned(), params))
+    }
+
+    /// 按模块前缀分发请求：未编译模块 404，已禁用模块 403，已路由但未实现 501。
+    pub fn handle_request(&self, request: &Request) -> Response {
+        let Some(path) = self.strip_safe_path(&request.path) else {
             return Response::not_found();
         };
-
+        if request.method.eq_ignore_ascii_case("GET") && path == "/" {
+            return Response::text(200, "Gately Rust");
+        }
+        if !path.starts_with("/api/") {
+            return Response::not_found();
+        }
+        let id = path
+            .trim_start_matches("/api/")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        match self.route_status(id) {
+            RouteStatus::Absent => return Response::not_found(),
+            RouteStatus::Disabled => return Response::forbidden(),
+            RouteStatus::Ok => {}
+        }
+        let Some((entry, path, params)) = self.resolve_route(request) else {
+            return Response::not_found();
+        };
         let mut routed = request.clone();
-        routed.path = path.to_owned();
+        routed.path = path;
         routed.params = params;
         entry
             .module
             .handle(&routed)
             .unwrap_or_else(|| Response::text(501, "501 Not Implemented"))
+    }
+
+    /// 把 WebSocket 升级请求交给声明了长连接处理的模块。
+    pub fn websocket(&self, request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
+        let (entry, path, params) = self.resolve_route(request)?;
+        let mut routed = request.clone();
+        routed.path = path;
+        routed.params = params;
+        entry.module.websocket(&routed)
     }
 
     fn strip_safe_path<'a>(&self, path: &'a str) -> Option<&'a str> {

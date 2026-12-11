@@ -5,6 +5,7 @@
 
 use gately_logbuf::LogBuffer;
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -184,6 +185,36 @@ impl fmt::Display for ModuleError {
 
 impl std::error::Error for ModuleError {}
 
+/// 服务端发往浏览器的 WebSocket 帧；文本帧用于 JSON 控制消息，二进制帧用于终端输出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketFrame {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close { code: u16, reason: String },
+}
+
+/// 浏览器发来的数据帧；控制帧由传输层直接处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebSocketMessage {
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+}
+
+/// 长连接写入口；由传输层实现，模块可在后台线程异步推送帧。
+pub trait WebSocketSink: Send + Sync {
+    fn send(&self, frame: WebSocketFrame) -> io::Result<()>;
+    fn is_closed(&self) -> bool;
+}
+
+/// 模块接管的长连接；`start` 返回的帧在握手完成后立即写出。
+pub trait WebSocketConnection: Send + Sync {
+    fn start(&self, sink: Arc<dyn WebSocketSink>) -> Vec<WebSocketFrame>;
+    fn on_message(&self, message: WebSocketMessage) -> Vec<WebSocketFrame>;
+    fn on_close(&self) -> Vec<WebSocketFrame>;
+}
+
 /// Go 版 `module.Module` 的 Rust 等价契约。
 pub trait Module: Send + Sync {
     fn id(&self) -> &'static str;
@@ -197,6 +228,11 @@ pub trait Module: Send + Sync {
 
     /// 处理一条已通过路由匹配与状态检查的请求；未实现时返回 `None`。
     fn handle(&self, _request: &Request) -> Option<Response> {
+        None
+    }
+
+    /// 接管 WebSocket 升级请求；未实现时返回 `None`，由传输层按普通响应处理。
+    fn websocket(&self, _request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
         None
     }
 }
