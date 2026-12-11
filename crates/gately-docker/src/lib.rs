@@ -12,6 +12,9 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
+mod client;
+pub use client::Client;
+
 mod runtime;
 pub use runtime::Module;
 

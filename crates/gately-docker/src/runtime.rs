@@ -1,6 +1,6 @@
-//! docker 的配置持久化、settings/secrets 与任务管理。
+//! docker 的配置持久化、settings/secrets、任务管理与 Engine 只读接口。
 //!
-//! Docker Engine 客户端、容器/镜像/资源接口与 exec/SFTP 仍在后续执行器阶段实现。
+//! 容器写操作、镜像拉取、Compose、exec/SFTP 与自身升级仍在后续执行器阶段实现。
 
 use crate::*;
 use gately_config::Store;
@@ -18,6 +18,7 @@ struct State {
     settings: Settings,
     tasks: BTreeMap<String, Task>,
     sequence: u64,
+    client: Option<Client>,
     initialized: bool,
     started: bool,
     stopped: bool,
@@ -84,6 +85,31 @@ impl Module {
             ("POST", p) if p.starts_with("/tasks/") && p.ends_with("/cancel") => {
                 self.cancel_task(request)
             }
+            ("GET", "/containers") => self.daemon_json("/containers/json?all=1"),
+            ("GET", "/images") => self.daemon_json("/images/json"),
+            ("GET", "/networks") => self.daemon_json("/networks"),
+            ("GET", "/volumes") => self.daemon_json("/volumes"),
+            ("GET", "/info") => self.daemon_json("/info"),
+            ("GET", "/disk-usage") => self.daemon_json("/system/df"),
+            ("POST", "/prune") => self.daemon_json_post("/containers/prune"),
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/logs") => {
+                self.daemon_logs(request)
+            }
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/stats") => self
+                .daemon_json(&format!(
+                    "/containers/{}/stats?stream=false",
+                    request.param("id").unwrap_or_default()
+                )),
+            ("GET", p) if p.starts_with("/containers/") && p.ends_with("/processes") => self
+                .daemon_json(&format!(
+                    "/containers/{}/top?ps_args=aux",
+                    request.param("id").unwrap_or_default()
+                )),
+            ("GET", p) if p.starts_with("/containers/") && p.split('/').count() == 3 => self
+                .daemon_json(&format!(
+                    "/containers/{}/json",
+                    request.param("id").unwrap_or_default()
+                )),
             _ => Ok(not_implemented()),
         };
         result.unwrap_or_else(|response| response)
@@ -151,6 +177,49 @@ impl Module {
         state.tasks.retain(|_, task| task.status == TASK_RUNNING);
         json_response(json!({"ok": true}))
     }
+
+    fn daemon_json(&self, path: &str) -> Result<Response, Response> {
+        let mut state = Self::lock(&self.state);
+        let client = daemon(&mut state)?;
+        let value = client
+            .get_json(path)
+            .map_err(|error| json_error(502, &error.0))?;
+        Ok(json_response(value))
+    }
+
+    fn daemon_json_post(&self, path: &str) -> Result<Response, Response> {
+        let mut state = Self::lock(&self.state);
+        let client = daemon(&mut state)?;
+        let body = client
+            .request("POST", path, Some(b"{}"))
+            .map_err(|error| json_error(502, &error.0))?;
+        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        Ok(json_response(value))
+    }
+
+    fn daemon_logs(&self, request: &HttpRequest) -> Result<Response, Response> {
+        let id = request.param("id").unwrap_or_default();
+        let path = format!("/containers/{id}/logs?stdout=1&stderr=1&tail=100");
+        let mut state = Self::lock(&self.state);
+        let client = daemon(&mut state)?;
+        let body = client
+            .get_bytes(&path)
+            .map_err(|error| json_error(502, &error.0))?;
+        Ok(Response::text(200, demux(&body)))
+    }
+}
+
+fn daemon(state: &mut State) -> Result<&Client, Response> {
+    let host =
+        normalize_docker_host(&state.settings.host).map_err(|error| json_error(400, &error.0))?;
+    let needs_new = match state.client.as_ref() {
+        Some(client) => client.host() != host.as_str(),
+        None => true,
+    };
+    if needs_new {
+        state.client = Some(Client::new(&host).map_err(|error| json_error(400, &error.0))?);
+    }
+    Ok(state.client.as_ref().expect("client initialized"))
 }
 
 fn state_settings(state: &Arc<Mutex<State>>) -> Result<Settings, Response> {
@@ -339,7 +408,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
+    use std::thread;
 
     fn temp_dir(name: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -448,6 +520,61 @@ mod tests {
         );
         let list = module.handle(&HttpRequest::new("GET", "/api/docker/tasks"));
         assert_eq!(json_body(&list).as_array().map(Vec::len), Some(0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn http_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn engine_read_endpoints_negotiate_version_and_decode_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).is_err() {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&raw);
+                let body = if request.contains("/version ") {
+                    r#"{"ApiVersion":"1.43","MinAPIVersion":"1.24"}"#
+                } else {
+                    r#"[{"Id":"c1","Names":["/demo"]}]"#
+                };
+                let _ = stream.write_all(http_response(body).as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = temp_dir("engine");
+        let module = module(&dir);
+        let mut settings = HttpRequest::new("PUT", "/api/docker/settings");
+        settings.body = format!(r#"{{"host":"tcp://{addr}"}}"#).into_bytes();
+        assert_eq!(module.handle(&settings).status, 200);
+
+        let response = module.handle(&HttpRequest::new("GET", "/api/docker/containers"));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)[0]["Id"], "c1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unimplemented_container_subroutes_are_not_proxied() {
+        let dir = temp_dir("subroute");
+        let module = module(&dir);
+        let mut request = HttpRequest::new("GET", "/api/docker/containers/c1/secrets");
+        request.params.push(("id".to_string(), "c1".to_string()));
+        assert_eq!(module.handle(&request).status, 501);
         let _ = fs::remove_dir_all(&dir);
     }
 }
