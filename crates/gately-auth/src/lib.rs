@@ -71,6 +71,300 @@ use gately_core::crypto::{
     base64url_decode, base64url_encode, constant_time_eq, hmac_sha256, sha256,
 };
 
+pub const WEAK_TOO_SHORT: &str = "tooShort";
+pub const WEAK_TOO_LONG: &str = "tooLong";
+pub const WEAK_COMMON: &str = "common";
+pub const WEAK_USERNAME: &str = "username";
+pub const WEAK_PRODUCT: &str = "product";
+pub const WEAK_SEQUENCE: &str = "sequence";
+pub const WEAK_REPEAT: &str = "repeat";
+pub const WEAK_SIMPLE: &str = "simple";
+pub const WEAK_CONTROL: &str = "control";
+
+const MIN_PASSWORD_LEN: usize = 10;
+const MAX_PASSWORD_LEN: usize = 72;
+const KEYBOARD_ROWS: [&str; 5] = [
+    "qwertyuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+    "1234567890",
+    "!@#$%^&*()",
+];
+const COMMON_WORDS: [&str; 37] = [
+    "password",
+    "passwd",
+    "admin",
+    "administrator",
+    "qwerty",
+    "qwertyuiop",
+    "letmein",
+    "welcome",
+    "iloveyou",
+    "monkey",
+    "dragon",
+    "master",
+    "sunshine",
+    "princess",
+    "football",
+    "baseball",
+    "superman",
+    "trustno",
+    "shadow",
+    "michael",
+    "jennifer",
+    "secret",
+    "changeme",
+    "woaini",
+    "wodemima",
+    "zhongguo",
+    "synology",
+    "openwrt",
+    "docker",
+    "linux",
+    "ubuntu",
+    "server",
+    "router",
+    "computer",
+    "internet",
+    "freedom",
+    "hello123",
+];
+const COMMON_PASSWORD_LIST: &str = r#"
+password passw0rd passwd p@ssword p@ssw0rd pass1234 password1 password12 password123 password1234 password12345
+admin admin123 admin1234 admin12345 admin123456 administrator root root123 toor user guest test test123 test1234 testing
+qwerty qwerty123 qwerty1234 qwerty12345 qwertyuiop qwertyuiop123 qwerasdf qwer1234 qwer12345 qwe123456 qazwsx qazwsxedc qazwsx123
+1qaz2wsx 1qaz2wsx3edc 1q2w3e4r 1q2w3e4r5t 1q2w3e 1q2w3e4r5t6y zaq12wsx zaq1xsw2 q1w2e3r4 q1w2e3r4t5 asdf1234 asdfghjkl asdfgh asdf123 asdfasdf
+zxcvbnm zxcv1234 zxcvbnm123 abcd1234 abcd123456 abcdefg abcdefgh abc123 abc12345 abc123456 abcabc123 a123456 a1234567 a12345678 a123456789 aa123456 aaa111 aa123456789
+letmein welcome welcome1 welcome123 iloveyou iloveyou123 love1234 monkey dragon master sunshine princess football baseball superman trustno1 shadow michael jennifer
+login login123 secret secret123 default changeme changeit changeme123 temp temp123 demo demo123 1234 12345 123456 1234567 12345678 123456789 1234567890 12345678910
+0987654321 987654321 9876543210 11111111 111111111 1111111111 00000000 000000000 0000000000 88888888 888888888 66666666 666666666 123123 123123123 123321 123321123 112233 112233445566
+147258369 147258 159357 159753 1357924680 13579 24680 123654 654321 6543210 12341234 1234abcd 123abc 123abc123 12345qwert 12345abc 1234qwer 1234qwerty
+5201314 520520 5201314520 1314520 13145200 woaini woaini1314 woaini520 woaini123 woainima woainima123 aini1314 iloveyou1314 wodemima wodemima123 mima123 mima1234 mima123456
+wangwang nihao nihao123 nihao1234 zhongguo zhongguo123 china china123 china1234 beijing shanghai guangzhou shenzhen
+qq123456 qq1234567 qq12345678 qq123456789 qqqqqq qqqqqqqq q123456 q1234567 q12345678 wechat weixin weixin123 taobao taobao123 baidu baidu123
+000000 0000 111111 222222 333333 444444 555555 666666 777777 888888 999999 121212 131313 123456a 123456q 123456aa 123456abc a123123 a1b2c3 a1b2c3d4 a1b2c3d4e5
+football1 baseball1 superman1 batman batman123 starwars pokemon pokemon123 minecraft minecraft123 fuckyou fuckyou123 whatever whatever1 freedom hello hello123 hello1234
+internet internet123 computer computer123 server server123 server1234 router router123 openwrt openwrt123 synology synology123 docker docker123 linux linux123 ubuntu ubuntu123 debian debian123
+nas nas123 fnos fnos123 feiniu feiniu123 unraid unraid123 truenas truenas123 proxmox proxmox123 pve123 homelab homelab123 mikrotik mikrotik123 ikuai ikuai123 lucky lucky123 lucky666 luckyadmin
+google google123 apple apple123 microsoft microsoft123 amazon amazon123 github github123 gitlab gitlab123
+january february march april june july august september october november december summer winter spring autumn
+2020 2021 2022 2023 2024 2025 2026 2027 20202020 20212021 20222022 20232023 20242024 20252025 20262026
+"#;
+
+fn weak_password(code: &'static str, message: &str) -> AuthError {
+    AuthError::WeakPassword {
+        code,
+        message: message.to_owned(),
+    }
+}
+
+/// 与 Go `CheckPasswordStrength` 一致：通过返回 `Ok(())`，否则返回带原因码的 `AuthError`。
+pub fn check_password_strength(username: &str, password: &str) -> Result<(), AuthError> {
+    if password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(weak_password(WEAK_CONTROL, "密码不能包含换行或控制字符"));
+    }
+    let runes: Vec<char> = password.chars().collect();
+    if runes.len() < MIN_PASSWORD_LEN {
+        return Err(weak_password(WEAK_TOO_SHORT, "密码至少 10 位"));
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(weak_password(WEAK_TOO_LONG, "密码最长 72 字节"));
+    }
+    let lower = password.to_lowercase();
+    if lower.contains("gately") {
+        return Err(weak_password(
+            WEAK_PRODUCT,
+            "密码不能包含 gately 等产品名称",
+        ));
+    }
+    let user: String = username.trim().to_lowercase();
+    if user.len() >= 3 && lower.contains(&user) {
+        return Err(weak_password(WEAK_USERNAME, "密码不能包含用户名"));
+    }
+    if is_common_password(&lower) {
+        return Err(weak_password(
+            WEAK_COMMON,
+            "这是常见的弱口令，请换一个更难猜的密码",
+        ));
+    }
+    if distinct_runes(&runes) < 5 {
+        return Err(weak_password(WEAK_REPEAT, "密码中重复的字符太多"));
+    }
+    if is_repeated_pattern(&runes) {
+        return Err(weak_password(
+            WEAK_REPEAT,
+            "密码由重复的片段组成，请换一个更难猜的密码",
+        ));
+    }
+    if sequential_ratio(&runes) >= 0.7 {
+        return Err(weak_password(
+            WEAK_SEQUENCE,
+            "密码是连续的字符（如 123456、abcdef、qwerty），请换一个更难猜的密码",
+        ));
+    }
+    if runes.len() < 16 && char_classes(&runes) < 2 {
+        return Err(weak_password(
+            WEAK_SIMPLE,
+            "密码只含一种字符，请混合字母、数字或符号，或使用 16 位以上的口令短语",
+        ));
+    }
+    Ok(())
+}
+
+fn distinct_runes(runes: &[char]) -> usize {
+    runes
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn char_classes(runes: &[char]) -> usize {
+    let lower = runes.iter().any(|c| c.is_lowercase());
+    let upper = runes.iter().any(|c| c.is_uppercase());
+    let digit = runes.iter().any(|c| c.is_numeric());
+    let other = runes
+        .iter()
+        .any(|c| !c.is_lowercase() && !c.is_uppercase() && !c.is_numeric());
+    [lower, upper, digit, other]
+        .iter()
+        .filter(|&&present| present)
+        .count()
+}
+
+fn is_repeated_pattern(runes: &[char]) -> bool {
+    let n = runes.len();
+    for size in 1..=n / 2 {
+        if !n.is_multiple_of(size) {
+            continue;
+        }
+        if (size..n).all(|i| runes[i] == runes[i - size]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ascii_alnum(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit()
+}
+
+fn mark_runs<F>(low: &[char], covered: &mut [bool], step: F)
+where
+    F: Fn(char, char) -> bool,
+{
+    let mut start = 0;
+    for i in 1..=low.len() {
+        if i < low.len() && step(low[i - 1], low[i]) {
+            continue;
+        }
+        if i - start >= 3 {
+            for item in covered.iter_mut().take(i).skip(start) {
+                *item = true;
+            }
+        }
+        start = i;
+    }
+}
+
+fn sequential_ratio(runes: &[char]) -> f64 {
+    if runes.len() < 2 {
+        return 0.0;
+    }
+    let low: Vec<char> = runes.iter().flat_map(|c| c.to_lowercase()).collect();
+    let mut covered = vec![false; low.len()];
+    mark_runs(&low, &mut covered, |a, b| {
+        b as i32 - a as i32 == 1 && is_ascii_alnum(a) && is_ascii_alnum(b)
+    });
+    mark_runs(&low, &mut covered, |a, b| {
+        a as i32 - b as i32 == 1 && is_ascii_alnum(a) && is_ascii_alnum(b)
+    });
+    for row in KEYBOARD_ROWS {
+        let mut pos = HashMap::new();
+        for (index, c) in row.chars().enumerate() {
+            pos.insert(c, index as i32);
+        }
+        for dir in [1, -1] {
+            let mut start = 0;
+            for i in 1..=low.len() {
+                let adjacent = if i < low.len() {
+                    match (pos.get(&low[i - 1]), pos.get(&low[i])) {
+                        (Some(a), Some(b)) => *b - *a == dir,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if adjacent {
+                    continue;
+                }
+                if i - start >= 3 && pos.contains_key(&low[start]) {
+                    for item in covered.iter_mut().take(i).skip(start) {
+                        *item = true;
+                    }
+                }
+                start = i;
+            }
+        }
+    }
+    covered.iter().filter(|&&marked| marked).count() as f64 / low.len() as f64
+}
+
+fn leet_char(c: char) -> char {
+    match c {
+        '0' => 'o',
+        '1' => 'l',
+        '3' => 'e',
+        '4' => 'a',
+        '5' => 's',
+        '7' => 't',
+        '8' => 'b',
+        '@' => 'a',
+        '$' => 's',
+        '!' => 'i',
+        '|' => 'l',
+        '+' => 't',
+        other => other,
+    }
+}
+
+fn trivial_rest(text: &str) -> bool {
+    text.len() <= 8 && !text.chars().any(|c| c.is_alphabetic())
+}
+
+fn is_common_password(lower: &str) -> bool {
+    let common: HashSet<&str> = COMMON_PASSWORD_LIST.split_whitespace().collect();
+    if common.contains(lower) {
+        return true;
+    }
+    let core = lower.trim_matches(|c: char| !c.is_alphabetic());
+    if core.chars().count() >= 4 && common.contains(core) {
+        return true;
+    }
+    let leeted: String = lower.chars().map(leet_char).collect();
+    if common.contains(leeted.as_str()) {
+        return true;
+    }
+    let leeted_core = leeted.trim_matches(|c: char| !c.is_alphabetic());
+    if leeted_core.chars().count() >= 4 && common.contains(leeted_core) {
+        return true;
+    }
+    for text in [lower, leeted.as_str()] {
+        for word in COMMON_WORDS.iter().copied().filter(|word| !word.is_empty()) {
+            if text.len() <= word.len() {
+                continue;
+            }
+            if text.starts_with(word) && trivial_rest(&lower[word.len()..]) {
+                return true;
+            }
+            if text.ends_with(word) && trivial_rest(&lower[..lower.len() - word.len()]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub const COOKIE_NAME: &str = "gately_token";
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_READONLY: &str = "readonly";
@@ -432,6 +726,507 @@ fn push_json_string(out: &mut String, value: &str) {
         }
     }
     out.push('"');
+}
+
+// ---- 账号持久化与会话 Manager ----
+
+use gately_config::{ConfigError, Store};
+use serde::{Deserialize, Serialize};
+
+pub const ACCOUNT_STORE_NAME: &str = "account";
+pub const MAX_REVOKED: usize = 1024;
+pub const MAX_USERS: usize = 20;
+const DEFAULT_TOKEN_TTL_HOURS: i64 = 72;
+const DEFAULT_BCRYPT_COST: u32 = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    InvalidCredentials,
+    Locked,
+    Busy,
+    InvalidInput(String),
+    WeakPassword { code: &'static str, message: String },
+    Config(String),
+}
+
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("用户名或密码错误"),
+            Self::Locked => f.write_str("登录失败次数过多，请稍后再试"),
+            Self::Busy => f.write_str("来自陌生地址的登录暂时受限"),
+            Self::InvalidInput(text)
+            | Self::WeakPassword { message: text, .. }
+            | Self::Config(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+impl From<ConfigError> for AuthError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error.0)
+    }
+}
+
+impl From<LoginError> for AuthError {
+    fn from(error: LoginError) -> Self {
+        match error {
+            LoginError::InvalidCredentials => Self::InvalidCredentials,
+            LoginError::Locked => Self::Locked,
+            LoginError::Busy => Self::Busy,
+            LoginError::TotpRequired => Self::InvalidInput("请输入两步验证码".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub username: String,
+    #[serde(rename = "passwordHash")]
+    pub password_hash: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedToken {
+    pub id: String,
+    #[serde(rename = "e")]
+    pub expires: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserView {
+    pub username: String,
+    pub role: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Account {
+    pub username: String,
+    #[serde(rename = "passwordHash")]
+    pub password_hash: String,
+    pub session_secret: String,
+    #[serde(rename = "tokenTTLHours")]
+    pub token_ttl_hours: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub totp_secret: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<User>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passkeys: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub onboarding_pending: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub using_default_password: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub weak_password: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub password_login_off: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub session_epoch: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked: Vec<RevokedToken>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub token: String,
+    pub expires: i64,
+}
+
+type AuthNowFn = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
+type AuthRngFn = std::sync::Arc<dyn Fn(usize) -> Vec<u8> + Send + Sync>;
+
+/// Go `auth.Manager` 的账号/会话部分；TOTP 与 Passkey 运行时留待后续切片。
+pub struct AccountManager {
+    store: Store,
+    account: Account,
+    revoked: HashSet<String>,
+    now: AuthNowFn,
+    rng: AuthRngFn,
+    password_cost: u32,
+    guard: LoginGuard,
+}
+
+impl AccountManager {
+    pub fn open(store: Store) -> Result<Self, AuthError> {
+        Self::open_with(store, default_unix_time, secure_random)
+    }
+
+    pub fn open_with(
+        store: Store,
+        now: impl Fn() -> i64 + Send + Sync + 'static,
+        rng: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Self, AuthError> {
+        let bytes = store.load_or_empty(ACCOUNT_STORE_NAME)?;
+        let account: Account =
+            serde_json::from_slice(&bytes).map_err(|error| AuthError::Config(error.to_string()))?;
+        let now: AuthNowFn = std::sync::Arc::new(now);
+        let rng: AuthRngFn = std::sync::Arc::new(rng);
+        let guard_clock = std::sync::Arc::clone(&now);
+        let mut manager = Self {
+            store,
+            revoked: HashSet::new(),
+            now,
+            rng,
+            password_cost: DEFAULT_BCRYPT_COST,
+            guard: LoginGuard::with_clock(move || guard_clock()),
+            account,
+        };
+        manager.rebuild_revoked();
+        Ok(manager)
+    }
+
+    pub fn set_password_cost(&mut self, cost: u32) {
+        self.password_cost = cost.clamp(4, 31);
+    }
+
+    pub fn guard_mut(&mut self) -> &mut LoginGuard {
+        &mut self.guard
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
+    }
+
+    pub fn username(&self) -> &str {
+        &self.account.username
+    }
+
+    pub fn entry_secret(&self) -> &str {
+        &self.account.session_secret
+    }
+
+    /// 首次启动时创建管理员；返回 `Some(DEFAULT_PASSWORD)` 表示使用了默认密码。
+    pub fn ensure_initialized(
+        &mut self,
+        bootstrap: Option<String>,
+    ) -> Result<Option<String>, AuthError> {
+        let mut changed = false;
+        if self.account.session_secret.is_empty() {
+            self.account.session_secret = self.random_string(32);
+            changed = true;
+        }
+        if self.account.token_ttl_hours <= 0 {
+            self.account.token_ttl_hours = DEFAULT_TOKEN_TTL_HOURS;
+            changed = true;
+        }
+        if self.account.username.is_empty() || self.account.password_hash.is_empty() {
+            let password = match bootstrap {
+                Some(value) if !value.is_empty() => value,
+                _ => DEFAULT_PASSWORD.to_owned(),
+            };
+            let used_default = password == DEFAULT_PASSWORD;
+            self.account.username = "admin".into();
+            self.account.password_hash = self.hash_password(&password)?;
+            self.account.onboarding_pending = true;
+            self.account.using_default_password = used_default;
+            self.account.weak_password = !used_default
+                && check_password_strength(&self.account.username, &password).is_err();
+            changed = true;
+            if used_default {
+                self.save()?;
+                return Ok(Some(DEFAULT_PASSWORD.to_owned()));
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(None)
+    }
+
+    pub fn login(
+        &mut self,
+        ip: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Session, AuthError> {
+        self.guard.reserve(ip)?;
+        let (hash, role, user_found) = self.credentials(username);
+        let password_ok = bcrypt::verify(password, &hash).unwrap_or(false);
+        if !user_found || !password_ok {
+            self.guard.release(ip, false);
+            return Err(AuthError::InvalidCredentials);
+        }
+        if role != ROLE_ADMIN {
+            // 附加账号登录不计成功，避免用只读登录穿插猜测管理员密码来清零失败计数。
+            self.guard.cancel(ip);
+            return Ok(self.issue(username, &role, &hash));
+        }
+
+        let weak = check_password_strength(&self.account.username, password).is_err();
+        if self.account.weak_password != weak {
+            self.account.weak_password = weak;
+            let _ = self.save();
+        }
+        self.guard.release(ip, true);
+        Ok(self.issue(
+            &self.account.username.clone(),
+            ROLE_ADMIN,
+            &self.account.password_hash.clone(),
+        ))
+    }
+
+    pub fn identify(&self, token: &str) -> Option<Identity> {
+        identify_token(token, &self.token_account(), (self.now)(), &self.revoked)
+    }
+
+    pub fn revoke(&mut self, token: &str) -> Result<(), AuthError> {
+        let identity = self.identify(token);
+        let Some(identity) = identity else {
+            return Ok(());
+        };
+        let (payload, signature) = token
+            .split_once('.')
+            .ok_or(AuthError::InvalidInput("invalid session token".into()))?;
+        let raw = base64url_decode(payload)
+            .ok_or_else(|| AuthError::InvalidInput("invalid session payload".into()))?;
+        let parsed = parse_payload(&raw)
+            .ok_or_else(|| AuthError::InvalidInput("invalid session payload".into()))?;
+        let now = (self.now)();
+        let mut kept: Vec<RevokedToken> = self
+            .account
+            .revoked
+            .iter()
+            .filter(|item| item.expires >= now)
+            .cloned()
+            .collect();
+        if identity.role == Role::Readonly && kept.len() >= MAX_REVOKED / 2 {
+            return Ok(());
+        }
+        if kept.len() >= MAX_REVOKED {
+            self.account.session_epoch += 1;
+            kept.clear();
+        } else {
+            kept.push(RevokedToken {
+                id: token_id(signature),
+                expires: parsed.expires,
+            });
+        }
+        self.account.revoked = kept;
+        self.save()?;
+        self.rebuild_revoked();
+        Ok(())
+    }
+
+    pub fn revoke_all(&mut self) -> Result<(), AuthError> {
+        self.account.session_epoch += 1;
+        self.account.revoked.clear();
+        self.save()?;
+        self.rebuild_revoked();
+        Ok(())
+    }
+
+    pub fn change_credentials(
+        &mut self,
+        old_password: &str,
+        new_username: &str,
+        new_password: &str,
+    ) -> Result<(), AuthError> {
+        let new_username = new_username.trim();
+        if new_username.is_empty() {
+            return Err(AuthError::InvalidInput("用户名不能为空".into()));
+        }
+        if new_password == DEFAULT_PASSWORD {
+            return Err(AuthError::InvalidInput("新密码不能使用默认密码".into()));
+        }
+        check_password_strength(new_username, new_password)?;
+        if !bcrypt::verify(old_password, &self.account.password_hash).unwrap_or(false) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        if new_password == old_password {
+            return Err(AuthError::InvalidInput("新密码不能与原密码相同".into()));
+        }
+        if self
+            .account
+            .users
+            .iter()
+            .any(|user| user.username == new_username)
+        {
+            return Err(AuthError::InvalidInput("用户名与附加账号重复".into()));
+        }
+        self.account.username = new_username.to_owned();
+        self.account.password_hash = self.hash_password(new_password)?;
+        self.account.session_secret = self.random_string(32);
+        self.account.using_default_password = false;
+        self.account.weak_password = false;
+        self.save()
+    }
+
+    pub fn set_token_ttl(&mut self, hours: i64) -> Result<(), AuthError> {
+        if !(1..=24 * 365).contains(&hours) {
+            return Err(AuthError::InvalidInput(
+                "会话有效期应在 1 小时到 365 天之间".into(),
+            ));
+        }
+        if self.account.token_ttl_hours == hours {
+            return Ok(());
+        }
+        self.account.token_ttl_hours = hours;
+        self.save()
+    }
+
+    pub fn users(&self) -> Vec<UserView> {
+        self.account
+            .users
+            .iter()
+            .map(|user| UserView {
+                username: user.username.clone(),
+                role: user.role.clone(),
+            })
+            .collect()
+    }
+
+    pub fn add_user(&mut self, username: &str, password: &str) -> Result<(), AuthError> {
+        let username = username.trim();
+        if username.is_empty() || username.len() > 64 || username.contains(['\r', '\n', '\t']) {
+            return Err(AuthError::InvalidInput("用户名无效".into()));
+        }
+        check_password_strength(username, password)?;
+        if username == self.account.username
+            || self
+                .account
+                .users
+                .iter()
+                .any(|user| user.username == username)
+        {
+            return Err(AuthError::InvalidInput("用户名已存在".into()));
+        }
+        if self.account.users.len() >= MAX_USERS {
+            return Err(AuthError::InvalidInput("附加账号数量已达上限".into()));
+        }
+        let password_hash = self.hash_password(password)?;
+        self.account.users.push(User {
+            username: username.to_owned(),
+            password_hash,
+            role: ROLE_READONLY.to_owned(),
+        });
+        self.save()
+    }
+
+    pub fn set_user_password(&mut self, username: &str, password: &str) -> Result<(), AuthError> {
+        check_password_strength(username, password)?;
+        let password_hash = self.hash_password(password)?;
+        let Some(user) = self
+            .account
+            .users
+            .iter_mut()
+            .find(|user| user.username == username)
+        else {
+            return Err(AuthError::InvalidInput("账号不存在".into()));
+        };
+        user.password_hash = password_hash;
+        self.save()
+    }
+
+    pub fn delete_user(&mut self, username: &str) -> Result<(), AuthError> {
+        let before = self.account.users.len();
+        self.account.users.retain(|user| user.username != username);
+        if self.account.users.len() == before {
+            return Err(AuthError::InvalidInput("账号不存在".into()));
+        }
+        self.save()
+    }
+
+    pub fn flush(&self) -> Result<(), AuthError> {
+        self.save()
+    }
+
+    fn credentials(&self, username: &str) -> (String, String, bool) {
+        let admin_hash = self.account.password_hash.clone();
+        if username == self.account.username && !self.account.password_login_off {
+            return (admin_hash, ROLE_ADMIN.to_owned(), true);
+        }
+        if let Some(user) = self
+            .account
+            .users
+            .iter()
+            .find(|user| user.username == username)
+        {
+            return (user.password_hash.clone(), user.role.clone(), true);
+        }
+        // 未知用户名仍用主账号哈希执行一次校验，避免通过耗时区分用户是否存在。
+        (admin_hash, ROLE_ADMIN.to_owned(), false)
+    }
+
+    fn issue(&self, username: &str, role: &str, hash: &str) -> Session {
+        let session_id = self.random_string(12);
+        let expires = (self.now)() + self.account.token_ttl_hours * 3600;
+        let token = sign_token(&SignInput {
+            username,
+            role,
+            password_hash: hash,
+            session_secret: &self.account.session_secret,
+            epoch: self.account.session_epoch,
+            expires_unix: expires,
+            session_id: &session_id,
+        });
+        Session { token, expires }
+    }
+
+    fn token_account(&self) -> TokenAccount {
+        TokenAccount {
+            username: self.account.username.clone(),
+            password_hash: self.account.password_hash.clone(),
+            session_secret: self.account.session_secret.clone(),
+            session_epoch: self.account.session_epoch,
+            users: self
+                .account
+                .users
+                .iter()
+                .map(|user| TokenUser {
+                    username: user.username.clone(),
+                    password_hash: user.password_hash.clone(),
+                    role: user.role.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn rebuild_revoked(&mut self) {
+        self.revoked = self
+            .account
+            .revoked
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+    }
+
+    fn hash_password(&self, password: &str) -> Result<String, AuthError> {
+        bcrypt::hash(password, self.password_cost)
+            .map_err(|error| AuthError::Config(error.to_string()))
+    }
+
+    fn random_string(&self, len: usize) -> String {
+        let bytes = (self.rng)(len);
+        let encoded = base64url_encode(&bytes);
+        encoded.chars().take(len).collect()
+    }
+
+    fn save(&self) -> Result<(), AuthError> {
+        let bytes = serde_json::to_vec_pretty(&self.account)
+            .map_err(|error| AuthError::Config(error.to_string()))?;
+        self.store
+            .save_raw(ACCOUNT_STORE_NAME, &bytes)
+            .map_err(AuthError::from)
+    }
+}
+
+fn secure_random(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    getrandom::getrandom(&mut bytes).expect("system random source unavailable");
+    bytes
 }
 
 // ---- 登录限流状态机 ----
@@ -1004,5 +1799,231 @@ mod login_guard_tests {
         fail(&mut guard, "1.2.3.4");
         fail(&mut guard, "1.2.3.4");
         assert_eq!(guard.reserve("1.2.3.4"), Err(LoginError::Locked));
+    }
+}
+
+#[cfg(test)]
+mod account_manager_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn clock_at(secs: i64) -> Arc<AtomicI64> {
+        Arc::new(AtomicI64::new(secs))
+    }
+
+    fn temp_store() -> Store {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Store::open(
+            std::env::temp_dir().join(format!("gately-auth-{}-{nanos}", std::process::id())),
+        )
+        .unwrap()
+    }
+
+    fn random_bytes(seed_start: u64) -> impl Fn(usize) -> Vec<u8> + Send + Sync + 'static {
+        let counter = Arc::new(AtomicU64::new(seed_start));
+        move |len| {
+            let seed = counter.fetch_add(1, Ordering::Relaxed);
+            (0..len)
+                .map(|index| {
+                    (seed.wrapping_shr((index % 8) as u32 * 8) ^ (index as u64 * 17)) as u8
+                })
+                .collect()
+        }
+    }
+
+    fn manager_at(store: Store, clock: Arc<AtomicI64>) -> AccountManager {
+        let now = Arc::clone(&clock);
+        let mut manager =
+            AccountManager::open_with(store, move || now.load(Ordering::Relaxed), random_bytes(31))
+                .unwrap();
+        manager.set_password_cost(4);
+        manager
+    }
+
+    #[test]
+    fn initializes_admin_with_default_password() {
+        let store = temp_store();
+        let mut manager = manager_at(store.clone(), clock_at(1000));
+        assert_eq!(
+            manager.ensure_initialized(None).unwrap(),
+            Some(DEFAULT_PASSWORD.to_owned())
+        );
+        assert_eq!(manager.username(), "admin");
+        assert_eq!(manager.account().token_ttl_hours, 72);
+        assert!(bcrypt::verify(DEFAULT_PASSWORD, &manager.account().password_hash).unwrap());
+
+        let saved = fs::read_to_string(store.path(ACCOUNT_STORE_NAME).unwrap()).unwrap();
+        assert!(saved.contains("\"passwordHash\""));
+        assert!(saved.contains("\"tokenTTLHours\": 72"));
+        assert!(!saved.contains(DEFAULT_PASSWORD));
+    }
+
+    #[test]
+    fn login_revoke_and_restart_keep_session_state() {
+        let store = temp_store();
+        let clock = clock_at(1000);
+        let mut manager = manager_at(store.clone(), Arc::clone(&clock));
+        manager.ensure_initialized(None).unwrap();
+        let session = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        assert_eq!(session.expires, 1000 + 72 * 3600);
+        assert_eq!(
+            manager
+                .identify(&session.token)
+                .map(|identity| identity.role),
+            Some(Role::Admin)
+        );
+
+        manager.revoke(&session.token).unwrap();
+        assert!(manager.identify(&session.token).is_none());
+
+        let reopened = manager_at(store, clock);
+        assert!(reopened.identify(&session.token).is_none());
+    }
+
+    #[test]
+    fn revoke_all_invalidates_previous_sessions() {
+        let store = temp_store();
+        let clock = clock_at(1000);
+        let mut manager = manager_at(store, clock);
+        manager.ensure_initialized(None).unwrap();
+        let first = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let second = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        assert_ne!(first.token, second.token);
+
+        manager.revoke_all().unwrap();
+        assert!(manager.identify(&first.token).is_none());
+        assert!(manager.identify(&second.token).is_none());
+        assert!(manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).is_ok());
+    }
+
+    #[test]
+    fn change_credentials_rotates_session_secret() {
+        let store = temp_store();
+        let clock = clock_at(1000);
+        let mut manager = manager_at(store, clock);
+        manager.ensure_initialized(None).unwrap();
+        let old = manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).unwrap();
+        let secret = manager.entry_secret().to_owned();
+
+        manager
+            .change_credentials(DEFAULT_PASSWORD, "admin", "NewStrongPass1")
+            .unwrap();
+        assert_ne!(manager.entry_secret(), secret);
+        assert!(manager.identify(&old.token).is_none());
+        assert!(manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).is_err());
+        assert!(manager.login("1.2.3.4", "admin", "NewStrongPass1").is_ok());
+    }
+
+    #[test]
+    fn readonly_login_does_not_clear_admin_failures() {
+        let clock = clock_at(1000);
+        let mut manager = manager_at(temp_store(), clock);
+        manager.ensure_initialized(None).unwrap();
+        manager.add_user("viewer", "RiverBlue42!").unwrap();
+        for _ in 0..(MAX_FAILURES - 1) {
+            assert_eq!(
+                manager.login("1.2.3.4", "admin", "wrong-password"),
+                Err(AuthError::InvalidCredentials)
+            );
+        }
+        let viewer = manager.login("1.2.3.4", "viewer", "RiverBlue42!").unwrap();
+        assert_eq!(
+            manager
+                .identify(&viewer.token)
+                .map(|identity| identity.role),
+            Some(Role::Readonly)
+        );
+        // 只读登录没有清零已有的 4 次失败：再来一次错误密码就会触发锁定。
+        assert_eq!(
+            manager.login("1.2.3.4", "admin", "wrong-password"),
+            Err(AuthError::InvalidCredentials)
+        );
+        assert_eq!(
+            manager.login("1.2.3.4", "admin", "wrong-password"),
+            Err(AuthError::Locked)
+        );
+    }
+
+    fn weak_code(result: Result<(), AuthError>) -> &'static str {
+        match result {
+            Err(AuthError::WeakPassword { code, .. }) => code,
+            _ => panic!("expected weak password error"),
+        }
+    }
+
+    #[test]
+    fn password_strength_reports_go_codes() {
+        assert_eq!(
+            weak_code(check_password_strength("admin", "short")),
+            WEAK_TOO_SHORT
+        );
+        assert_eq!(
+            weak_code(check_password_strength("admin", "Password123!")),
+            WEAK_COMMON
+        );
+        assert_eq!(
+            weak_code(check_password_strength("viewer", "ViewerBlue42!")),
+            WEAK_USERNAME
+        );
+        assert!(check_password_strength("admin", "RiverBlue42!").is_ok());
+    }
+
+    #[test]
+    fn change_credentials_changes_username_and_rejects_weak_password() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        assert!(manager
+            .change_credentials(DEFAULT_PASSWORD, "admin", DEFAULT_PASSWORD)
+            .is_err());
+        assert!(manager
+            .change_credentials(DEFAULT_PASSWORD, "admin", "Password123!")
+            .is_err());
+
+        manager
+            .change_credentials(DEFAULT_PASSWORD, "rootadmin", "RiverBlue42!")
+            .unwrap();
+        assert_eq!(manager.username(), "rootadmin");
+        assert!(manager.login("1.2.3.4", "admin", DEFAULT_PASSWORD).is_err());
+        assert!(manager
+            .login("1.2.3.4", "rootadmin", "RiverBlue42!")
+            .is_ok());
+    }
+
+    #[test]
+    fn manages_additional_users() {
+        let mut manager = manager_at(temp_store(), clock_at(1000));
+        manager.ensure_initialized(None).unwrap();
+        manager.add_user("viewer", "RiverBlue42!").unwrap();
+        assert_eq!(
+            manager.users(),
+            vec![UserView {
+                username: "viewer".into(),
+                role: ROLE_READONLY.into(),
+            }]
+        );
+
+        let first = manager.login("1.2.3.4", "viewer", "RiverBlue42!").unwrap();
+        assert_eq!(
+            manager.identify(&first.token).map(|identity| identity.role),
+            Some(Role::Readonly)
+        );
+
+        manager.set_user_password("viewer", "OceanWave73!").unwrap();
+        assert!(manager.identify(&first.token).is_none());
+        let second = manager.login("1.2.3.4", "viewer", "OceanWave73!").unwrap();
+
+        manager.delete_user("viewer").unwrap();
+        assert!(manager.users().is_empty());
+        assert!(manager.identify(&second.token).is_none());
+        assert_eq!(
+            manager.set_user_password("viewer", "OceanWave73!"),
+            Err(AuthError::InvalidInput("账号不存在".into()))
+        );
     }
 }
