@@ -258,6 +258,668 @@ pub fn matches_scopes(scopes: &[String], need: &str) -> bool {
     })
 }
 
+// ---- 有状态令牌管理 ----
+
+use gately_config::{ConfigError, Store};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashSet;
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const STORE_NAME: &str = "tokens";
+pub const MAX_TOKENS: usize = 100;
+pub const MAX_NAME_LEN: usize = 64;
+const FLUSH_PERIOD_SECS: i64 = 60;
+const LEGACY_NAME: &str = "遗留令牌（由旧版迁移）";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    Invalid,
+    NotFound,
+    InvalidInput(String),
+    Limit(String),
+    Config(String),
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("API 令牌无效或已过期"),
+            Self::NotFound => f.write_str("令牌不存在"),
+            Self::InvalidInput(text) | Self::Limit(text) | Self::Config(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+impl From<ConfigError> for TokenError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error.0)
+    }
+}
+
+/// 与 Go `time.Time` 的 RFC3339Nano JSON 形态互操作的时间戳。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Time {
+    secs: i64,
+    nanos: u32,
+}
+
+impl Time {
+    pub fn now() -> Self {
+        let value = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            secs: value.as_secs() as i64,
+            nanos: value.subsec_nanos(),
+        }
+    }
+
+    pub fn from_secs(secs: i64) -> Self {
+        Self { secs, nanos: 0 }
+    }
+
+    pub fn unix_secs(self) -> i64 {
+        self.secs
+    }
+
+    fn elapsed_since(self, other: Self) -> i64 {
+        self.secs.saturating_sub(other.secs)
+    }
+}
+
+impl Serialize for Time {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&to_rfc3339(*self))
+    }
+}
+
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        from_rfc3339(&value)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid RFC3339 time: {value}")))
+    }
+}
+
+fn to_rfc3339(time: Time) -> String {
+    let days = time.secs.div_euclid(86_400);
+    let second_of_day = time.secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = second_of_day / 3600;
+    let minute = (second_of_day % 3600) / 60;
+    let second = second_of_day % 60;
+    let mut out = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if time.nanos > 0 {
+        let fraction = format!("{:09}", time.nanos);
+        out.push('.');
+        out.push_str(fraction.trim_end_matches('0'));
+    }
+    out.push('Z');
+    out
+}
+
+fn from_rfc3339(value: &str) -> Option<Time> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = value[0..4].parse().ok()?;
+    let month: u32 = value[5..7].parse().ok()?;
+    let day: u32 = value[8..10].parse().ok()?;
+    let hour: i64 = value[11..13].parse().ok()?;
+    let minute: i64 = value[14..16].parse().ok()?;
+    let second: i64 = value[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut index = 19;
+    let mut nanos = 0u32;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start || index - start > 9 {
+            return None;
+        }
+        let mut fraction = value[start..index].to_owned();
+        fraction.push_str(&"0".repeat(9 - (index - start)));
+        nanos = fraction.parse().ok()?;
+    }
+    if bytes.get(index) != Some(&b'Z') || index + 1 != bytes.len() {
+        return None;
+    }
+    let secs = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(Time { secs, nanos })
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 持久化的令牌记录，字段名与 Go `apitoken.Token` 完全一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Token {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+    pub hash: String,
+    pub hint: String,
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+    pub created_at: Time,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Time>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<Time>,
+    #[serde(
+        default,
+        rename = "lastUsedIP",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_used_ip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub hint: String,
+    pub scopes: Vec<String>,
+    pub legacy: bool,
+    pub disabled: bool,
+    pub expired: bool,
+    pub created_at: Time,
+    pub expires_at: Option<Time>,
+    pub last_used_at: Option<Time>,
+    #[serde(rename = "lastUsedIP")]
+    pub last_used_ip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Input {
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<Time>,
+    pub disabled: bool,
+    pub group: Option<String>,
+}
+
+impl Input {
+    pub fn new(name: impl Into<String>, scopes: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            scopes,
+            expires_at: None,
+            disabled: false,
+            group: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileData {
+    #[serde(default)]
+    pub tokens: Vec<Token>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ordered: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+type NowFn = Box<dyn Fn() -> Time + Send + Sync>;
+type RngFn = Box<dyn Fn(usize) -> Vec<u8> + Send + Sync>;
+
+pub struct Manager {
+    store: Store,
+    data: FileData,
+    domains: HashSet<String>,
+    now: NowFn,
+    rng: RngFn,
+    dirty: bool,
+    last_flush: Time,
+}
+
+impl Manager {
+    pub fn open(store: Store, domains: &[String]) -> Result<Self, TokenError> {
+        Self::open_with(store, domains, Time::now, |len| {
+            let mut bytes = vec![0u8; len];
+            getrandom::getrandom(&mut bytes).expect("system random source unavailable");
+            bytes
+        })
+    }
+
+    pub fn open_with(
+        store: Store,
+        domains: &[String],
+        now: impl Fn() -> Time + Send + Sync + 'static,
+        rng: impl Fn(usize) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Self, TokenError> {
+        let bytes = store.load_or_empty(STORE_NAME)?;
+        let data: FileData = serde_json::from_slice(&bytes)
+            .map_err(|error| TokenError::Config(error.to_string()))?;
+        let mut manager = Self {
+            store,
+            data,
+            domains: HashSet::new(),
+            now: Box::new(now),
+            rng: Box::new(rng),
+            dirty: false,
+            last_flush: Time::from_secs(0),
+        };
+        manager.set_domains(domains);
+        manager.last_flush = (manager.now)();
+        Ok(manager)
+    }
+
+    pub fn set_domains(&mut self, domains: &[String]) {
+        self.domains = domains.iter().cloned().collect();
+    }
+
+    pub fn list(&self) -> Vec<View> {
+        let mut out: Vec<View> = self
+            .data
+            .tokens
+            .iter()
+            .map(|token| self.view(token))
+            .collect();
+        if !self.data.ordered {
+            out.sort_by_key(|view| std::cmp::Reverse(view.created_at));
+        }
+        out
+    }
+
+    pub fn create(&mut self, mut input: Input) -> Result<(View, String), TokenError> {
+        self.normalize(&mut input, true)?;
+        if self.data.tokens.len() >= MAX_TOKENS {
+            return Err(TokenError::Limit(format!("令牌数量已达上限 {MAX_TOKENS}")));
+        }
+        let raw = self.generate();
+        let token = Token {
+            id: self.new_id(),
+            name: input.name,
+            group: input.group.unwrap_or_default(),
+            hash: hash_of(&raw),
+            hint: hint_of(&raw),
+            scopes: input.scopes,
+            legacy: false,
+            disabled: input.disabled,
+            created_at: (self.now)(),
+            expires_at: input.expires_at,
+            last_used_at: None,
+            last_used_ip: String::new(),
+        };
+        let old = self.data.clone();
+        if self.data.ordered {
+            self.data.tokens.insert(0, token.clone());
+        } else {
+            self.data.tokens.push(token.clone());
+        }
+        if let Err(err) = self.save() {
+            self.data = old;
+            return Err(err);
+        }
+        Ok((self.view(&token), raw))
+    }
+
+    pub fn update(&mut self, id: &str, mut input: Input) -> Result<View, TokenError> {
+        let index = self.index(id).ok_or(TokenError::NotFound)?;
+        let old = self.data.tokens[index].clone();
+        let unchanged = input.expires_at.is_some() && input.expires_at == old.expires_at;
+        self.normalize(&mut input, !unchanged)?;
+        let mut next = old.clone();
+        next.name = input.name;
+        next.scopes = input.scopes;
+        next.expires_at = input.expires_at;
+        next.disabled = input.disabled;
+        if let Some(group) = input.group {
+            next.group = group;
+        }
+        let whole = self.data.clone();
+        self.data.tokens[index] = next.clone();
+        if let Err(err) = self.save() {
+            self.data = whole;
+            return Err(err);
+        }
+        Ok(self.view(&next))
+    }
+
+    pub fn order(&mut self, ids: &[String]) -> Result<(), TokenError> {
+        if ids.len() != self.data.tokens.len() {
+            return Err(TokenError::InvalidInput("排序列表与条目数量不一致".into()));
+        }
+        let mut seen = HashSet::new();
+        let mut next = Vec::with_capacity(ids.len());
+        for id in ids {
+            let index = self
+                .index(id)
+                .ok_or_else(|| TokenError::InvalidInput(format!("排序列表包含未知条目 {id}")))?;
+            if !seen.insert(id) {
+                return Err(TokenError::InvalidInput(format!(
+                    "排序列表包含重复条目 {id}"
+                )));
+            }
+            next.push(self.data.tokens[index].clone());
+        }
+        let old = self.data.clone();
+        self.data.tokens = next;
+        self.data.ordered = true;
+        if let Err(err) = self.save() {
+            self.data = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn set_group(&mut self, ids: &[String], mut group: String) -> Result<(), TokenError> {
+        if ids.is_empty() {
+            return Err(TokenError::InvalidInput("请选择要设置分组的条目".into()));
+        }
+        normalize_group(&mut group)?;
+        let mut indices = Vec::with_capacity(ids.len());
+        for id in ids {
+            indices.push(self.index(id).ok_or(TokenError::NotFound)?);
+        }
+        let old = self.data.clone();
+        for index in indices {
+            self.data.tokens[index].group = group.clone();
+        }
+        if let Err(err) = self.save() {
+            self.data = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn regenerate(&mut self, id: &str) -> Result<(View, String), TokenError> {
+        let index = self.index(id).ok_or(TokenError::NotFound)?;
+        let old = self.data.tokens[index].clone();
+        let raw = self.generate();
+        let mut next = old.clone();
+        next.hash = hash_of(&raw);
+        next.hint = hint_of(&raw);
+        next.legacy = false;
+        next.last_used_at = None;
+        next.last_used_ip.clear();
+        let whole = self.data.clone();
+        self.data.tokens[index] = next.clone();
+        if let Err(err) = self.save() {
+            self.data = whole;
+            return Err(err);
+        }
+        Ok((self.view(&next), raw))
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<String, TokenError> {
+        let index = self.index(id).ok_or(TokenError::NotFound)?;
+        let name = self.data.tokens[index].name.clone();
+        let old = self.data.clone();
+        self.data.tokens.remove(index);
+        if let Err(err) = self.save() {
+            self.data = old;
+            return Err(err);
+        }
+        Ok(name)
+    }
+
+    pub fn import_legacy(&mut self, raw: &str) -> Result<(), TokenError> {
+        let hash = hash_of(raw);
+        if self.data.tokens.iter().any(|token| token.hash == hash) {
+            return Ok(());
+        }
+        let token = Token {
+            id: self.new_id(),
+            name: LEGACY_NAME.into(),
+            group: String::new(),
+            hash,
+            hint: hint_of(raw),
+            scopes: vec!["*".into()],
+            legacy: true,
+            disabled: false,
+            created_at: (self.now)(),
+            expires_at: None,
+            last_used_at: None,
+            last_used_ip: String::new(),
+        };
+        let old = self.data.clone();
+        self.data.tokens.push(token);
+        if let Err(err) = self.save() {
+            self.data = old;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn authenticate(&mut self, raw: &str, ip: &str) -> Result<Token, TokenError> {
+        if raw.is_empty() {
+            return Err(TokenError::Invalid);
+        }
+        let hash = hash_of(raw);
+        let now = (self.now)();
+        let mut should_flush = false;
+        let mut found = None;
+        for token in &mut self.data.tokens {
+            if token.hash != hash {
+                continue;
+            }
+            if token.disabled || token.expires_at.is_some_and(|expiry| expiry <= now) {
+                return Err(TokenError::Invalid);
+            }
+            token.last_used_at = Some(now);
+            token.last_used_ip = ip.to_owned();
+            self.dirty = true;
+            should_flush = now.elapsed_since(self.last_flush) >= FLUSH_PERIOD_SECS;
+            found = Some(token.clone());
+            break;
+        }
+        let token = found.ok_or(TokenError::Invalid)?;
+        if should_flush {
+            self.flush();
+        }
+        Ok(token)
+    }
+
+    pub fn peek(&self, raw: &str) -> bool {
+        if raw.is_empty() {
+            return false;
+        }
+        let hash = hash_of(raw);
+        let now = (self.now)();
+        self.data.tokens.iter().any(|token| {
+            token.hash == hash
+                && !token.disabled
+                && token.expires_at.is_none_or(|expiry| now < expiry)
+        })
+    }
+
+    pub fn flush(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        if self.save().is_ok() {
+            self.dirty = false;
+            self.last_flush = (self.now)();
+        }
+    }
+
+    pub fn inherit_scopes(&mut self, from: &str, to: &str) -> Result<usize, TokenError> {
+        let old = self.data.clone();
+        let mut changed = 0;
+        for token in &mut self.data.tokens {
+            let mut add = Vec::new();
+            for scope in &token.scopes {
+                let Some((module, level)) = scope.split_once(':') else {
+                    continue;
+                };
+                if module != from {
+                    continue;
+                }
+                let want = format!("{to}:{level}");
+                if !token.scopes.contains(&want) && !add.contains(&want) {
+                    add.push(want);
+                }
+            }
+            if !add.is_empty() {
+                token.scopes.extend(add);
+                token.scopes.sort();
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok(0);
+        }
+        if let Err(error) = self.save() {
+            self.data = old;
+            return Err(error);
+        }
+        Ok(changed)
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.data.tokens.iter().position(|token| token.id == id)
+    }
+
+    fn view(&self, token: &Token) -> View {
+        View {
+            id: token.id.clone(),
+            name: token.name.clone(),
+            group: token.group.clone(),
+            hint: token.hint.clone(),
+            scopes: token.scopes.clone(),
+            legacy: token.legacy,
+            disabled: token.disabled,
+            expired: token
+                .expires_at
+                .is_some_and(|expiry| (self.now)() >= expiry),
+            created_at: token.created_at,
+            expires_at: token.expires_at,
+            last_used_at: token.last_used_at,
+            last_used_ip: token.last_used_ip.clone(),
+        }
+    }
+
+    fn normalize(&self, input: &mut Input, check_expiry: bool) -> Result<(), TokenError> {
+        input.name = input.name.trim().to_owned();
+        if input.name.is_empty() {
+            return Err(TokenError::InvalidInput("请填写令牌名称".into()));
+        }
+        if input.name.chars().count() > MAX_NAME_LEN {
+            return Err(TokenError::InvalidInput(format!(
+                "令牌名称不能超过 {MAX_NAME_LEN} 个字符"
+            )));
+        }
+        if input.scopes.is_empty() {
+            return Err(TokenError::InvalidInput("至少选择一项权限".into()));
+        }
+        let mut seen = HashSet::new();
+        let mut scopes = Vec::new();
+        for scope in &input.scopes {
+            let scope = scope.trim();
+            if !valid_scope(scope, &self.domains) {
+                return Err(TokenError::InvalidInput(format!("权限 {scope:?} 无效")));
+            }
+            if seen.insert(scope.to_owned()) {
+                scopes.push(scope.to_owned());
+            }
+        }
+        scopes.sort();
+        input.scopes = scopes;
+        if let Some(group) = input.group.as_mut() {
+            normalize_group(group)?;
+        }
+        if check_expiry
+            && input
+                .expires_at
+                .is_some_and(|expiry| expiry <= (self.now)())
+        {
+            return Err(TokenError::InvalidInput("过期时间必须晚于当前时间".into()));
+        }
+        Ok(())
+    }
+
+    fn generate(&self) -> String {
+        format!("{PREFIX}{}", hex(&(self.rng)(24)))
+    }
+
+    fn new_id(&self) -> String {
+        hex(&(self.rng)(6))
+    }
+
+    fn save(&self) -> Result<(), TokenError> {
+        let bytes = serde_json::to_vec_pretty(&self.data)
+            .map_err(|error| TokenError::Config(error.to_string()))?;
+        self.store
+            .save_raw(STORE_NAME, &bytes)
+            .map_err(TokenError::from)
+    }
+}
+
+fn normalize_group(group: &mut String) -> Result<(), TokenError> {
+    *group = group.trim().to_owned();
+    if group.chars().count() > 64 {
+        return Err(TokenError::InvalidInput("分组名称过长".into()));
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +1060,188 @@ mod tests {
         assert!(valid_scope("*:write", &domains));
         assert!(!valid_scope("unknown:read", &domains));
         assert!(!valid_scope("ddns:admin", &domains));
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_store() -> Store {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Store::open(
+            std::env::temp_dir().join(format!("gately-apitoken-{}-{nanos}", std::process::id())),
+        )
+        .unwrap()
+    }
+
+    fn domains() -> Vec<String> {
+        vec!["ddns".into(), "status".into()]
+    }
+
+    fn fixed_rng(start: u64) -> impl Fn(usize) -> Vec<u8> + Send + Sync + 'static {
+        let counter = Arc::new(AtomicU64::new(start));
+        move |len| {
+            let seed = counter.fetch_add(1, Ordering::Relaxed);
+            (0..len)
+                .map(|index| {
+                    (seed.wrapping_shr((index % 8) as u32 * 8) ^ (index as u64 * 31)) as u8
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn time_roundtrips_as_go_rfc3339() {
+        let time = Time::from_secs(1_735_689_600);
+        let json = serde_json::to_string(&time).unwrap();
+        assert_eq!(json, "\"2025-01-01T00:00:00Z\"");
+        assert_eq!(serde_json::from_str::<Time>(&json).unwrap(), time);
+        let with_nanos = Time {
+            secs: 1_735_689_600,
+            nanos: 123_400_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&with_nanos).unwrap(),
+            "\"2025-01-01T00:00:00.1234Z\""
+        );
+    }
+
+    #[test]
+    fn manager_lifecycle_stores_only_hash() {
+        let store = temp_store();
+        let mut manager = Manager::open_with(
+            store.clone(),
+            &domains(),
+            || Time::from_secs(1000),
+            fixed_rng(7),
+        )
+        .unwrap();
+        let (view, raw) = manager
+            .create(Input::new("ci", vec!["ddns:read".into()]))
+            .unwrap();
+        assert!(raw.starts_with(PREFIX));
+        assert!(manager.peek(&raw));
+        assert!(!manager.peek("gtl_invalid"));
+
+        let saved = fs::read_to_string(store.path(STORE_NAME).unwrap()).unwrap();
+        assert!(!saved.contains(&raw));
+        assert!(saved.contains(&hash_of(&raw)));
+
+        let used = manager.authenticate(&raw, "1.2.3.4").unwrap();
+        assert_eq!(used.last_used_ip, "1.2.3.4");
+        assert_eq!(used.last_used_at, Some(Time::from_secs(1000)));
+
+        let (_, rotated) = manager.regenerate(&view.id).unwrap();
+        assert_ne!(rotated, raw);
+        assert!(!manager.peek(&raw));
+        assert!(manager.peek(&rotated));
+        assert_eq!(manager.delete(&view.id).unwrap(), "ci");
+        assert!(manager.list().is_empty());
+    }
+
+    #[test]
+    fn manager_validates_input_and_keeps_expired_expiry_on_update() {
+        let store = temp_store();
+        let clock = Arc::new(AtomicI64::new(1000));
+        let now = Arc::clone(&clock);
+        let mut manager = Manager::open_with(
+            store,
+            &domains(),
+            move || Time::from_secs(now.load(Ordering::Relaxed)),
+            fixed_rng(11),
+        )
+        .unwrap();
+        assert!(manager
+            .create(Input::new("", vec!["ddns:read".into()]))
+            .is_err());
+        assert!(manager.create(Input::new("x", Vec::new())).is_err());
+        assert!(manager
+            .create(Input::new("x", vec!["missing:read".into()]))
+            .is_err());
+        let mut expired = Input::new("x", vec!["ddns:read".into()]);
+        expired.expires_at = Some(Time::from_secs(999));
+        assert!(manager.create(expired).is_err());
+
+        let mut input = Input::new("ci", vec!["ddns:read".into(), "ddns:read".into()]);
+        input.expires_at = Some(Time::from_secs(2000));
+        let (view, _) = manager.create(input).unwrap();
+        assert_eq!(view.scopes, vec!["ddns:read".to_owned()]);
+
+        clock.store(3000, Ordering::Relaxed);
+        let mut update = Input::new("renamed", vec!["status:read".into()]);
+        update.expires_at = Some(Time::from_secs(2000));
+        assert_eq!(manager.update(&view.id, update).unwrap().name, "renamed");
+        let mut invalid_update = Input::new("again", vec!["status:read".into()]);
+        invalid_update.expires_at = Some(Time::from_secs(4000));
+        assert!(manager.update(&view.id, invalid_update).is_ok());
+    }
+
+    #[test]
+    fn manager_orders_groups_and_inherits_scopes() {
+        let store = temp_store();
+        let clock = Arc::new(AtomicI64::new(1000));
+        let now = Arc::clone(&clock);
+        let mut manager = Manager::open_with(
+            store.clone(),
+            &domains(),
+            move || Time::from_secs(now.load(Ordering::Relaxed)),
+            fixed_rng(19),
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            clock.store(1000 + index, Ordering::Relaxed);
+            let name = format!("token-{index}");
+            let (view, _) = manager
+                .create(Input::new(name, vec!["ddns:read".into()]))
+                .unwrap();
+            ids.push(view.id);
+        }
+        let listed: Vec<String> = manager.list().into_iter().map(|view| view.id).collect();
+        assert_eq!(listed, ids.iter().rev().cloned().collect::<Vec<_>>());
+
+        let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+        manager.order(&reversed).unwrap();
+        manager.set_group(&ids[..2], "  grouped  ".into()).unwrap();
+        assert_eq!(manager.inherit_scopes("ddns", "status").unwrap(), 3);
+        assert!(manager.list()[0].scopes.contains(&"status:read".to_owned()));
+
+        let reopened = Manager::open(store, &domains()).unwrap();
+        let views = reopened.list();
+        assert!(reopened.data.ordered);
+        assert_eq!(views[0].id, reversed[0]);
+        assert_eq!(views[1].group, "grouped");
+    }
+
+    #[test]
+    fn manager_imports_legacy_and_flushes_usage() {
+        let store = temp_store();
+        let raw = "gtl_legacytoken0123456789";
+        let mut manager = Manager::open_with(
+            store.clone(),
+            &domains(),
+            || Time::from_secs(1000),
+            fixed_rng(23),
+        )
+        .unwrap();
+        manager.import_legacy(raw).unwrap();
+        manager.import_legacy(raw).unwrap();
+        assert_eq!(manager.list().len(), 1);
+        assert!(manager.list()[0].legacy);
+        assert_eq!(manager.list()[0].scopes, vec!["*".to_owned()]);
+
+        manager.authenticate(raw, "10.0.0.8").unwrap();
+        manager.flush();
+        let reopened = Manager::open(store, &domains()).unwrap();
+        assert_eq!(reopened.list()[0].last_used_ip, "10.0.0.8");
+        assert_eq!(reopened.list()[0].last_used_at, Some(Time::from_secs(1000)));
     }
 }
