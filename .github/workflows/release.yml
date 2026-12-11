@@ -44,7 +44,8 @@ jobs:
               exit 1
               ;;
           esac
-          sed -i -E "0,/^version = \"[^\"]+\"$/s//version = \"$VER\"/" Cargo.toml
+          awk -v v="$VER" 'BEGIN { done = 0 } !done && /^version = "[^"]+"$/ { print "version = \"" v "\""; done = 1; next } { print }' Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp Cargo.toml
           cargo metadata --format-version 1 >/dev/null
       - name: 交叉编译并打包压缩包
         run: |
@@ -150,7 +151,8 @@ jobs:
               exit 1
               ;;
           esac
-          sed -i '' -E "0,/^version = \"[^\"]+\"$/s//version = \"$VER\"/" Cargo.toml
+          awk -v v="$VER" 'BEGIN { done = 0 } !done && /^version = "[^"]+"$/ { print "version = \"" v "\""; done = 1; next } { print }' Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp Cargo.toml
           cargo metadata --format-version 1 >/dev/null
       - name: 构建并打包 macOS 压缩包
         run: |
