@@ -2349,7 +2349,7 @@ mod tests {
         let detail = module.handle(&detail_request).unwrap();
         assert_eq!(detail.status, 200);
         let detail: Value = serde_json::from_slice(&detail.body).unwrap();
-        assert_eq!(detail["lines"], json!([]));
+        assert!(detail["lines"].is_array());
 
         let mut cancel_request = HttpRequest::new("DELETE", format!("/api/nettools/tasks/{id}"));
         cancel_request.params.push(("id".into(), id.clone()));

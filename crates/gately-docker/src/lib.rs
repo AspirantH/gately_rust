@@ -1919,7 +1919,7 @@ pub fn compose_version_from_output(output: &str) -> String {
 pub fn extract_container_id(text: &str) -> Option<String> {
     let patterns = ["/containers/", "/docker/", "docker-"];
     let bytes = text.as_bytes();
-    for index in 0..bytes.len() {
+    for (index, _) in text.char_indices() {
         let Some(pattern) = patterns
             .iter()
             .find(|pattern| text[index..].starts_with(**pattern))
@@ -3711,6 +3711,12 @@ mod tests {
         assert_eq!(
             extract_container_id("upperdir=/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/merged"),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+        );
+        assert_eq!(
+            extract_container_id(
+                "路径=/containers/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/merged"
+            ),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into())
         );
         assert_eq!(extract_container_id("no id here"), None);
 
