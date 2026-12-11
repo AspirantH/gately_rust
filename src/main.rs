@@ -12,7 +12,7 @@ struct Cli {
     listen: Option<String>,
     safe_path: Option<String>,
     demo: bool,
-    api_docs: bool,
+    api_docs: Option<String>,
 }
 
 fn parse_args(args: &[String]) -> Cli {
@@ -39,7 +39,12 @@ fn parse_args(args: &[String]) -> Cli {
                 }
             }
             "-demo" => cli.demo = true,
-            "-api-docs" => cli.api_docs = true,
+            "-api-docs" => {
+                if let Some(value) = args.get(index + 1) {
+                    cli.api_docs = Some(value.clone());
+                    index += 1;
+                }
+            }
             "-version" => cli.command = Some("version".into()),
             "-modules" => cli.command = Some("modules".into()),
             "version" | "modules" | "serve" => {
@@ -58,6 +63,16 @@ fn main() {
     let cli = parse_args(&args);
     if cli.demo {
         env::set_var("GATELY_DEMO", "1");
+    }
+    if let Some(dir) = cli.api_docs.clone() {
+        match gately_openapi::export_api_docs(&dir) {
+            Ok(count) => println!("exported {count} API docs files to {dir}"),
+            Err(err) => {
+                eprintln!("api docs export error: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     match cli.command.as_deref() {
         Some("version") => println!("gately-rust {}", env!("CARGO_PKG_VERSION")),
@@ -80,9 +95,6 @@ fn main() {
             opts.modules = registry.build();
             match gately_app::App::new(opts) {
                 Ok(mut app) => {
-                    if cli.api_docs {
-                        println!("gately-rust api docs generation not implemented yet");
-                    }
                     let settings = app.settings().clone();
                     app.init_all();
                     let runtime = Runtime::new();
@@ -142,5 +154,12 @@ mod tests {
         assert_eq!(cli.listen.as_deref(), Some(":16681"));
         assert_eq!(cli.safe_path.as_deref(), Some("/entry"));
         assert!(cli.demo);
+    }
+
+    #[test]
+    fn parses_api_docs_output_directory() {
+        let args = vec!["-api-docs".into(), "docs/api".into()];
+        let cli = parse_args(&args);
+        assert_eq!(cli.api_docs.as_deref(), Some("docs/api"));
     }
 }

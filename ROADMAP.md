@@ -25,7 +25,7 @@
 - [x] 依赖闭包、disabled 403 / absent 404 行为。
 - [x] 全局设置、`GitHubToken` provider 与模块生命周期。
 - [ ] 账号、会话令牌、API token、审计、安全入口 Cookie、确认回滚。
-- [ ] HTTP 中间件顺序与 OpenAPI 文档生成。
+- [x] HTTP 中间件顺序与 OpenAPI 文档生成。
 
 ## 阶段 3：无强外部依赖模块
 

@@ -31,6 +31,7 @@ members = [
     "crates/gately-cron",
     "crates/gately-notify",
     "crates/gately-nettools",
+    "crates/gately-openapi",
     "crates/gately-webterminal",
     "crates/gately-docker",
     "crates/gately-registry",
@@ -53,5 +54,6 @@ path = "src/main.rs"
 gately-app = { path = "crates/gately-app" }
 gately-http = { path = "crates/gately-http" }
 gately-module = { path = "crates/gately-module" }
+gately-openapi = { path = "crates/gately-openapi" }
 gately-knockgate = { path = "crates/gately-knockgate" }
 gately-registry = { path = "crates/gately-registry" }

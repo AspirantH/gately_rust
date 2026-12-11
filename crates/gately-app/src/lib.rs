@@ -281,6 +281,9 @@ impl AppHandler {
             "GET" => {
                 return match path.as_str() {
                     "/api/session" => Some(self.session_view(&app, request)),
+                    "/api/openapi.json" => {
+                        Some(Response::json(200, gately_openapi::openapi_json()))
+                    }
                     "/api/status" => Some(Response::json(200, app.status_view().to_string())),
                     "/api/system/info" => {
                         Some(Response::json(200, app.system_info_view().to_string()))
@@ -4098,6 +4101,18 @@ mod tests {
             "thirdLogin": {"enable": true, "providers": []}
         });
         assert_eq!(put_json(&handler, "/api/system/settings", body).status, 400);
+    }
+
+    #[test]
+    fn openapi_endpoint_serves_frozen_contract() {
+        let dir = temp_config_dir("openapi-endpoint");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let response = handler.handle(&Request::new("GET", "/api/openapi.json"));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            String::from_utf8(response.body).expect("utf-8 response"),
+            gately_openapi::openapi_json()
+        );
     }
 
     #[test]

@@ -267,6 +267,7 @@ dependencies = [
  "gately-http",
  "gately-knockgate",
  "gately-module",
+ "gately-openapi",
  "gately-registry",
 ]
 
@@ -294,6 +295,7 @@ dependencies = [
  "gately-i18n",
  "gately-logbuf",
  "gately-module",
+ "gately-openapi",
  "gately-openports",
  "gately-servername",
  "getrandom",
@@ -480,6 +482,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "gately-openapi"
+version = "0.1.0"
+dependencies = [
+ "gately-apitoken",
+ "serde_json",
 ]
 
 [[package]]
