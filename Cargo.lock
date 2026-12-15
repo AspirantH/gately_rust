@@ -527,6 +527,7 @@ name = "gately-registry"
 version = "0.1.0"
 dependencies = [
  "gately-cron",
+ "gately-ddns",
  "gately-docker",
  "gately-guard",
  "gately-module",

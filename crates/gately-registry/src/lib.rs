@@ -5,6 +5,8 @@
 
 #[cfg(not(feature = "no_cron"))]
 use gately_cron::Module as CronModule;
+#[cfg(not(feature = "no_ddns"))]
+use gately_ddns::Module as DdnsModule;
 #[cfg(not(feature = "no_docker"))]
 use gately_docker::Module as DockerModule;
 #[cfg(not(feature = "no_guard"))]
@@ -183,7 +185,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_protoroute"))]
     parts.push(part!("protoroute"));
     #[cfg(not(feature = "no_ddns"))]
-    parts.push(part!("ddns"));
+    parts.push(Part::new("ddns", ddns_module));
     #[cfg(not(feature = "no_stun"))]
     parts.push(part!("stun"));
     #[cfg(not(feature = "no_tailscale"))]
@@ -375,6 +377,11 @@ fn webterminal_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
 #[cfg(not(feature = "no_cron"))]
 fn cron_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(CronModule::new())
+}
+
+#[cfg(not(feature = "no_ddns"))]
+fn ddns_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(DdnsModule::new())
 }
 
 #[cfg(not(feature = "no_docker"))]
@@ -574,6 +581,42 @@ mod tests {
                 gately_module::Route::new("POST", "tasks/{key}/run"),
                 gately_module::Route::new("POST", "test"),
                 gately_module::Route::new("POST", "parse"),
+            ]
+        );
+    }
+
+    #[cfg(not(feature = "no_ddns"))]
+    #[test]
+    fn ddns_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "ddns")
+            .expect("ddns 应已注册");
+        assert_eq!(module.title(), "动态域名");
+        assert_eq!(
+            module.routes(),
+            vec![
+                gately_module::Route::new("GET", "tasks"),
+                gately_module::Route::new("POST", "tasks"),
+                gately_module::Route::new("PUT", "tasks/{key}"),
+                gately_module::Route::new("DELETE", "tasks/{key}"),
+                gately_module::Route::new("POST", "tasks/{key}/copy"),
+                gately_module::Route::new("PUT", "tasks/{key}/enable"),
+                gately_module::Route::new("PUT", "tasks-order"),
+                gately_module::Route::new("PUT", "tasks-enable"),
+                gately_module::Route::new("POST", "tasks-delete"),
+                gately_module::Route::new("PUT", "tasks-group"),
+                gately_module::Route::new("GET", "tasks/{key}/secrets"),
+                gately_module::Route::new("POST", "tasks/{key}/sync"),
+                gately_module::Route::new("DELETE", "tasks/{key}/records/{rec}"),
+                gately_module::Route::new("POST", "tasks/{key}/remote-delete"),
+                gately_module::Route::new("PUT", "tasks/{key}/records-layout"),
+                gately_module::Route::new("GET", "providers"),
+                gately_module::Route::new("GET", "defaults"),
+                gately_module::Route::new("GET", "netinterfaces"),
+                gately_module::Route::new("GET", "settings"),
+                gately_module::Route::new("PUT", "settings"),
             ]
         );
     }

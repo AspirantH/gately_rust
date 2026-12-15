@@ -618,7 +618,7 @@ fn supports_txt(name: &str) -> bool {
 }
 
 /// Go `dnsprovider/delete.go` 中 `SupportsDelete` 的内置服务商名单。
-fn supports_delete(name: &str) -> bool {
+pub fn supports_delete(name: &str) -> bool {
     matches!(
         name,
         "alidns"

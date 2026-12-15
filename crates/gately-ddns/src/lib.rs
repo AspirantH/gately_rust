@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod netinterfaces;
 mod providers;
 
 use netinterfaces::list as list_net_interfaces;
-use providers::{list as list_providers, DEFAULT_IPV4_URLS, DEFAULT_IPV6_URLS};
+use providers::{list as list_providers, supports_delete, DEFAULT_IPV4_URLS, DEFAULT_IPV6_URLS};
 
 pub const ID: &str = "ddns";
 pub const TITLE: &str = "动态域名";
@@ -312,8 +312,12 @@ pub struct TaskState {
     pub webhook_ok: bool,
 }
 
-/// 把任务序列化为 JSON 对象，脱敏凭据并插入 `state`。
+/// 把任务序列化为 JSON 对象，脱敏凭据并插入缺省 `state`。
 pub fn task_view(task: &Task) -> Value {
+    task_view_with_state(task, None)
+}
+
+fn task_view_with_state(task: &Task, state: Option<&TaskState>) -> Value {
     let mut value = serde_json::to_value(task).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
         if let Some(credentials) = object.get_mut("credentials").and_then(Value::as_object_mut) {
@@ -323,9 +327,10 @@ pub fn task_view(task: &Task) -> Value {
                 }
             }
         }
+        let state = state.cloned().unwrap_or_default();
         object.insert(
             "state".into(),
-            serde_json::to_value(TaskState::default()).unwrap_or(Value::Null),
+            serde_json::to_value(state).unwrap_or(Value::Null),
         );
     }
     value
@@ -410,12 +415,44 @@ fn keep_secret(old: &str, updated: &mut String) {
     }
 }
 
+fn format_rfc3339(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |value| value.as_secs());
+    let days = (seconds / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    let second_of_day = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        second_of_day / 3600,
+        (second_of_day % 3600) / 60,
+        second_of_day % 60,
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32)
+}
+
 #[derive(Default)]
 struct ModuleState {
     store: Option<Store>,
     logs: Option<Arc<LogBuffer>>,
     settings: Settings,
     tasks: Vec<Task>,
+    task_states: HashMap<String, TaskState>,
     seq: u64,
     cancel: Arc<AtomicBool>,
     started: bool,
@@ -506,6 +543,19 @@ impl Module {
         Ok(out)
     }
 
+    fn view_locked(state: &ModuleState, task: &Task) -> Value {
+        task_view_with_state(task, state.task_states.get(&task.key))
+    }
+
+    fn view_for_key(state: &ModuleState, key: &str) -> Value {
+        state
+            .tasks
+            .iter()
+            .find(|task| task.key == key)
+            .map(|task| Self::view_locked(state, task))
+            .unwrap_or(Value::Null)
+    }
+
     fn handle_providers(&self) -> Response {
         json_response(json!(list_providers()))
     }
@@ -526,7 +576,11 @@ impl Module {
 
     fn handle_list(&self) -> Response {
         let state = Self::lock(&self.state);
-        let views = state.tasks.iter().map(task_view).collect::<Vec<_>>();
+        let views = state
+            .tasks
+            .iter()
+            .map(|task| Self::view_locked(&state, task))
+            .collect::<Vec<_>>();
         json_response(Value::Array(views))
     }
 
@@ -548,12 +602,7 @@ impl Module {
             state.tasks.remove(at);
             return json_error(500, format!("保存失败: {error}"));
         }
-        let view = state
-            .tasks
-            .iter()
-            .find(|task| task.key == key)
-            .map(task_view)
-            .unwrap_or(Value::Null);
+        let view = Self::view_for_key(&state, &key);
         json_response(view)
     }
 
@@ -579,12 +628,7 @@ impl Module {
             state.tasks.remove(position + 1);
             return json_error(500, format!("保存失败: {error}"));
         }
-        let view = state
-            .tasks
-            .iter()
-            .find(|task| task.key == key)
-            .map(task_view)
-            .unwrap_or(Value::Null);
+        let view = Self::view_for_key(&state, &key);
         json_response(view)
     }
 
@@ -608,7 +652,174 @@ impl Module {
             state.tasks[position] = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        json_response(task_view(&state.tasks[position]))
+        json_response(Self::view_locked(&state, &state.tasks[position]))
+    }
+
+    fn handle_records_layout(&self, request: &HttpRequest, key: &str) -> Response {
+        #[derive(Deserialize)]
+        struct Layout {
+            key: String,
+            group: String,
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            records: Vec<Layout>,
+        }
+        let mut body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        for layout in &mut body.records {
+            let group = match normalize_group(&layout.group) {
+                Ok(group) => group,
+                Err(error) => return json_error(400, error.0),
+            };
+            layout.group = group;
+        }
+
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let old = state.tasks[position].clone();
+        if body.records.len() != old.records.len() {
+            return json_error(400, "排序列表与条目数量不一致");
+        }
+        let mut by_key: HashMap<String, Record> = old
+            .records
+            .iter()
+            .cloned()
+            .map(|record| (record.key.clone(), record))
+            .collect();
+        let mut records = Vec::with_capacity(body.records.len());
+        for layout in body.records {
+            let Some(mut record) = by_key.remove(&layout.key) else {
+                return json_error(400, format!("排序列表包含未知或重复条目 {}", layout.key));
+            };
+            record.group = layout.group;
+            records.push(record);
+        }
+        state.tasks[position].records = records;
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks[position] = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        // 记录顺序与分组只影响展示，不重启任务，也不触发服务商同步。
+        json_response(Self::view_locked(&state, &state.tasks[position]))
+    }
+
+    fn handle_delete_record(&self, rec: &str, key: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        let Some(position) = state.tasks.iter().position(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let old = state.tasks[position].clone();
+        let mut updated = old.clone();
+        updated.records.retain(|record| record.key != rec);
+        if updated.records.len() == old.records.len() {
+            return json_error(404, "记录不存在");
+        }
+        if updated.records.is_empty() {
+            return json_error(400, "任务至少保留一条记录，如需全部删除请删除任务");
+        }
+        if let Err(error) = updated.validate_mut() {
+            return json_error(400, error.0);
+        }
+        state.tasks[position] = updated;
+        if let Err(error) = Self::save_locked(&state) {
+            state.tasks[position] = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(Self::view_locked(&state, &state.tasks[position]))
+    }
+
+    fn handle_sync(&self, request: &HttpRequest, key: &str) -> Response {
+        let force = query_flag(request, "force");
+        let mut state = Self::lock(&self.state);
+        let Some(task) = state.tasks.iter().find(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        if !state.settings.enable || !task.enable {
+            return json_error(400, "任务未运行");
+        }
+        let interval = task.interval;
+        let label = if task.name.trim().is_empty() {
+            task.provider.clone()
+        } else {
+            task.name.clone()
+        };
+        let now = SystemTime::now();
+        let next = now
+            .checked_add(Duration::from_secs(u64::try_from(interval).unwrap_or(0)))
+            .unwrap_or(now);
+        state.task_states.insert(
+            key.to_string(),
+            TaskState {
+                last_run: format_rfc3339(now),
+                next_run: format_rfc3339(next),
+                running: false,
+                records: BTreeMap::new(),
+                ..TaskState::default()
+            },
+        );
+        let logs = state.logs.clone();
+        if let Some(logs) = logs {
+            logs.push(
+                "info",
+                ID,
+                format!(
+                    "任务 {label} 请求同步（本地降级，force={}）",
+                    u8::from(force)
+                ),
+            );
+        }
+        // 本地降级：不调用任何服务商网络；真实 provider 同步协议待后续任务实现。
+        json_response(json!({"ok": true}))
+    }
+
+    fn handle_remote_delete(&self, request: &HttpRequest, key: &str) -> Response {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            records: Vec<String>,
+            task: Option<Task>,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let state = Self::lock(&self.state);
+        let Some(task) = state.tasks.iter().find(|task| task.key == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let stored = task.clone();
+        if let Some(mut candidate) = body.task {
+            candidate.key = key.to_string();
+            keep_secret(
+                &stored.credentials.secret,
+                &mut candidate.credentials.secret,
+            );
+            if let Err(error) = candidate.validate_mut() {
+                return json_error(400, error.0);
+            }
+        }
+        if !supports_delete(&stored.provider) {
+            return json_error(400, "该 DNS 服务商不支持删除解析记录");
+        }
+        let known: HashSet<&str> = stored
+            .records
+            .iter()
+            .map(|record| record.key.as_str())
+            .collect();
+        for record in &body.records {
+            if !known.contains(record.as_str()) {
+                return json_error(400, format!("记录 {record} 不存在"));
+            }
+        }
+        // Rust 尚无 provider 删除协议：此处不调用网络、不修改配置或运行状态，也不伪造删除结果。
+        // 真实删除协议待后续任务实现。
+        json_error(502, "DNS 服务商删除协议尚未实现")
     }
 
     fn handle_remove(&self, key: &str) -> Response {
@@ -622,6 +833,7 @@ impl Module {
             state.tasks = old;
             return json_error(500, format!("保存失败: {error}"));
         }
+        state.task_states.remove(key);
         json_response(json!({"ok": true}))
     }
 
@@ -749,6 +961,9 @@ impl Module {
         if let Err(error) = Self::save_locked(&state) {
             state.tasks = old;
             return json_error(500, format!("保存失败: {error}"));
+        }
+        for key in &keys {
+            state.task_states.remove(key);
         }
         json_response(json!({"deleted": keys.len()}))
     }
@@ -881,6 +1096,10 @@ impl ModuleTrait for Module {
             Route::new("POST", "tasks-delete"),
             Route::new("PUT", "tasks-group"),
             Route::new("GET", "tasks/{key}/secrets"),
+            Route::new("POST", "tasks/{key}/sync"),
+            Route::new("DELETE", "tasks/{key}/records/{rec}"),
+            Route::new("POST", "tasks/{key}/remote-delete"),
+            Route::new("PUT", "tasks/{key}/records-layout"),
             Route::new("GET", "providers"),
             Route::new("GET", "defaults"),
             Route::new("GET", "netinterfaces"),
@@ -914,11 +1133,35 @@ impl ModuleTrait for Module {
             ("PUT", ["tasks", key, "enable"]) => {
                 Some(self.handle_enable(request, key_or_param(request, key)))
             }
+            ("PUT", ["tasks", "records-layout"]) if request.param("key").is_some() => {
+                Some(self.handle_records_layout(request, request.param("key").unwrap_or_default()))
+            }
             ("PUT", ["tasks", key]) => {
                 Some(self.handle_update(request, key_or_param(request, key)))
             }
             ("DELETE", ["tasks", key]) => Some(self.handle_remove(key_or_param(request, key))),
+            ("POST", ["tasks", key, "sync"]) => {
+                Some(self.handle_sync(request, key_or_param(request, key)))
+            }
+            ("DELETE", ["tasks", key, "records", rec]) => {
+                Some(self.handle_delete_record(rec, key_or_param(request, key)))
+            }
+            ("POST", ["tasks", key, "remote-delete"]) => {
+                Some(self.handle_remote_delete(request, key_or_param(request, key)))
+            }
+            ("PUT", ["tasks", key, "records-layout"]) => {
+                Some(self.handle_records_layout(request, key_or_param(request, key)))
+            }
             // 兼容传输层把 key 放进 params、路径中只保留动作名的调用方式。
+            ("POST", ["tasks", "sync"]) if request.param("key").is_some() => {
+                Some(self.handle_sync(request, request.param("key").unwrap_or_default()))
+            }
+            ("DELETE", ["tasks", "records", rec]) if request.param("key").is_some() => {
+                Some(self.handle_delete_record(rec, request.param("key").unwrap_or_default()))
+            }
+            ("POST", ["tasks", "remote-delete"]) if request.param("key").is_some() => {
+                Some(self.handle_remote_delete(request, request.param("key").unwrap_or_default()))
+            }
             ("POST", ["tasks", "copy"]) if request.param("key").is_some() => {
                 Some(self.handle_copy(request, request.param("key").unwrap_or_default()))
             }
@@ -935,6 +1178,13 @@ fn key_or_param<'a>(request: &'a HttpRequest, key: &'a str) -> &'a str {
         .param("key")
         .filter(|value| !value.is_empty())
         .unwrap_or(key)
+}
+
+fn query_flag(request: &HttpRequest, name: &str) -> bool {
+    request.query.split('&').any(|pair| {
+        let mut parts = pair.splitn(2, '=');
+        parts.next() == Some(name) && parts.next() == Some("1")
+    })
 }
 
 fn json_response(value: Value) -> Response {
@@ -1002,16 +1252,59 @@ mod tests {
     }
 
     fn create_task(module: &Module, name: &str) -> String {
+        create_task_with_body(module, task_body(name))
+    }
+
+    fn create_task_with_body(module: &Module, task: Value) -> String {
         let response = module
-            .handle(&request(
-                "POST",
-                "/api/ddns/tasks",
-                task_body(name),
-                Vec::new(),
-            ))
+            .handle(&request("POST", "/api/ddns/tasks", task, Vec::new()))
             .unwrap();
         assert_eq!(response.status, 200);
         body(&response)["key"].as_str().unwrap().to_string()
+    }
+
+    fn task_record_keys(module: &Module, key: &str) -> Vec<String> {
+        let list = module
+            .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+            .unwrap();
+        let task = body(&list)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["key"] == key)
+            .unwrap()
+            .clone();
+        task["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["key"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn rfc3339_unix(value: &str) -> i64 {
+        let value = value.strip_suffix('Z').expect("时间应为 UTC");
+        let (date, time) = value.split_once('T').expect("时间格式无效");
+        let mut date = date.split('-');
+        let year = date.next().unwrap().parse::<i64>().unwrap();
+        let month = date.next().unwrap().parse::<i64>().unwrap();
+        let day = date.next().unwrap().parse::<i64>().unwrap();
+        let mut time = time.split(':');
+        let hour = time.next().unwrap().parse::<i64>().unwrap();
+        let minute = time.next().unwrap().parse::<i64>().unwrap();
+        let second = time.next().unwrap().parse::<i64>().unwrap();
+        let adjusted_year = year - i64::from(month <= 2);
+        let era = if adjusted_year >= 0 {
+            adjusted_year
+        } else {
+            adjusted_year - 399
+        } / 400;
+        let yoe = adjusted_year - era * 400;
+        let adjusted_month = month + if month > 2 { -3 } else { 9 };
+        let doy = (153 * adjusted_month + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        days * 86_400 + hour * 3600 + minute * 60 + second
     }
 
     #[test]
@@ -1067,7 +1360,7 @@ mod tests {
         assert_eq!(module.id(), ID);
         assert_eq!(module.title(), TITLE);
         let routes = module.routes();
-        assert_eq!(routes.len(), 16);
+        assert_eq!(routes.len(), 20);
         for path in ["providers", "defaults", "netinterfaces"] {
             assert!(routes
                 .iter()
@@ -1594,5 +1887,378 @@ mod tests {
                 .iter()
                 .all(|addr| addr.as_str().is_some_and(|addr| !addr.is_empty())));
         }
+    }
+
+    #[test]
+    fn records_layout_reorders_groups_without_syncing() {
+        let dir = temp_dir();
+        let module = init_module(&dir);
+        let mut task = task_body("layout");
+        task["records"] = json!([
+            {"zone": "a.example.com", "type": "A", "value": "192.0.2.1"},
+            {"zone": "b.example.com", "type": "A", "value": "192.0.2.2"},
+            {"zone": "c.example.com", "type": "A", "value": "192.0.2.3"},
+        ]);
+        let key = create_task_with_body(&module, task);
+        let keys = task_record_keys(&module, &key);
+        assert_eq!(keys.len(), 3);
+
+        let valid = json!({
+            "records": [
+                {"key": keys[2], "group": "第三组"},
+                {"key": keys[0], "group": "第一组"},
+                {"key": keys[1], "group": ""},
+            ]
+        });
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/records-layout"),
+                valid.clone(),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let view = body(&response);
+        let records = view["records"].as_array().unwrap();
+        assert_eq!(records[0]["key"], keys[2]);
+        assert_eq!(records[0]["group"], "第三组");
+        assert_eq!(records[1]["key"], keys[0]);
+        assert_eq!(records[1]["group"], "第一组");
+        assert_eq!(records[2]["key"], keys[1]);
+        assert_eq!(records[2]["group"], "");
+        assert_eq!(view["credentials"]["secret"], SECRET_MASK);
+        assert_eq!(
+            view["state"],
+            body(
+                &module
+                    .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+                    .unwrap()
+            )[0]["state"]
+        );
+        assert!(module.logs().unwrap().lines(10).is_empty());
+
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("ddns.json")).unwrap()).unwrap();
+        assert_eq!(persisted["tasks"][0]["records"][0]["key"], keys[2]);
+        assert_eq!(persisted["tasks"][0]["records"][0]["group"], "第三组");
+
+        let mut too_long = valid.clone();
+        too_long["records"][0]["group"] = json!("x".repeat(MAX_GROUP_LEN + 1));
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/records-layout"),
+                too_long,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let mut unknown = valid.clone();
+        unknown["records"][0]["key"] = json!("missing");
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/records-layout"),
+                unknown,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let mut duplicate = valid.clone();
+        duplicate["records"][1]["key"] = duplicate["records"][0]["key"].clone();
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/records-layout"),
+                duplicate,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/records-layout"),
+                json!({"records": [{"key": keys[0], "group": ""}]}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/ddns/tasks/missing/records-layout",
+                valid,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_record_validates_and_returns_task_view() {
+        let dir = temp_dir();
+        let module = init_module(&dir);
+        let mut task = task_body("delete-record");
+        task["records"] = json!([
+            {"zone": "a.example.com", "type": "A", "value": "192.0.2.1"},
+            {"zone": "b.example.com", "type": "A", "value": "192.0.2.2"},
+        ]);
+        let key = create_task_with_body(&module, task);
+        let keys = task_record_keys(&module, &key);
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                &format!("/api/ddns/tasks/{key}/records/missing"),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                &format!("/api/ddns/tasks/{key}/records/{}", keys[1]),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let view = body(&response);
+        assert_eq!(view["key"], key);
+        assert_eq!(view["credentials"]["secret"], SECRET_MASK);
+        assert_eq!(view["records"].as_array().unwrap().len(), 1);
+        assert_eq!(view["records"][0]["key"], keys[0]);
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                &format!("/api/ddns/tasks/{key}/records/{}", keys[0]),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                "/api/ddns/tasks/missing/records/r1",
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_updates_local_state_and_logs_without_provider_network() {
+        let dir = temp_dir();
+        let module = init_module(&dir);
+        let mut task = task_body("sync-task");
+        task["enable"] = json!(true);
+        task["interval"] = json!(60);
+        let key = create_task_with_body(&module, task);
+
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/ddns/tasks/missing/sync",
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/ddns/settings",
+                json!({"enable": false, "deleteRemote": false}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let response = module
+            .handle(&request(
+                "POST",
+                &format!("/api/ddns/tasks/{key}/sync"),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"], "任务未运行");
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/ddns/settings",
+                json!({"enable": true, "deleteRemote": false}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/enable"),
+                json!({"enable": false}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let response = module
+            .handle(&request(
+                "POST",
+                &format!("/api/ddns/tasks/{key}/sync"),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"], "任务未运行");
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}/enable"),
+                json!({"enable": true}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let mut sync = request(
+            "POST",
+            &format!("/api/ddns/tasks/{key}/sync"),
+            json!({}),
+            Vec::new(),
+        );
+        sync.query = "force=1".into();
+        let response = module.handle(&sync).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(body(&response), json!({"ok": true}));
+
+        let list = module
+            .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+            .unwrap();
+        let state = &body(&list)[0]["state"];
+        let last_run = state["lastRun"].as_str().unwrap();
+        let next_run = state["nextRun"].as_str().unwrap();
+        assert!(last_run.ends_with('Z'));
+        assert!(next_run.ends_with('Z'));
+        assert_eq!(rfc3339_unix(next_run) - rfc3339_unix(last_run), 60);
+        assert_eq!(state["running"], false);
+        assert_eq!(state["records"], json!({}));
+        assert_eq!(state["ipv4"], "");
+        assert_eq!(state["ipv6"], "");
+        assert_eq!(state["webhookAt"], "");
+
+        let logs = module.logs().unwrap().module_lines(ID, 10);
+        assert!(logs.iter().any(|entry| {
+            entry.level == "info"
+                && entry.source == ID
+                && entry.message.contains("force=1")
+                && entry.message.contains("sync-task")
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_delete_validates_then_returns_unimplemented_error() {
+        let dir = temp_dir();
+        let module = init_module(&dir);
+        let mut task = task_body("remote-delete");
+        task["records"] = json!([
+            {"zone": "a.example.com", "type": "A", "value": "192.0.2.1"},
+            {"zone": "b.example.com", "type": "A", "value": "192.0.2.2"},
+        ]);
+        let key = create_task_with_body(&module, task);
+        let keys = task_record_keys(&module, &key);
+        let path = format!("/api/ddns/tasks/{key}/remote-delete");
+
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/ddns/tasks/missing/remote-delete",
+                json!({"records": []}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+
+        let response = module
+            .handle(&request(
+                "POST",
+                &path,
+                json!({"records": ["missing"]}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let mut invalid_task = task_body("invalid");
+        invalid_task["interval"] = json!(10);
+        invalid_task["credentials"]["secret"] = json!(SECRET_MASK);
+        let response = module
+            .handle(&request(
+                "POST",
+                &path,
+                json!({"records": [], "task": invalid_task}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+
+        let mut unsupported = task_body("unsupported");
+        unsupported["provider"] = json!("duckdns");
+        let unsupported_key = create_task_with_body(&module, unsupported);
+        let response = module
+            .handle(&request(
+                "POST",
+                &format!("/api/ddns/tasks/{unsupported_key}/remote-delete"),
+                json!({"records": []}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"], "该 DNS 服务商不支持删除解析记录");
+
+        let mut candidate = task_body("remote-delete");
+        candidate["credentials"]["secret"] = json!(SECRET_MASK);
+        let before = module
+            .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+            .unwrap();
+        let before_body = body(&before);
+        let before_file = std::fs::read_to_string(dir.join("ddns.json")).unwrap();
+        let response = module
+            .handle(&request(
+                "POST",
+                &path,
+                json!({"records": [], "task": candidate}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 502);
+        assert_eq!(body(&response)["error"], "DNS 服务商删除协议尚未实现");
+        let after = module
+            .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+            .unwrap();
+        assert_eq!(body(&after), before_body);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ddns.json")).unwrap(),
+            before_file
+        );
+        assert_eq!(keys.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
