@@ -742,6 +742,89 @@ impl AppHandler {
         response
     }
 
+    fn handle_password_login(&self, request: &Request) -> Response {
+        let Some(auth) = self.auth.as_ref() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let username = body
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let code = body
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let result = {
+            let mut accounts = auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            accounts.login_with_code(client_ip(request), &username, &password, code.as_deref())
+        };
+        let session = match result {
+            Ok(session) => session,
+            Err(error) if matches!(error, AuthError::TotpRequired) => {
+                let message = error.to_string();
+                return Response::json(
+                    401,
+                    json!({"error": message, "totpRequired": true}).to_string(),
+                );
+            }
+            Err(error) if matches!(error, AuthError::Locked | AuthError::Busy) => {
+                return json_error(429, &error.to_string())
+            }
+            Err(error) => return json_error(401, &error.to_string()),
+        };
+        let mut response = json_response(json!({
+            "username": username,
+            "expires": rfc3339_from_unix(session.expires),
+        }));
+        let secure = if request_secure(request) {
+            "; Secure"
+        } else {
+            ""
+        };
+        response.headers.push((
+            "set-cookie".into(),
+            format!(
+                "{COOKIE_NAME}={}; Path=/; Expires={}; HttpOnly; SameSite=Strict{secure}",
+                session.token,
+                http_date_from_unix(session.expires)
+            ),
+        ));
+        response
+    }
+
+    fn handle_logout(&self, request: &Request) -> Response {
+        let token = token_from_request(request).to_owned();
+        if let Some(auth) = self.auth.as_ref() {
+            if !token.is_empty() {
+                let mut accounts = auth
+                    .accounts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = accounts.revoke(&token);
+            }
+        }
+        let mut response = json_response(json!({"ok": true}));
+        response.headers.push((
+            "set-cookie".into(),
+            format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+        ));
+        response
+    }
+
     fn handle_account_put(&self, request: &Request) -> Response {
         let Some(auth) = self.auth.as_ref() else {
             return json_error(401, "未登录或登录已过期");
@@ -795,6 +878,8 @@ impl AppHandler {
 
     fn handle_admin_post(&self, app: &mut App, path: &str, request: &Request) -> Option<Response> {
         match path {
+            "/api/login" => Some(self.handle_password_login(request)),
+            "/api/logout" => Some(self.handle_logout(request)),
             "/api/account/password-check" => Some(self.handle_password_check(request)),
             "/api/account/passkeys/begin" => Some(self.handle_passkey_begin(request)),
             "/api/account/passkeys" => Some(self.handle_passkey_register(request)),
@@ -3830,8 +3915,75 @@ mod tests {
                 .handler
                 .handle(&Request::new("POST", "/api/login"))
                 .status,
-            404
+            400
         );
+    }
+
+    #[test]
+    fn password_login_endpoint_creates_session() {
+        let fixtures = auth_fixtures();
+        let mut login = Request::new("POST", "/api/login");
+        login.body = serde_json::to_vec(&json!({
+            "username": "admin",
+            "password": DEFAULT_PASSWORD,
+        }))
+        .unwrap();
+        let response = fixtures.handler.handle(&login);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["username"], json!("admin"));
+        let token = cookie_token(&response);
+        let mut session = Request::new("GET", "/api/status");
+        session
+            .headers
+            .push(("cookie".into(), format!("gately_token={token}")));
+        assert_eq!(fixtures.handler.handle(&session).status, 200);
+
+        let mut logout = bearer("POST", "/api/logout", &token);
+        logout.body = serde_json::to_vec(&json!({})).unwrap();
+        let logged_out = fixtures.handler.handle(&logout);
+        assert_eq!(logged_out.status, 200);
+        assert_eq!(fixtures.handler.handle(&session).status, 401);
+
+        let anonymous_logout = fixtures
+            .handler
+            .handle(&Request::new("POST", "/api/logout"));
+        assert_eq!(anonymous_logout.status, 200);
+        assert_eq!(json_body(&anonymous_logout), json!({"ok": true}));
+    }
+
+    #[test]
+    fn password_login_endpoint_rejects_disabled_password_login() {
+        let fixtures = auth_fixtures();
+        {
+            let auth = fixtures.handler.auth.as_ref().unwrap();
+            auth.accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .add_passkey(
+                    DEFAULT_PASSWORD,
+                    json!({
+                        "id": "cred-1",
+                        "name": "test key",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }),
+                )
+                .unwrap();
+        }
+        let disabled = fixtures.handler.handle(&bearer_json(
+            "PUT",
+            "/api/account/password-login",
+            &fixtures.session,
+            json!({"password": DEFAULT_PASSWORD, "disabled": true}),
+        ));
+        assert_eq!(disabled.status, 200);
+
+        let mut login = Request::new("POST", "/api/login");
+        login.body = serde_json::to_vec(&json!({
+            "username": "admin",
+            "password": DEFAULT_PASSWORD,
+        }))
+        .unwrap();
+        assert_eq!(fixtures.handler.handle(&login).status, 401);
     }
 
     #[test]
