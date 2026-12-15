@@ -269,6 +269,49 @@ impl AppHandler {
             .to_owned()
     }
 
+    /// 日志接口与 Go 一样在输出边界翻译错误响应；导出内容由逐条翻译处理。
+    fn finish_log_response(&self, request: &Request, mut response: Response) -> Response {
+        let path = {
+            let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+            app.strip_safe_path(&request.path)
+                .unwrap_or(&request.path)
+                .to_owned()
+        };
+        let is_log = path == "/api/logs"
+            || path.starts_with("/api/logs/")
+            || path.ends_with("/logs")
+            || path.contains("/logs/");
+        if !is_log {
+            return response;
+        }
+        let lang = log_lang(request);
+        if lang == Lang::ZhCN {
+            return response;
+        }
+        let content_type = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("");
+        let body = String::from_utf8(response.body)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        if let Some(translated) = gately_i18n::translate_response_body(
+            lang,
+            &path,
+            content_type,
+            response.status,
+            &body,
+            request.method.eq_ignore_ascii_case("GET"),
+            false,
+        ) {
+            response.body = translated.into_bytes();
+        } else {
+            response.body = body.into_bytes();
+        }
+        response
+    }
+
     fn authenticate(&self, request: &Request) -> Result<Request, Response> {
         let Some(auth) = self.auth.as_ref() else {
             return Ok(request.clone());
@@ -1491,8 +1534,32 @@ fn json_response(value: Value) -> Response {
     Response::json(200, value.to_string())
 }
 
-fn logs_sources(buffer: &LogBuffer) -> Response {
-    json_response(json!(buffer.sources()))
+fn log_lang(request: &Request) -> Lang {
+    gately_i18n::request_lang(request.header("accept-language").unwrap_or(""))
+}
+
+fn needs_log_redaction(request: &Request, name: &str) -> bool {
+    let Some(identity) = request.identity.as_ref() else {
+        return false;
+    };
+    if identity.role == ROLE_ADMIN {
+        return false;
+    }
+    let write = if name == "system" {
+        "logs:write".to_string()
+    } else {
+        format!("{name}:write")
+    };
+    !matches_scopes(&identity.scopes, &write)
+}
+
+fn logs_sources(buffer: &LogBuffer, lang: Lang) -> Response {
+    let sources = buffer
+        .sources()
+        .into_iter()
+        .map(|source| gately_i18n::tr_log_source(lang, &source))
+        .collect::<Vec<_>>();
+    json_response(json!(sources))
 }
 
 fn logs_delete(buffer: &LogBuffer) -> Response {
@@ -1884,20 +1951,21 @@ fn serve_static(request: &Request, path: &str) -> Response {
 
 impl Handler for AppHandler {
     fn handle(&self, request: &Request) -> Response {
-        let request = match self.authenticate(request) {
+        let authenticated = match self.authenticate(request) {
             Ok(request) => request,
-            Err(response) => return response,
+            Err(response) => return self.finish_log_response(request, response),
         };
-        if let Some(response) = self.handle_admin(&request) {
-            return response;
-        }
-        if self.is_static_get(&request) {
-            return self.handle_static(&request);
-        }
-        self.app
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .handle_request(&request)
+        let response = if let Some(response) = self.handle_admin(&authenticated) {
+            response
+        } else if self.is_static_get(&authenticated) {
+            self.handle_static(&authenticated)
+        } else {
+            self.app
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .handle_request(&authenticated)
+        };
+        self.finish_log_response(&authenticated, response)
     }
 
     fn websocket(&self, request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
@@ -2462,32 +2530,44 @@ impl App {
 
         let method = request.method.as_str();
         match tail {
-            "" if method.eq_ignore_ascii_case("GET") => Some(self.logs_get(buffer, &request.query)),
+            "" if method.eq_ignore_ascii_case("GET") => Some(self.logs_get(buffer, name, request)),
             // Go 与契约只给系统日志提供读取接口；清空仅限模块日志。
             "" if method.eq_ignore_ascii_case("DELETE") && name != "system" => {
                 Some(logs_delete(buffer))
             }
-            "/sources" if method.eq_ignore_ascii_case("GET") => Some(logs_sources(buffer)),
+            "/sources" if method.eq_ignore_ascii_case("GET") => {
+                Some(logs_sources(buffer, log_lang(request)))
+            }
             "/export" if method.eq_ignore_ascii_case("GET") => {
-                Some(self.logs_export(buffer, name, &request.query))
+                Some(self.logs_export(buffer, name, request))
             }
             _ => None,
         }
     }
 
-    fn logs_get(&self, buffer: &LogBuffer, raw_query: &str) -> Response {
-        let query = match log_api::LogQuery::parse(raw_query) {
+    fn logs_get(&self, buffer: &LogBuffer, name: &str, request: &Request) -> Response {
+        let query = match log_api::LogQuery::parse(&request.query) {
             Ok(query) => query,
             Err(message) => return json_error(400, &message),
         };
-        let entries = buffer.query(query.since, query.before, query.limit, |entry| {
-            query.filter.matches(entry)
+        let store = gately_banlist::default_store();
+        let mut entries = buffer.query(query.since, query.before, query.limit, |entry| {
+            query.filter.matches_with(entry, &|ip| store.banned(ip))
         });
+        let redact = needs_log_redaction(request, name);
+        let lang = log_lang(request);
+        for entry in &mut entries {
+            if redact {
+                *entry = log_api::redact_log_entry(entry);
+            }
+            *entry = log_api::translate_log_entry(lang, entry);
+        }
         let values: Vec<Value> = entries.iter().map(log_api::log_to_json).collect();
         json_response(json!(values))
     }
 
-    fn logs_export(&self, buffer: &LogBuffer, name: &str, raw_query: &str) -> Response {
+    fn logs_export(&self, buffer: &LogBuffer, name: &str, request: &Request) -> Response {
+        let raw_query = &request.query;
         let raw_format = log_api::query_value(raw_query, "format");
         let format = if raw_format.is_empty() {
             "jsonl".to_owned()
@@ -2501,7 +2581,19 @@ impl App {
             Ok(filter) => filter,
             Err(message) => return json_error(400, &message),
         };
-        let entries = buffer.query(0, 0, 0, |entry| filter.matches(entry));
+        let lang = Lang::parse(&log_api::query_value(raw_query, "lang"))
+            .unwrap_or_else(|| log_lang(request));
+        let store = gately_banlist::default_store();
+        let mut entries = buffer.query(0, 0, 0, |entry| {
+            filter.matches_with(entry, &|ip| store.banned(ip))
+        });
+        let redact = needs_log_redaction(request, name);
+        for entry in &mut entries {
+            if redact {
+                *entry = log_api::redact_log_entry(entry);
+            }
+            *entry = log_api::translate_log_entry(lang, entry);
+        }
         let (body, content_type, extension) = if format == "csv" {
             (
                 log_api::encode_csv(&entries),
@@ -3798,13 +3890,15 @@ mod tests {
         compute_security, listen_exposed, request_from_public, resolve_enabled, unix_now,
         validate_disabled, App, AppHandler, Options, RouteStatus, Snapshot,
     };
+    use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
     use gately_auth::{
         webauthn::test_support::SoftKey, AccountManager, COOKIE_NAME, DEFAULT_PASSWORD,
+        ROLE_READONLY,
     };
     use gately_config::Store;
     use gately_http::Handler;
-    use gately_module::{Module, ModuleError, Request, Response, Route, Runtime};
+    use gately_module::{Identity, Module, ModuleError, Request, Response, Route, Runtime};
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard};
@@ -4346,6 +4440,96 @@ mod tests {
         assert_eq!(json_body(&deleted), json!({"ok": true}));
         let empty = handler.handle(&log_request("GET", "/api/cron/logs", ""));
         assert_eq!(json_body(&empty), json!([]));
+    }
+
+    #[test]
+    fn logs_hide_banned_uses_live_banlist() {
+        let mut opts = Options::new(temp_config_dir("logs-hide-banned"));
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        let app = App::new(opts).unwrap();
+        let logs = Arc::clone(app.module_logs("cron").unwrap());
+        let mut fields = HashMap::new();
+        fields.insert("ip".to_owned(), "198.51.100.77".to_owned());
+        logs.push_fields("info", "request", "banned source", fields);
+        logs.push("info", "request", "other source");
+        let handler = AppHandler::new(app);
+        let store = gately_banlist::default_store();
+        let options = gately_banlist::Options {
+            permanent: true,
+            force: true,
+            ..gately_banlist::Options::default()
+        };
+        store.ban("198.51.100.77", options).unwrap();
+
+        let hidden = handler.handle(&log_request("GET", "/api/cron/logs", "hideBanned=1"));
+        let hidden: Value = serde_json::from_slice(&hidden.body).unwrap();
+        assert_eq!(hidden.as_array().unwrap().len(), 1);
+        assert_eq!(hidden[0]["message"], "other source");
+
+        let all = handler.handle(&log_request("GET", "/api/cron/logs", ""));
+        let all: Value = serde_json::from_slice(&all.body).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+
+        assert!(store.unban("198.51.100.77"));
+        let visible = handler.handle(&log_request("GET", "/api/cron/logs", "hideBanned=1"));
+        let visible: Value = serde_json::from_slice(&visible.body).unwrap();
+        assert_eq!(visible.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn logs_translate_and_redact_for_read_only_views() {
+        let mut opts = Options::new(temp_config_dir("logs-translate-redact"));
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        let app = App::new(opts).unwrap();
+        let logs = Arc::clone(app.module_logs("cron").unwrap());
+        let mut fields = HashMap::new();
+        fields.insert("password".to_owned(), "hunter2".to_owned());
+        fields.insert("site".to_owned(), "动态域名".to_owned());
+        logs.push_fields("info", "动态域名", "动态域名", fields);
+        let handler = AppHandler::new(app);
+
+        let mut admin_request = log_request("GET", "/api/cron/logs", "");
+        admin_request
+            .headers
+            .push(("accept-language".to_owned(), "zh-CN".to_owned()));
+        let admin = handler.handle(&admin_request);
+        let admin: Value = serde_json::from_slice(&admin.body).unwrap();
+        assert_eq!(admin[0]["message"], "动态域名");
+        assert_eq!(admin[0]["fields"]["password"], "hunter2");
+
+        let mut readonly_request = log_request("GET", "/api/cron/logs", "");
+        readonly_request
+            .headers
+            .push(("accept-language".to_owned(), "en".to_owned()));
+        readonly_request = readonly_request.with_identity(Identity {
+            user: "viewer".to_owned(),
+            role: ROLE_READONLY.to_owned(),
+            scopes: Vec::new(),
+        });
+        let readonly = handler.handle(&readonly_request);
+        let readonly: Value = serde_json::from_slice(&readonly.body).unwrap();
+        assert_eq!(readonly[0]["message"], "Dynamic DNS");
+        assert_eq!(readonly[0]["source"], "Dynamic DNS");
+        assert_eq!(readonly[0]["fields"]["site"], "Dynamic DNS");
+        assert_eq!(readonly[0]["fields"]["password"], log_api::SECRET_MASK);
+
+        let mut export_request =
+            log_request("GET", "/api/cron/logs/export", "format=jsonl&lang=en");
+        export_request = export_request.with_identity(Identity {
+            user: "viewer".to_owned(),
+            role: ROLE_READONLY.to_owned(),
+            scopes: Vec::new(),
+        });
+        let exported = handler.handle(&export_request);
+        let exported = String::from_utf8_lossy(&exported.body);
+        assert!(exported.contains("\"message\":\"Dynamic DNS\""));
+        assert!(exported.contains("\"password\":\"********\""));
     }
 
     #[test]

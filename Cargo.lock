@@ -290,6 +290,7 @@ dependencies = [
  "gately-apitoken",
  "gately-applyhold",
  "gately-auth",
+ "gately-banlist",
  "gately-config",
  "gately-core",
  "gately-http",
@@ -300,6 +301,7 @@ dependencies = [
  "gately-openports",
  "gately-servername",
  "getrandom",
+ "regex",
  "serde",
  "serde_json",
 ]

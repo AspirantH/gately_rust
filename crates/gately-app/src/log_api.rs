@@ -2,7 +2,9 @@
 //!
 //! 这里是纯数据处理，不依赖 HTTP 传输层；路由分发在 `lib.rs` 中完成。
 
+use gately_i18n::Lang;
 use gately_logbuf::{LogEntry, FIELD_LISTENER};
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -126,7 +128,8 @@ impl LogFilter {
         })
     }
 
-    pub(crate) fn matches(&self, entry: &LogEntry) -> bool {
+    /// 与 Go 的 `HideIP` 一致：`hideBanned` 时按传入的实时封禁判定隐藏日志。
+    pub(crate) fn matches_with(&self, entry: &LogEntry, banned: &dyn Fn(IpAddr) -> bool) -> bool {
         if let Some(min) = self.min_level {
             if level_rank(&entry.level).unwrap_or(0) < min {
                 return false;
@@ -145,13 +148,23 @@ impl LogFilter {
                 return false;
             }
         }
-        if self.hide_banned
-            && entry
+        if self.hide_banned {
+            if entry
                 .fields
                 .get(FIELD_DENY)
                 .is_some_and(|value| value == DENY_BAN)
-        {
-            return false;
+            {
+                return false;
+            }
+            if let Some(ip) = entry
+                .fields
+                .get(FIELD_IP)
+                .and_then(|value| value.parse::<IpAddr>().ok())
+            {
+                if banned(ip) {
+                    return false;
+                }
+            }
         }
         if self.hide_admin
             && entry
@@ -812,6 +825,196 @@ fn address_tokens(message: &str) -> Vec<&str> {
         .collect()
 }
 
+/// 只读身份看到的凭据掩码，和 Go 版 `crud.SecretMask` 一致。
+pub(crate) const SECRET_MASK: &str = "********";
+
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwordhash",
+    "secret",
+    "token",
+    "authsecret",
+    "privatekey",
+    "passphrase",
+    "clientsecret",
+    "apitoken",
+    "secretkey",
+    "adminpassword",
+    "totpsecret",
+    "psk",
+    "sessionsecret",
+    "agenttoken",
+    "authkey",
+    "setupkey",
+    "networksecret",
+    "enckey",
+    "hmackey",
+    "eabhmac",
+    "dashboardpwd",
+    "consumerkey",
+    "twofakey",
+    "signingkey",
+    "keypem",
+    "authmarkerkey",
+    "cipherkey",
+];
+const OPAQUE_KEYS: &[&str] = &["command", "script", "shutdowncommand", "extraconfig"];
+const HEADER_KEYS: &[&str] = &["headers", "requestheaders", "responseheaders"];
+
+fn is_secret_key(key: &str) -> bool {
+    SECRET_KEYS.contains(&key)
+        || (key.contains("password") && !key.starts_with("has") && !key.ends_with("enabled"))
+}
+
+fn token_like(segment: &str) -> bool {
+    if segment.len() < 16 {
+        return false;
+    }
+    let letter = segment.bytes().any(|byte| byte.is_ascii_alphabetic());
+    let digit = segment.bytes().any(|byte| byte.is_ascii_digit());
+    letter && digit
+}
+
+fn redact_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split];
+    let suffix = &rest[split..];
+    let authority = if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        if let Some((user, _)) = userinfo.split_once(':') {
+            format!("{user}:{SECRET_MASK}@{host}")
+        } else {
+            authority.to_string()
+        }
+    } else {
+        authority.to_string()
+    };
+    let (before_fragment, fragment) = suffix.split_once('#').unwrap_or((suffix, ""));
+    let (path, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    let path = path
+        .split('/')
+        .map(|segment| {
+            if token_like(segment) {
+                SECRET_MASK
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        query
+            .split('&')
+            .map(|pair| {
+                let key = pair.split('=').next().unwrap_or(pair);
+                format!("{key}={SECRET_MASK}")
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    if !fragment.is_empty() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+fn redact_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let Ok(pattern) = Regex::new(r#"[A-Za-z][A-Za-z0-9+.-]*://[^\s"'<>]+"#) else {
+        return text.to_string();
+    };
+    pattern
+        .replace_all(text, |captures: &regex::Captures| redact_url(&captures[0]))
+        .into_owned()
+}
+
+fn redact_labelled_lines(
+    text: &str,
+    separator: char,
+    space_after: bool,
+    empty_prefix_kept: bool,
+) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        let masked = match body.split_once(separator) {
+            Some((name, value)) if !value.trim().is_empty() => {
+                if space_after {
+                    format!("{name}{separator} {SECRET_MASK}")
+                } else {
+                    format!("{name}{separator}{SECRET_MASK}")
+                }
+            }
+            Some(_) => body.to_string(),
+            None if !body.trim().is_empty() && !empty_prefix_kept => SECRET_MASK.to_string(),
+            None => body.to_string(),
+        };
+        out.push_str(&masked);
+        out.push_str(ending);
+    }
+    out
+}
+
+/// 只读身份的日志条目脱敏；不修改缓冲区中的原始记录。
+pub(crate) fn redact_log_entry(entry: &LogEntry) -> LogEntry {
+    let mut out = entry.clone();
+    out.source = redact_text(&out.source);
+    out.message = redact_text(&out.message);
+    for (key, value) in out.fields.iter_mut() {
+        let lower = key.to_ascii_lowercase();
+        if is_secret_key(&lower) || OPAQUE_KEYS.contains(&lower.as_str()) || lower.contains("args")
+        {
+            if !value.is_empty() {
+                *value = SECRET_MASK.to_string();
+            }
+            continue;
+        }
+        if HEADER_KEYS.contains(&lower.as_str()) {
+            *value = redact_labelled_lines(value, ':', true, false);
+            continue;
+        }
+        if lower.ends_with("env") {
+            *value = redact_labelled_lines(value, '=', false, false);
+            continue;
+        }
+        if lower == "users" {
+            *value = redact_labelled_lines(value, ':', false, true);
+            continue;
+        }
+        *value = redact_text(value);
+    }
+    out
+}
+
+/// 按请求语言翻译日志的输出字段；源语言直接返回原记录。
+pub(crate) fn translate_log_entry(lang: Lang, entry: &LogEntry) -> LogEntry {
+    if lang == Lang::ZhCN {
+        return entry.clone();
+    }
+    let mut out = entry.clone();
+    out.message = gately_i18n::tr_lines(lang, &out.message);
+    out.source = gately_i18n::tr(lang, &out.source);
+    for value in out.fields.values_mut() {
+        *value = gately_i18n::tr(lang, value);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,5 +1060,103 @@ mod tests {
         assert_eq!(csv_escape(" 1"), "' 1");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn redacts_secrets_for_read_only_views() {
+        let mut fields = HashMap::new();
+        fields.insert("password".to_owned(), "hunter2".to_owned());
+        fields.insert(
+            "command".to_owned(),
+            "curl -H 'Authorization: Bearer x'".to_owned(),
+        );
+        fields.insert(
+            "headers".to_owned(),
+            "Authorization: Bearer x\nAccept: */*".to_owned(),
+        );
+        fields.insert(
+            "url".to_owned(),
+            "https://user:pass@example.test/Abc1234567890123?token=abc#frag".to_owned(),
+        );
+        fields.insert("users".to_owned(), "admin:hunter2".to_owned());
+        let entry = LogEntry {
+            seq: 1,
+            time: 1,
+            level: "info".to_owned(),
+            source: "动态域名".to_owned(),
+            message: "visit https://user:pass@example.test/a?token=abc".to_owned(),
+            fields,
+        };
+        let redacted = redact_log_entry(&entry);
+        assert_eq!(redacted.fields["password"], SECRET_MASK);
+        assert_eq!(redacted.fields["command"], SECRET_MASK);
+        assert_eq!(
+            redacted.fields["headers"],
+            format!("Authorization: {SECRET_MASK}\nAccept: {SECRET_MASK}")
+        );
+        assert_eq!(
+            redacted.fields["url"],
+            format!(
+                "https://user:{SECRET_MASK}@example.test/{SECRET_MASK}?token={SECRET_MASK}#frag"
+            )
+        );
+        assert_eq!(redacted.fields["users"], format!("admin:{SECRET_MASK}"));
+        assert!(redacted.message.contains("user:********@example.test"));
+        assert!(redacted.message.contains("token=********"));
+        assert_eq!(entry.fields["password"], "hunter2");
+    }
+
+    #[test]
+    fn translates_log_fields_without_mutating_source() {
+        let mut fields = HashMap::new();
+        fields.insert("site".to_owned(), "动态域名".to_owned());
+        let entry = LogEntry {
+            seq: 1,
+            time: 1,
+            level: "info".to_owned(),
+            source: "动态域名".to_owned(),
+            message: "动态域名".to_owned(),
+            fields,
+        };
+        let translated = translate_log_entry(Lang::En, &entry);
+        assert_eq!(translated.source, "Dynamic DNS");
+        assert_eq!(translated.message, "Dynamic DNS");
+        assert_eq!(translated.fields["site"], "Dynamic DNS");
+        assert_eq!(entry.source, "动态域名");
+        assert_eq!(translate_log_entry(Lang::ZhCN, &entry).source, "动态域名");
+    }
+
+    #[test]
+    fn hide_banned_uses_live_ip_predicate() {
+        let filter =
+            LogFilter::parse(&parse_query("hideBanned=1")).expect("hideBanned 参数应可解析");
+        let mut fields = HashMap::new();
+        fields.insert(FIELD_IP.to_owned(), "203.0.113.7".to_owned());
+        let entry = LogEntry {
+            seq: 1,
+            time: 1,
+            level: "info".to_owned(),
+            source: "test".to_owned(),
+            message: "request".to_owned(),
+            fields,
+        };
+        assert!(filter.matches_with(&entry, &|_| false));
+        assert!(!filter.matches_with(&entry, &|ip| ip.to_string() == "203.0.113.7"));
+
+        let mut bad_fields = HashMap::new();
+        bad_fields.insert(FIELD_IP.to_owned(), "bad-ip".to_owned());
+        let bad_entry = LogEntry {
+            fields: bad_fields,
+            ..entry.clone()
+        };
+        assert!(filter.matches_with(&bad_entry, &|_| true));
+
+        let mut denied = HashMap::new();
+        denied.insert(FIELD_DENY.to_owned(), DENY_BAN.to_owned());
+        let denied_entry = LogEntry {
+            fields: denied,
+            ..entry
+        };
+        assert!(!filter.matches_with(&denied_entry, &|_| false));
     }
 }
