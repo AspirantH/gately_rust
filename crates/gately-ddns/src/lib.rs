@@ -16,6 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod netinterfaces;
+mod providers;
+
+use netinterfaces::list as list_net_interfaces;
+use providers::{list as list_providers, DEFAULT_IPV4_URLS, DEFAULT_IPV6_URLS};
+
 pub const ID: &str = "ddns";
 pub const TITLE: &str = "动态域名";
 
@@ -500,6 +506,24 @@ impl Module {
         Ok(out)
     }
 
+    fn handle_providers(&self) -> Response {
+        json_response(json!(list_providers()))
+    }
+
+    fn handle_defaults(&self) -> Response {
+        json_response(json!({
+            "ipv4URLs": DEFAULT_IPV4_URLS,
+            "ipv6URLs": DEFAULT_IPV6_URLS,
+        }))
+    }
+
+    fn handle_netinterfaces(&self) -> Response {
+        match list_net_interfaces() {
+            Ok(interfaces) => json_response(json!(interfaces)),
+            Err(error) => json_error(500, format!("读取网卡失败: {error}")),
+        }
+    }
+
     fn handle_list(&self) -> Response {
         let state = Self::lock(&self.state);
         let views = state.tasks.iter().map(task_view).collect::<Vec<_>>();
@@ -857,6 +881,9 @@ impl ModuleTrait for Module {
             Route::new("POST", "tasks-delete"),
             Route::new("PUT", "tasks-group"),
             Route::new("GET", "tasks/{key}/secrets"),
+            Route::new("GET", "providers"),
+            Route::new("GET", "defaults"),
+            Route::new("GET", "netinterfaces"),
             Route::new("GET", "settings"),
             Route::new("PUT", "settings"),
         ]
@@ -867,6 +894,9 @@ impl ModuleTrait for Module {
         let method = request.method.to_ascii_uppercase();
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (method.as_str(), segments.as_slice()) {
+            ("GET", ["providers"]) => Some(self.handle_providers()),
+            ("GET", ["defaults"]) => Some(self.handle_defaults()),
+            ("GET", ["netinterfaces"]) => Some(self.handle_netinterfaces()),
             ("GET", ["tasks"]) => Some(self.handle_list()),
             ("POST", ["tasks"]) => Some(self.handle_create(request)),
             ("PUT", ["tasks-order"]) => Some(self.handle_order(request)),
@@ -1036,7 +1066,13 @@ mod tests {
         let mut module = init_module(&dir);
         assert_eq!(module.id(), ID);
         assert_eq!(module.title(), TITLE);
-        assert_eq!(module.routes().len(), 13);
+        let routes = module.routes();
+        assert_eq!(routes.len(), 16);
+        for path in ["providers", "defaults", "netinterfaces"] {
+            assert!(routes
+                .iter()
+                .any(|route| route.method == "GET" && route.path == path));
+        }
         assert!(!module.is_started());
         assert!(!module.is_stopped());
         assert!(module.logs().is_some());
@@ -1400,5 +1436,163 @@ mod tests {
             .handle(&request("GET", "/api/unknown", json!({}), Vec::new()))
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn providers_route_matches_go_registration_metadata() {
+        let module = Module::new();
+        let response = module
+            .handle(&request(
+                "GET",
+                "/api/ddns/providers",
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let providers = body(&response).as_array().unwrap().clone();
+        assert_eq!(providers.len(), 36);
+
+        let names = providers
+            .iter()
+            .map(|provider| provider["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, PROVIDERS);
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let by_name = providers
+            .iter()
+            .map(|provider| (provider["name"].as_str().unwrap(), provider))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            by_name["alidns"],
+            &json!({
+                "name": "alidns",
+                "title": "阿里云 DNS",
+                "idLabel": "AccessKey ID",
+                "secretLabel": "AccessKey Secret",
+                "supportsLine": true,
+                "docUrl": "https://ram.console.aliyun.com/manage/ak",
+                "supportsAcme": true,
+                "supportsRemark": true,
+                "supportsDelete": true,
+            })
+        );
+        // 空字符串、false 与空数组都按 Go 的 omitempty 省略。
+        assert_eq!(
+            by_name["duckdns"],
+            &json!({
+                "name": "duckdns",
+                "title": "DuckDNS",
+                "secretLabel": "Token",
+                "docUrl": "https://www.duckdns.org/",
+            })
+        );
+        assert_eq!(
+            by_name["callback"]["extra"][0],
+            json!({
+                "key": "url",
+                "label": "回调地址",
+                "placeholder": "https://example.com/ddns?domain={domain}&ip={ip}",
+                "required": true,
+            })
+        );
+        assert_eq!(
+            by_name["callback"]["extra"][2],
+            json!({
+                "key": "headers",
+                "label": "请求头",
+                "placeholder": "每行一个，格式 Key: Value",
+                "multiline": true,
+            })
+        );
+        assert_eq!(by_name["callback"]["extra"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            by_name["ovh"]["extra"][0],
+            json!({"key": "consumerKey", "label": "Consumer Key", "required": true})
+        );
+
+        // SupportsTXT 名单以及 Meta 中声明 ACME 的服务商都应为 true。
+        for name in [
+            "alidns",
+            "cloudflare",
+            "tencentcloud",
+            "dnspod",
+            "dnspodcom",
+            "huaweicloud",
+            "godaddy",
+            "porkbun",
+            "dynv6",
+            "cloudns",
+            "desec",
+            "namecom",
+            "ovh",
+            "vercel",
+        ] {
+            assert_eq!(by_name[name]["supportsAcme"], true, "{name}");
+        }
+        for name in [
+            "alidns",
+            "cloudflare",
+            "porkbun",
+            "bunny",
+            "gandi",
+            "ns1",
+            "ovh",
+            "edgeone",
+        ] {
+            assert_eq!(by_name[name]["supportsDelete"], true, "{name}");
+        }
+        assert!(by_name["duckdns"].get("supportsAcme").is_none());
+        assert!(by_name["duckdns"].get("supportsDelete").is_none());
+    }
+
+    #[test]
+    fn defaults_route_returns_go_default_urls() {
+        let module = Module::new();
+        let response = module
+            .handle(&request("GET", "/api/ddns/defaults", json!({}), Vec::new()))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            body(&response),
+            json!({
+                "ipv4URLs": [
+                    "https://ipv4.ddnspod.com",
+                    "https://api.ipify.org",
+                    "https://ipv4.icanhazip.com",
+                    "https://myip.ipip.net",
+                ],
+                "ipv6URLs": [
+                    "https://ipv6.ddnspod.com",
+                    "https://api6.ipify.org",
+                    "https://ipv6.icanhazip.com",
+                    "https://v6.ident.me",
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn netinterfaces_route_returns_array() {
+        let module = Module::new();
+        let response = module
+            .handle(&request(
+                "GET",
+                "/api/ddns/netinterfaces",
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let interfaces = body(&response);
+        let interfaces = interfaces.as_array().expect("响应应为数组");
+        for interface in interfaces {
+            assert!(interface["name"].as_str().is_some());
+            let addrs = interface["addrs"].as_array().expect("addrs 应为数组");
+            assert!(addrs
+                .iter()
+                .all(|addr| addr.as_str().is_some_and(|addr| !addr.is_empty())));
+        }
     }
 }
