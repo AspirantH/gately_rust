@@ -1,0 +1,15 @@
+[package]
+name = "gately-filebrowser"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-binstall = { path = "../gately-binstall" }
+gately-config = { path = "../gately-config" }
+gately-crud = { path = "../gately-crud" }
+gately-logbuf = { path = "../gately-logbuf" }
+gately-module = { path = "../gately-module" }
+gately-proc = { path = "../gately-proc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

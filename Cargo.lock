@@ -373,6 +373,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-backup"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-notify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-banlist"
 version = "0.1.0"
 dependencies = [
@@ -472,8 +484,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-easytier"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-events"
 version = "0.1.0"
+
+[[package]]
+name = "gately-filebrowser"
+version = "0.1.0"
+dependencies = [
+ "gately-binstall",
+ "gately-config",
+ "gately-crud",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-frp"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-ftp"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-openports",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "gately-fwopen"
@@ -536,6 +598,20 @@ name = "gately-iplist"
 version = "0.1.0"
 
 [[package]]
+name = "gately-knock"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-iplist",
+ "gately-knockgate",
+ "gately-logbuf",
+ "gately-module",
+ "gately-openports",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-knockgate"
 version = "0.1.0"
 dependencies = [
@@ -565,6 +641,18 @@ name = "gately-module"
 version = "0.1.0"
 dependencies = [
  "gately-logbuf",
+]
+
+[[package]]
+name = "gately-netbird"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -600,6 +688,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-ntfy"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-notify",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-openapi"
 version = "0.1.0"
 dependencies = [
@@ -614,6 +714,17 @@ version = "0.1.0"
 [[package]]
 name = "gately-outbound"
 version = "0.1.0"
+
+[[package]]
+name = "gately-perf"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "gately-portforward"
@@ -664,23 +775,73 @@ dependencies = [
 name = "gately-registry"
 version = "0.1.0"
 dependencies = [
+ "gately-backup",
  "gately-cloudflared",
  "gately-cron",
  "gately-ddns",
  "gately-docker",
+ "gately-easytier",
+ "gately-filebrowser",
+ "gately-frp",
+ "gately-ftp",
  "gately-guard",
+ "gately-knock",
  "gately-module",
+ "gately-netbird",
  "gately-nettools",
  "gately-notify",
+ "gately-ntfy",
+ "gately-perf",
  "gately-portforward",
  "gately-protoroute",
+ "gately-smb",
+ "gately-ssl",
+ "gately-storage",
  "gately-stun",
+ "gately-tailscale",
+ "gately-waf",
+ "gately-webdav",
  "gately-webterminal",
+ "gately-wol",
 ]
 
 [[package]]
 name = "gately-servername"
 version = "0.1.0"
+
+[[package]]
+name = "gately-smb"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-ssl"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-storage"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "gately-stun"
@@ -706,6 +867,18 @@ name = "gately-stunaddr"
 version = "0.1.0"
 
 [[package]]
+name = "gately-tailscale"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-tlsfail"
 version = "0.1.0"
 dependencies = [
@@ -722,6 +895,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-waf"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-webdav"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-webprobe"
 version = "0.1.0"
 
@@ -730,6 +925,17 @@ name = "gately-webterminal"
 version = "0.1.0"
 dependencies = [
  "gately-auth",
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gately-wol"
+version = "0.1.0"
+dependencies = [
  "gately-config",
  "gately-logbuf",
  "gately-module",

@@ -17,6 +17,22 @@ gately-webterminal = { path = "../gately-webterminal" }
 gately-docker = { path = "../gately-docker" }
 gately-guard = { path = "../gately-guard" }
 gately-notify = { path = "../gately-notify" }
+gately-storage = { path = "../gately-storage" }
+gately-backup = { path = "../gately-backup" }
+gately-ssl = { path = "../gately-ssl" }
+gately-waf = { path = "../gately-waf" }
+gately-tailscale = { path = "../gately-tailscale" }
+gately-netbird = { path = "../gately-netbird" }
+gately-easytier = { path = "../gately-easytier" }
+gately-frp = { path = "../gately-frp" }
+gately-knock = { path = "../gately-knock" }
+gately-wol = { path = "../gately-wol" }
+gately-perf = { path = "../gately-perf" }
+gately-ntfy = { path = "../gately-ntfy" }
+gately-webdav = { path = "../gately-webdav" }
+gately-ftp = { path = "../gately-ftp" }
+gately-smb = { path = "../gately-smb" }
+gately-filebrowser = { path = "../gately-filebrowser" }
 
 [features]
 default = []

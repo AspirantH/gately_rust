@@ -3,6 +3,8 @@
 //! `Cargo.toml` 中的 `no_<module>` feature 对应 Go 的 `//go:build !no_<module>` build tag。
 //! 默认构建包含全部 28 个模块，顺序与 `contracts/modules.json` 一致。
 
+#[cfg(not(feature = "no_backup"))]
+use gately_backup::Module as BackupModule;
 #[cfg(not(feature = "no_cloudflared"))]
 use gately_cloudflared::Module as CloudflaredModule;
 #[cfg(not(feature = "no_cron"))]
@@ -11,20 +13,49 @@ use gately_cron::Module as CronModule;
 use gately_ddns::Module as DdnsModule;
 #[cfg(not(feature = "no_docker"))]
 use gately_docker::Module as DockerModule;
+#[cfg(not(feature = "no_easytier"))]
+use gately_easytier::Module as EasyTierModule;
+#[cfg(not(feature = "no_filebrowser"))]
+use gately_filebrowser::Module as FileBrowserModule;
+#[cfg(not(feature = "no_frp"))]
+use gately_frp::Module as FrpModule;
+#[cfg(not(feature = "no_ftp"))]
+use gately_ftp::Module as FtpModule;
 #[cfg(not(feature = "no_guard"))]
 use gately_guard::GuardModule;
+#[cfg(not(feature = "no_knock"))]
+use gately_knock::Module as KnockModule;
 use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
+#[cfg(not(feature = "no_netbird"))]
+use gately_netbird::Module as NetBirdModule;
 #[cfg(not(feature = "no_nettools"))]
 use gately_nettools::Module as NettoolsModule;
 #[cfg(not(feature = "no_notify"))]
 use gately_notify::Module as NotifyModule;
+#[cfg(not(feature = "no_ntfy"))]
+use gately_ntfy::Module as NtfyModule;
+#[cfg(not(feature = "no_perf"))]
+use gately_perf::Module as PerfModule;
 use gately_portforward::Module as PortForwardModule;
 #[cfg(not(feature = "no_protoroute"))]
 use gately_protoroute::Module as ProtoRouteModule;
+#[cfg(not(feature = "no_smb"))]
+use gately_smb::Module as SmbModule;
+use gately_ssl::Module as SslModule;
+#[cfg(not(feature = "no_storage"))]
+use gately_storage::Module as StorageModule;
 #[cfg(not(feature = "no_stun"))]
 use gately_stun::Module as StunModule;
+#[cfg(not(feature = "no_tailscale"))]
+use gately_tailscale::Module as TailscaleModule;
+#[cfg(not(feature = "no_waf"))]
+use gately_waf::Module as WafModule;
+#[cfg(not(feature = "no_webdav"))]
+use gately_webdav::Module as WebDavModule;
 #[cfg(not(feature = "no_webterminal"))]
 use gately_webterminal::Module as WebTerminalModule;
+#[cfg(not(feature = "no_wol"))]
+use gately_wol::Module as WolModule;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -178,15 +209,6 @@ impl Part {
     }
 }
 
-macro_rules! part {
-    ($id:expr) => {
-        Part::new($id, placeholder_module)
-    };
-    ($id:expr, $capability:expr) => {
-        Part::new($id, placeholder_module).with_capability($capability)
-    };
-}
-
 fn default_parts() -> Vec<Part> {
     let mut parts = vec![Part::new("portforward", portforward_module)];
     #[cfg(not(feature = "no_protoroute"))]
@@ -196,25 +218,25 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_stun"))]
     parts.push(Part::new("stun", stun_module));
     #[cfg(not(feature = "no_tailscale"))]
-    parts.push(part!("tailscale"));
+    parts.push(Part::new("tailscale", tailscale_module));
     #[cfg(not(feature = "no_netbird"))]
-    parts.push(part!("netbird"));
+    parts.push(Part::new("netbird", netbird_module));
     #[cfg(not(feature = "no_easytier"))]
-    parts.push(part!("easytier"));
+    parts.push(Part::new("easytier", easytier_module));
     #[cfg(not(feature = "no_frp"))]
-    parts.push(part!("frp"));
+    parts.push(Part::new("frp", frp_module));
     #[cfg(not(feature = "no_cloudflared"))]
     parts.push(Part::new("cloudflared", cloudflared_module));
-    parts.push(part!("ssl", "certs"));
+    parts.push(Part::new("ssl", ssl_module).with_capability("certs"));
     #[cfg(not(feature = "no_waf"))]
-    parts.push(part!("waf", "waf"));
+    parts.push(Part::new("waf", waf_module).with_capability("waf"));
     parts.push(Part::new("webservice", webservice_module).with_capability("web"));
     #[cfg(not(feature = "no_guard"))]
     parts.push(Part::new("guard", guard_module));
     #[cfg(not(feature = "no_knock"))]
-    parts.push(part!("knock"));
+    parts.push(Part::new("knock", knock_module));
     #[cfg(not(feature = "no_wol"))]
-    parts.push(part!("wol"));
+    parts.push(Part::new("wol", wol_module));
     #[cfg(not(feature = "no_webterminal"))]
     parts.push(Part::new("webterminal", webterminal_module));
     #[cfg(not(feature = "no_cron"))]
@@ -222,25 +244,25 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_docker"))]
     parts.push(Part::new("docker", docker_module));
     #[cfg(not(feature = "no_webdav"))]
-    parts.push(part!("webdav"));
+    parts.push(Part::new("webdav", webdav_module));
     #[cfg(not(feature = "no_ftp"))]
-    parts.push(part!("ftp"));
+    parts.push(Part::new("ftp", ftp_module));
     #[cfg(not(feature = "no_smb"))]
-    parts.push(part!("smb"));
+    parts.push(Part::new("smb", smb_module));
     #[cfg(not(feature = "no_filebrowser"))]
-    parts.push(part!("filebrowser"));
+    parts.push(Part::new("filebrowser", filebrowser_module));
     #[cfg(not(feature = "no_storage"))]
-    parts.push(part!("storage", "storage"));
+    parts.push(Part::new("storage", storage_module).with_capability("storage"));
     #[cfg(not(feature = "no_notify"))]
     parts.push(Part::new("notify", notify_module).with_capability("notifier"));
     #[cfg(not(feature = "no_ntfy"))]
-    parts.push(part!("ntfy"));
+    parts.push(Part::new("ntfy", ntfy_module));
     #[cfg(not(feature = "no_perf"))]
-    parts.push(part!("perf"));
+    parts.push(Part::new("perf", perf_module));
     #[cfg(not(feature = "no_nettools"))]
     parts.push(Part::new("nettools", nettools_module));
     #[cfg(not(feature = "no_backup"))]
-    parts.push(part!("backup"));
+    parts.push(Part::new("backup", backup_module));
     parts
 }
 
@@ -378,10 +400,6 @@ impl Module for PlaceholderModule {
     }
 }
 
-fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
-    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), false))
-}
-
 fn webservice_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
     Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), true))
 }
@@ -438,6 +456,85 @@ fn nettools_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
 #[cfg(not(feature = "no_notify"))]
 fn notify_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(NotifyModule::new())
+}
+
+#[cfg(not(feature = "no_webdav"))]
+fn webdav_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(WebDavModule::new())
+}
+
+#[cfg(not(feature = "no_ftp"))]
+fn ftp_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(FtpModule::new())
+}
+
+#[cfg(not(feature = "no_smb"))]
+fn smb_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(SmbModule::new())
+}
+
+#[cfg(not(feature = "no_filebrowser"))]
+fn filebrowser_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(FileBrowserModule::new())
+}
+
+#[cfg(not(feature = "no_knock"))]
+fn knock_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(KnockModule::new())
+}
+
+#[cfg(not(feature = "no_wol"))]
+fn wol_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(WolModule::new())
+}
+
+#[cfg(not(feature = "no_perf"))]
+fn perf_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(PerfModule::new())
+}
+
+#[cfg(not(feature = "no_ntfy"))]
+fn ntfy_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(NtfyModule::new())
+}
+
+#[cfg(not(feature = "no_tailscale"))]
+fn tailscale_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(TailscaleModule::new())
+}
+
+#[cfg(not(feature = "no_netbird"))]
+fn netbird_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(NetBirdModule::new())
+}
+
+#[cfg(not(feature = "no_easytier"))]
+fn easytier_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(EasyTierModule::new())
+}
+
+#[cfg(not(feature = "no_frp"))]
+fn frp_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(FrpModule::new())
+}
+
+fn ssl_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(SslModule::new())
+}
+
+#[cfg(not(feature = "no_waf"))]
+fn waf_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(WafModule::new())
+}
+
+#[cfg(not(feature = "no_storage"))]
+fn storage_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(StorageModule::new())
+}
+
+#[cfg(not(feature = "no_backup"))]
+fn backup_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(BackupModule::new())
 }
 
 #[cfg(test)]
@@ -543,6 +640,256 @@ mod tests {
             gately_module::Route::new("GET", "netinterfaces").scoped("stun:read"),
             gately_module::Route::new("POST", "test-hook").scoped("stun:write"),
             gately_module::Route::new("GET", "settings").scoped("stun:read"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_webdav"))]
+    #[test]
+    fn webdav_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "webdav")
+            .expect("webdav 应已注册");
+        assert_eq!(module.title(), "WebDAV 服务");
+        assert_eq!(module.routes().len(), 5);
+    }
+
+    #[cfg(not(feature = "no_ftp"))]
+    #[test]
+    fn ftp_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "ftp")
+            .expect("ftp 应已注册");
+        assert_eq!(module.title(), "FTP 服务");
+        assert_eq!(module.routes().len(), 5);
+    }
+
+    #[cfg(not(feature = "no_smb"))]
+    #[test]
+    fn smb_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "smb")
+            .expect("smb 应已注册");
+        assert_eq!(module.title(), "SMB 服务");
+        assert_eq!(module.routes().len(), 5);
+    }
+
+    #[cfg(not(feature = "no_filebrowser"))]
+    #[test]
+    fn filebrowser_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "filebrowser")
+            .expect("filebrowser 应已注册");
+        assert_eq!(module.title(), "File Browser");
+        assert_eq!(module.routes().len(), 21);
+    }
+
+    #[cfg(not(feature = "no_knock"))]
+    #[test]
+    fn knock_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "knock")
+            .expect("knock 应已注册");
+        assert_eq!(module.title(), "端口敲门");
+        assert_eq!(module.routes().len(), 16);
+    }
+
+    #[cfg(not(feature = "no_wol"))]
+    #[test]
+    fn wol_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "wol")
+            .expect("wol 应已注册");
+        assert_eq!(module.title(), "网络唤醒");
+        assert_eq!(module.routes().len(), 22);
+    }
+
+    #[cfg(not(feature = "no_perf"))]
+    #[test]
+    fn perf_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "perf")
+            .expect("perf 应已注册");
+        assert_eq!(module.title(), "性能监控");
+        assert_eq!(module.routes().len(), 15);
+    }
+
+    #[cfg(not(feature = "no_ntfy"))]
+    #[test]
+    fn ntfy_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "ntfy")
+            .expect("ntfy 应已注册");
+        assert_eq!(module.title(), "ntfy");
+        assert_eq!(module.routes().len(), 13);
+    }
+
+    #[cfg(not(feature = "no_tailscale"))]
+    #[test]
+    fn tailscale_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "tailscale")
+            .expect("tailscale 应已注册");
+        assert_eq!(module.title(), "Tailscale 组网");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 24);
+        assert!(
+            routes.contains(&gately_module::Route::new("GET", "settings").scoped("tailscale:read"))
+        );
+        assert!(
+            routes.contains(&gately_module::Route::new("GET", "status").scoped("tailscale:read"))
+        );
+    }
+
+    #[cfg(not(feature = "no_netbird"))]
+    #[test]
+    fn netbird_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "netbird")
+            .expect("netbird 应已注册");
+        assert_eq!(module.title(), "NetBird 组网");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 24);
+        assert!(
+            routes.contains(&gately_module::Route::new("GET", "settings").scoped("netbird:read"))
+        );
+        assert!(routes.contains(&gately_module::Route::new("GET", "status").scoped("netbird:read")));
+    }
+
+    #[cfg(not(feature = "no_easytier"))]
+    #[test]
+    fn easytier_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "easytier")
+            .expect("easytier 应已注册");
+        assert_eq!(module.title(), "EasyTier 组网");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 23);
+        assert!(
+            routes.contains(&gately_module::Route::new("GET", "settings").scoped("easytier:read"))
+        );
+        assert!(
+            routes.contains(&gately_module::Route::new("GET", "status").scoped("easytier:read"))
+        );
+    }
+
+    #[cfg(not(feature = "no_frp"))]
+    #[test]
+    fn frp_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "frp")
+            .expect("frp 应已注册");
+        assert_eq!(module.title(), "frp 内网穿透");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 47);
+        assert!(routes.contains(&gately_module::Route::new("GET", "settings").scoped("frp:read")));
+        assert!(routes.contains(&gately_module::Route::new("GET", "status").scoped("frp:read")));
+    }
+
+    #[test]
+    fn ssl_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "ssl")
+            .expect("ssl 应已注册");
+        assert_eq!(module.title(), "SSL 证书");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 20);
+        for route in [
+            gately_module::Route::new("GET", "certs").scoped("ssl:read"),
+            gately_module::Route::new("POST", "certs/{key}/copy").scoped("ssl:write"),
+            gately_module::Route::new("GET", "settings").scoped("ssl:read"),
+            gately_module::Route::new("PUT", "settings").scoped("ssl:write"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_waf"))]
+    #[test]
+    fn waf_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "waf")
+            .expect("waf 应已注册");
+        assert_eq!(module.title(), "WAF 防火墙");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 13);
+        for route in [
+            gately_module::Route::new("GET", "instances").scoped("waf:read"),
+            gately_module::Route::new("POST", "safeline/test").scoped("waf:write"),
+            gately_module::Route::new("GET", "crs").scoped("waf:read"),
+            gately_module::Route::new("GET", "crs/{file}").scoped("waf:read"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_storage"))]
+    #[test]
+    fn storage_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "storage")
+            .expect("storage 应已注册");
+        assert_eq!(module.title(), "存储挂载");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 36);
+        for route in [
+            gately_module::Route::new("GET", "mounts").scoped("storage:read"),
+            gately_module::Route::new("POST", "mounts/{key}/copy").scoped("storage:write"),
+            gately_module::Route::new("GET", "mounts/{key}/secrets").scoped("storage:write"),
+            gately_module::Route::new("GET", "rclone").scoped("storage:read"),
+            gately_module::Route::new("DELETE", "files/{key}").scoped("storage:write"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_backup"))]
+    #[test]
+    fn backup_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "backup")
+            .expect("backup 应已注册");
+        assert_eq!(module.title(), "配置备份");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 18);
+        for route in [
+            gately_module::Route::new("GET", "targets").scoped("backup:read"),
+            gately_module::Route::new("POST", "run").scoped("backup:write"),
+            gately_module::Route::new("GET", "secrets").scoped("!denied"),
+            gately_module::Route::new("GET", "local/{name}").scoped("!denied"),
         ] {
             assert!(routes.contains(&route), "缺少路由 {:?}", route);
         }
