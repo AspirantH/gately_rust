@@ -57,6 +57,7 @@ members = [
     "crates/gately-ftp",
     "crates/gately-smb",
     "crates/gately-filebrowser",
+    "crates/gately-webservice",
     "crates/gately-registry",
     "crates/gately-app",
 ]

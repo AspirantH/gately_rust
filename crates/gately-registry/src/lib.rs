@@ -25,7 +25,7 @@ use gately_ftp::Module as FtpModule;
 use gately_guard::GuardModule;
 #[cfg(not(feature = "no_knock"))]
 use gately_knock::Module as KnockModule;
-use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
+use gately_module::{Info, Module};
 #[cfg(not(feature = "no_netbird"))]
 use gately_netbird::Module as NetBirdModule;
 #[cfg(not(feature = "no_nettools"))]
@@ -52,6 +52,7 @@ use gately_tailscale::Module as TailscaleModule;
 use gately_waf::Module as WafModule;
 #[cfg(not(feature = "no_webdav"))]
 use gately_webdav::Module as WebDavModule;
+use gately_webservice::Module as WebServiceModule;
 #[cfg(not(feature = "no_webterminal"))]
 use gately_webterminal::Module as WebTerminalModule;
 #[cfg(not(feature = "no_wol"))]
@@ -341,67 +342,8 @@ impl Registry {
     }
 }
 
-struct PlaceholderModule {
-    info: Info,
-    config_dir: PathBuf,
-    initialized: bool,
-    started: bool,
-    stopped: bool,
-    access_logger: bool,
-}
-
-impl PlaceholderModule {
-    fn new(id: &'static str, config_dir: PathBuf, access_logger: bool) -> Self {
-        Self {
-            info: Info::new(id, id),
-            config_dir,
-            initialized: false,
-            started: false,
-            stopped: false,
-            access_logger,
-        }
-    }
-}
-
-impl Module for PlaceholderModule {
-    fn id(&self) -> &'static str {
-        self.info.id
-    }
-
-    fn title(&self) -> &'static str {
-        self.info.title
-    }
-
-    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
-        self.config_dir = env.config_dir.clone();
-        self.initialized = true;
-        Ok(())
-    }
-
-    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
-        if runtime.is_cancelled() {
-            return Err(ModuleError("runtime cancelled".into()));
-        }
-        self.started = true;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), ModuleError> {
-        self.stopped = true;
-        Ok(())
-    }
-
-    fn routes(&self) -> Vec<Route> {
-        vec![Route::new("GET", format!("/api/{}/", self.info.id))]
-    }
-
-    fn is_access_logger(&self) -> bool {
-        self.access_logger
-    }
-}
-
-fn webservice_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
-    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), true))
+fn webservice_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(WebServiceModule::new())
 }
 
 #[cfg(not(feature = "no_cloudflared"))]
@@ -575,6 +517,20 @@ mod tests {
         for (module, expected) in modules.iter().zip(built.iter()) {
             assert_eq!(module.id(), *expected);
         }
+    }
+
+    #[test]
+    fn webservice_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "webservice")
+            .expect("webservice 应已注册");
+        assert_eq!(module.title(), "Web 服务");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 82);
+        assert!(routes
+            .contains(&gately_module::Route::new("GET", "settings").scoped("webservice:read")));
     }
 
     #[test]

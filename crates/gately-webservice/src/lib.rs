@@ -1,0 +1,2277 @@
+//! Go `internal/modules/webservice` 的 Rust 实现。
+//!
+//! 覆盖配置模型、站点/上游/用户/面板等 CRUD、路由契约、访问控制决策、负载均衡与健康检查、
+//! Lucky/nginx 配置映射以及统计视图。真实 HTTP 监听、TLS 终止与字节级反向代理转发不在本实现中，
+//! 相关接口以明确的 501 占位响应登记（见 `placeholder`）。
+
+mod config;
+mod lucky;
+mod runtime;
+
+pub use config::{
+    keep_secret, mask, mask_auth_users, mask_users, AuthUser, CacheConfig, CacheRule, ECHKey,
+    ECHSettings, ErrorPage, FileConfig, HealthCheck, IPList, Listener, Location, LoginPage,
+    OAuthProvider, OIDCClient, OIDCSettings, Panel, PanelLink, PathRule, ReplaySettings, Settings,
+    Site, VisitorSettings, SECRET_MASK,
+};
+pub use lucky::{convert_lucky_document, LuckyOptions, LuckyReport};
+pub use runtime::{
+    access_decision, match_domain, match_location, match_path_rule, parse_nginx_conf,
+    parse_upstream, path_matches, select_site, site_access, AccessDecision, HealthState,
+    ReplayRing, TrafficStats, UpstreamPool, UpstreamSpec, UpstreamStatus,
+};
+
+use gately_config::Store;
+use gately_iplist as iplist;
+use gately_logbuf::LogBuffer;
+use gately_module::{
+    Env, LogSourcer, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
+    Summarizer,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const ID: &str = "webservice";
+const TITLE: &str = "Web 服务";
+const LOCAL_SCOPE: &str = "webservice";
+
+#[derive(Clone)]
+struct CacheEntry {
+    entries: u64,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+struct State {
+    store: Option<Store>,
+    logs: Option<Arc<LogBuffer>>,
+    cfg: FileConfig,
+    errors: HashMap<String, String>,
+    traffic: HashMap<String, Arc<TrafficStats>>,
+    pools: HashMap<String, Arc<UpstreamPool>>,
+    cache: HashMap<String, CacheEntry>,
+    replay: ReplayRing,
+    bans: Vec<Value>,
+    connections: Vec<Value>,
+    geoip: Value,
+    started: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            store: None,
+            logs: None,
+            cfg: FileConfig::default(),
+            errors: HashMap::new(),
+            traffic: HashMap::new(),
+            pools: HashMap::new(),
+            cache: HashMap::new(),
+            replay: ReplayRing::new(1),
+            bans: Vec::new(),
+            connections: Vec::new(),
+            geoip: json!({"available": false, "path": ""}),
+            started: false,
+        }
+    }
+}
+
+/// Web 服务模块。
+#[derive(Clone)]
+pub struct Module {
+    state: Arc<Mutex<State>>,
+    key_counter: Arc<AtomicU64>,
+}
+
+impl Default for Module {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            key_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Module {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
+        state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn new_key(&self, prefix: &str) -> String {
+        let counter = self.key_counter.fetch_add(1, Ordering::Relaxed);
+        let nanos = runtime::now_ns();
+        format!("{prefix}{nanos:x}{counter:x}")
+    }
+
+    fn save_locked(state: &State) -> Result<(), String> {
+        let Some(store) = &state.store else {
+            return Ok(());
+        };
+        let mut bytes = serde_json::to_vec_pretty(&state.cfg).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        store.save_raw(ID, &bytes).map_err(|error| error.0)
+    }
+
+    fn log_locked(state: &State, source: &str, message: impl Into<String>) {
+        if let Some(logs) = &state.logs {
+            logs.push("info", source, message.into());
+        }
+    }
+
+    fn publish_locked(state: &State) {
+        let mut refs = Vec::new();
+        for listener in &state.cfg.listeners {
+            let mut add = |site: &Site, label: String| {
+                refs.push((runtime::site_access(site), label));
+            };
+            for site in &listener.sites {
+                add(
+                    site,
+                    format!("{LOCAL_SCOPE} / {} / {}", listener.label(), site.label()),
+                );
+            }
+            if listener.default.enable {
+                add(
+                    &listener.default,
+                    format!("{LOCAL_SCOPE} / {} / 默认站点", listener.label()),
+                );
+            }
+        }
+        iplist::publish_users(ID, &refs, |item| (&item.0, item.1.clone()));
+    }
+
+    fn rebuild_runtime_locked(state: &mut State) {
+        state.pools.clear();
+        state.traffic.clear();
+        if !state.started || !state.cfg.settings.enable {
+            return;
+        }
+        for listener in &state.cfg.listeners {
+            if !listener.enable {
+                continue;
+            }
+            for site in listener
+                .sites
+                .iter()
+                .chain(std::iter::once(&listener.default))
+            {
+                if !site.enable || site.targets.is_empty() {
+                    continue;
+                }
+                let key = format!("{}/{}", listener.key, site.key);
+                let Ok(pool) = UpstreamPool::new(&site.targets, &site.lb_policy) else {
+                    continue;
+                };
+                state
+                    .traffic
+                    .insert(key.clone(), Arc::new(TrafficStats::default()));
+                state.pools.insert(key, Arc::new(pool));
+            }
+        }
+    }
+
+    fn handle_settings(&self, request: &Request) -> Response {
+        if request.method.eq_ignore_ascii_case("GET") {
+            let state = Self::lock(&self.state);
+            return json_response(
+                serde_json::to_value(state.cfg.settings.view()).unwrap_or(Value::Null),
+            );
+        }
+        let mut submitted: Settings = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        submitted.normalize();
+        submitted.restore_secrets(&Self::lock(&self.state).cfg.settings);
+        submitted.auth_secret = Self::lock(&self.state).cfg.settings.auth_secret.clone();
+        if let Err(error) = submitted.validate() {
+            return json_error(400, error);
+        }
+        let mut state = Self::lock(&self.state);
+        let old = state.cfg.settings.clone();
+        state.cfg.settings = submitted.clone();
+        if let Err(error) = Self::save_locked(&state) {
+            state.cfg.settings = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        state.replay = ReplayRing::new(state.cfg.replay.size_mb);
+        json_response(serde_json::to_value(submitted.view()).unwrap_or(Value::Null))
+    }
+
+    fn handle_secrets(&self, kind: &str) -> Response {
+        let state = Self::lock(&self.state);
+        let value = match kind {
+            "marker" => json!({"authMarkerKey": state.cfg.settings.auth_marker_key}),
+            "totp" => {
+                let mut out = serde_json::Map::new();
+                for user in &state.cfg.settings.auth_users {
+                    out.insert(user.name.clone(), Value::String(user.totp_secret.clone()));
+                }
+                Value::Object(out)
+            }
+            "oauth" => {
+                let mut out = serde_json::Map::new();
+                for provider in &state.cfg.settings.oauth_providers {
+                    out.insert(
+                        provider.key.clone(),
+                        Value::String(provider.client_secret.clone()),
+                    );
+                }
+                Value::Object(out)
+            }
+            _ => return json_error(400, "未知的密钥类型"),
+        };
+        json_response(value)
+    }
+
+    fn handle_totp_secret(&self) -> Response {
+        let nanos = runtime::now_ns().unsigned_abs();
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let secret: String = (0..32)
+            .map(|index| {
+                let value = nanos
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((index as u64).wrapping_mul(1442695040888963407));
+                alphabet[(value >> 59) as usize % alphabet.len()] as char
+            })
+            .collect();
+        json_response(json!({"secret": secret, "url": ""}))
+    }
+
+    fn users_view(state: &State) -> Value {
+        let settings = &state.cfg.settings;
+        let mut sites = Vec::new();
+        for listener in &state.cfg.listeners {
+            let mut add = |site: &Site, is_default: bool| {
+                if site.type_ == config::TYPE_CLOSE || (is_default && !site.enable) {
+                    return;
+                }
+                sites.push(json!({
+                    "listener": listener.key,
+                    "listenerName": listener.name,
+                    "port": listener.port,
+                    "tls": listener.tls,
+                    "listenerEnable": listener.enable,
+                    "site": site.key,
+                    "siteName": site.label(),
+                    "sharedUsers": site.shared_users,
+                    "default": is_default,
+                }));
+            };
+            for site in &listener.sites {
+                add(site, false);
+            }
+            add(&listener.default, true);
+        }
+        json!({
+            "authUsers": config::mask_auth_users(&settings.auth_users),
+            "oidc": config::mask_oidc(&settings.oidc),
+            "passkeyLogin": settings.passkey_login,
+            "selfServicePassword": settings.self_service_password,
+            "sites": sites,
+            "ssoDomains": settings.sso_domains,
+        })
+    }
+
+    fn handle_users(&self, request: &Request) -> Response {
+        let state = Self::lock(&self.state);
+        if request.method.eq_ignore_ascii_case("GET") {
+            return json_response(Self::users_view(&state));
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(rename_all = "camelCase", default)]
+        struct UsersRequest {
+            auth_users: Vec<AuthUser>,
+            oidc: OIDCSettings,
+            passkey_login: bool,
+            self_service_password: bool,
+            sites: Vec<Value>,
+            sso_domains: Vec<String>,
+            sso_domain: String,
+        }
+        let mut submitted: UsersRequest = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let mut state = state;
+        let old = state.cfg.settings.clone();
+        config::keep_auth_users(&old.auth_users, &mut submitted.auth_users);
+        config::keep_oidc(&old.oidc, &mut submitted.oidc);
+        state.cfg.settings.auth_users = submitted.auth_users;
+        state.cfg.settings.oidc = submitted.oidc;
+        state.cfg.settings.passkey_login = submitted.passkey_login;
+        state.cfg.settings.self_service_password = submitted.self_service_password;
+        if !submitted.sso_domain.is_empty()
+            && !submitted.sso_domains.contains(&submitted.sso_domain)
+        {
+            state.cfg.settings.sso_domains.push(submitted.sso_domain);
+        } else {
+            state.cfg.settings.sso_domains = submitted.sso_domains;
+        }
+        for value in &submitted.sites {
+            let Some(listener_key) = value.get("listener").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(site_key) = value.get("site").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(shared) = value.get("sharedUsers").and_then(Value::as_bool) else {
+                continue;
+            };
+            for listener in &mut state.cfg.listeners {
+                if listener.key != listener_key {
+                    continue;
+                }
+                if let Some(site) = listener.sites.iter_mut().find(|site| site.key == site_key) {
+                    site.shared_users = shared;
+                }
+                if site_key == "default" {
+                    listener.default.shared_users = shared;
+                }
+            }
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(Self::users_view(&state))
+    }
+
+    fn handle_delete_passkey(&self, user_id: &str, credential: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        let Some(user) = state
+            .cfg
+            .settings
+            .auth_users
+            .iter_mut()
+            .find(|user| user.id == user_id)
+        else {
+            return json_error(404, "用户不存在");
+        };
+        let before = user.passkeys.len();
+        user.passkeys.retain(|value| {
+            value.get("id").and_then(Value::as_str) != Some(credential)
+                && value.as_str() != Some(credential)
+        });
+        if user.passkeys.len() == before {
+            return json_error(404, "Passkey 不存在");
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(Self::users_view(&state))
+    }
+
+    fn handle_cache(&self, request: &Request) -> Response {
+        let mut state = Self::lock(&self.state);
+        if request.method.eq_ignore_ascii_case("GET") {
+            let listener = query_param(request, "listener").unwrap_or("");
+            let site = query_param(request, "site").unwrap_or("");
+            let entry = if listener.is_empty() && site.is_empty() {
+                state.cache.values().fold(
+                    CacheEntry {
+                        entries: 0,
+                        bytes: 0,
+                        max_bytes: 0,
+                    },
+                    |mut acc, item| {
+                        acc.entries += item.entries;
+                        acc.bytes += item.bytes;
+                        acc.max_bytes = acc.max_bytes.max(item.max_bytes);
+                        acc
+                    },
+                )
+            } else {
+                state
+                    .cache
+                    .get(&format!("{listener}/{site}"))
+                    .cloned()
+                    .unwrap_or(CacheEntry {
+                        entries: 0,
+                        bytes: 0,
+                        max_bytes: 0,
+                    })
+            };
+            return json_response(json!({
+                "enabled": entry.entries > 0 || entry.bytes > 0,
+                "entries": entry.entries,
+                "bytes": entry.bytes,
+                "maxBytes": entry.max_bytes,
+            }));
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Purge {
+            listener: String,
+            site: String,
+            path: String,
+        }
+        let purge: Purge = parse_body(request).unwrap_or_default();
+        let key = format!("{}/{}", purge.listener, purge.site);
+        let removed = if purge.path.is_empty() {
+            state
+                .cache
+                .remove(&key)
+                .map(|entry| entry.entries)
+                .unwrap_or(0)
+        } else if let Some(entry) = state.cache.get_mut(&key) {
+            let old = entry.entries;
+            entry.entries = 0;
+            entry.bytes = 0;
+            old
+        } else {
+            0
+        };
+        json_response(json!({
+            "enabled": false,
+            "entries": 0,
+            "bytes": 0,
+            "maxBytes": 0,
+            "removed": removed,
+        }))
+    }
+
+    fn handle_stats(&self, request: &Request) -> Response {
+        let state = Self::lock(&self.state);
+        let listener = query_param(request, "listener").unwrap_or("");
+        let site = query_param(request, "site").unwrap_or("");
+        let mut requests = 0u64;
+        let mut upstreams = Vec::new();
+        let mut blocked: Value = json!({});
+        for (key, stats) in &state.traffic {
+            let (l, s) = key.split_once('/').unwrap_or((key, ""));
+            if !listener.is_empty() && l != listener {
+                continue;
+            }
+            if !site.is_empty() && s != site {
+                continue;
+            }
+            let snapshot = stats.snapshot();
+            requests += snapshot["requests"].as_u64().unwrap_or(0);
+            blocked = snapshot["blocked"].clone();
+        }
+        for (key, pool) in &state.pools {
+            if !listener.is_empty() && !key.starts_with(&format!("{listener}/")) {
+                continue;
+            }
+            upstreams.extend(pool.status());
+        }
+        json_response(json!({
+            "requests": requests,
+            "bytesOut": 0,
+            "status": {},
+            "blocked": blocked,
+            "series": [],
+            "topIps": [],
+            "topCountries": [],
+            "upstreams": upstreams,
+        }))
+    }
+
+    fn handle_metrics(&self) -> Response {
+        let state = Self::lock(&self.state);
+        let mut lines = vec![
+            "# HELP gately_webservice_requests 站点请求数".to_owned(),
+            "# TYPE gately_webservice_requests counter".to_owned(),
+        ];
+        for (key, stats) in &state.traffic {
+            let value = stats.snapshot()["requests"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "gately_webservice_requests{{site=\"{}\"}} {value}",
+                escape_label(key)
+            ));
+        }
+        Response::text(200, lines.join("\n"))
+    }
+
+    fn handle_topology(&self) -> Response {
+        let state = Self::lock(&self.state);
+        let listeners: Vec<Value> = state
+            .cfg
+            .listeners
+            .iter()
+            .map(|listener| {
+                json!({
+                    "key": listener.key,
+                    "name": listener.name,
+                    "enable": listener.enable,
+                    "port": listener.port,
+                    "sites": listener.sites.iter().map(|site| json!({
+                        "key": site.key, "name": site.label(), "enable": site.enable, "type": site.type_
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let mut upstreams = Vec::new();
+        for pool in state.pools.values() {
+            upstreams.extend(pool.status());
+        }
+        json_response(json!({"listeners": listeners, "upstreams": upstreams, "actions": []}))
+    }
+
+    fn handle_replay(&self, request: &Request, action: &str) -> Response {
+        let state = Self::lock(&self.state);
+        match action {
+            "index" => json_response(json!({
+                "step": 1,
+                "buckets": state.replay.since(0, 0, 60),
+                "settings": state.cfg.replay,
+                "limit": state.cfg.replay.size_mb,
+            })),
+            "frame" => {
+                let timestamp = query_param(request, "t")
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(runtime::now_ns() / 1_000_000_000);
+                json_response(
+                    state
+                        .replay
+                        .frame(timestamp)
+                        .unwrap_or_else(|| json!({"listeners": []})),
+                )
+            }
+            "settings" => {
+                let submitted: ReplaySettings = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let mut state = state;
+                state.cfg.replay = submitted.clone();
+                state.replay = ReplayRing::new(submitted.size_mb);
+                if let Err(error) = Self::save_locked(&state) {
+                    return json_error(500, format!("保存失败: {error}"));
+                }
+                json_response(
+                    json!({"step": 1, "buckets": [], "settings": submitted, "limit": submitted.size_mb}),
+                )
+            }
+            _ => placeholder("topology/replay"),
+        }
+    }
+
+    fn handle_visitors(&self, request: &Request, action: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        match action {
+            "list" => json_response(json!({"visitors": [], "total": 0})),
+            "detail" => json_response(json!({"visitor": {}, "requests": []})),
+            "delete" => json_response(json!({"deleted": 0})),
+            "settings" if request.method.eq_ignore_ascii_case("GET") => {
+                json_response(serde_json::to_value(&state.cfg.visitors).unwrap_or(Value::Null))
+            }
+            "settings" => {
+                let submitted: VisitorSettings = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                state.cfg.visitors = submitted.clone();
+                if let Err(error) = Self::save_locked(&state) {
+                    return json_error(500, format!("保存失败: {error}"));
+                }
+                json_response(serde_json::to_value(submitted).unwrap_or(Value::Null))
+            }
+            _ => placeholder("visitors"),
+        }
+    }
+
+    fn handle_login_page(&self, request: &Request, preview: bool) -> Response {
+        let mut state = Self::lock(&self.state);
+        if preview {
+            return placeholder("loginpage/preview");
+        }
+        if request.method.eq_ignore_ascii_case("GET") {
+            let styles = vec!["default", "classic", "simple", "dark"];
+            let mut site_styles = serde_json::Map::new();
+            for listener in &state.cfg.listeners {
+                for site in listener
+                    .sites
+                    .iter()
+                    .chain(std::iter::once(&listener.default))
+                {
+                    if !site.login_style.is_empty() {
+                        let entry = site_styles
+                            .entry(site.login_style.clone())
+                            .or_insert(json!(0));
+                        *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+                    }
+                }
+            }
+            return json_response(json!({
+                "loginPage": state.cfg.login_page,
+                "styles": styles,
+                "siteStyles": Value::Object(site_styles),
+            }));
+        }
+        let submitted: LoginPage = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        state.cfg.login_page = submitted.clone();
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(json!({"loginPage": submitted, "styles": [], "siteStyles": {}}))
+    }
+
+    fn handle_bans(&self, request: &Request) -> Response {
+        let mut state = Self::lock(&self.state);
+        match request.method.to_ascii_uppercase().as_str() {
+            "GET" => json_response(Value::Array(state.bans.clone())),
+            "POST" => {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct Ban {
+                    key: String,
+                    seconds: i64,
+                    reason: String,
+                    source: String,
+                }
+                let ban: Ban = parse_body(request).unwrap_or_default();
+                if ban.key.is_empty() {
+                    return json_error(400, "请填写要封禁的地址");
+                }
+                let permanent = ban.seconds < 0;
+                let until = if permanent {
+                    String::new()
+                } else {
+                    let seconds = if ban.seconds == 0 { 86400 } else { ban.seconds };
+                    (runtime::now_ns() / 1_000_000_000 + seconds).to_string()
+                };
+                let entry = json!({
+                    "key": ban.key,
+                    "manual": true,
+                    "permanent": permanent,
+                    "reason": ban.reason,
+                    "source": ban.source,
+                    "until": until,
+                });
+                state.bans.retain(|item| {
+                    item.get("key").and_then(Value::as_str) != Some(ban.key.as_str())
+                });
+                state.bans.push(entry.clone());
+                json_response(entry)
+            }
+            _ => {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default)]
+                struct Body {
+                    key: String,
+                }
+                let body: Body = parse_body(request).unwrap_or_default();
+                let before = state.bans.len();
+                state.bans.retain(|item| {
+                    item.get("key").and_then(Value::as_str) != Some(body.key.as_str())
+                });
+                json_response(json!({"removed": before - state.bans.len()}))
+            }
+        }
+    }
+
+    fn handle_connections(&self, request: &Request, close: bool) -> Response {
+        let state = Self::lock(&self.state);
+        if close {
+            return placeholder("connections/close");
+        }
+        let listener = query_param(request, "listener").unwrap_or("");
+        let site = query_param(request, "site").unwrap_or("");
+        let query = query_param(request, "q").unwrap_or("").to_ascii_lowercase();
+        let active: Vec<Value> = state
+            .connections
+            .iter()
+            .filter(|value| {
+                listener.is_empty()
+                    || value.get("listener").and_then(Value::as_str) == Some(listener)
+            })
+            .filter(|value| {
+                site.is_empty() || value.get("site").and_then(Value::as_str) == Some(site)
+            })
+            .filter(|value| {
+                query.is_empty() || value.to_string().to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        json_response(json!({
+            "active": active,
+            "history": [],
+            "closed": 0,
+            "matched": active.len(),
+            "total": state.connections.len(),
+        }))
+    }
+
+    fn handle_geoip(&self, _request: &Request, action: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        match action {
+            "info" => json_response(state.geoip.clone()),
+            "delete" => {
+                state.geoip = json!({"available": false, "path": ""});
+                json_response(state.geoip.clone())
+            }
+            "upload" | "download" => placeholder(&format!("geoip/{action}")),
+            _ => placeholder("geoip"),
+        }
+    }
+
+    fn handle_import_nginx(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Body {
+            text: String,
+            config: String,
+        }
+        let body: Body = parse_body(request).unwrap_or_default();
+        let text = if body.text.is_empty() {
+            body.config
+        } else {
+            body.text
+        };
+        let mut imported = parse_nginx_conf(&text);
+        let mut state = Self::lock(&self.state);
+        let mut existing: HashSet<String> = state
+            .cfg
+            .listeners
+            .iter()
+            .map(|item| item.name.clone())
+            .collect();
+        let mut accepted = Vec::new();
+        for listener in &mut imported {
+            if existing.contains(&listener.name) {
+                continue;
+            }
+            existing.insert(listener.name.clone());
+            listener.key = self.new_key("ng");
+            if let Err(error) = listener.validate() {
+                Self::log_locked(&state, ID, format!("nginx 导入跳过: {error}"));
+                continue;
+            }
+            accepted.push(listener.view(""));
+            state.cfg.listeners.push(listener.clone());
+        }
+        if !accepted.is_empty() {
+            if let Err(error) = Self::save_locked(&state) {
+                return json_error(500, format!("保存失败: {error}"));
+            }
+            Self::publish_locked(&state);
+            Self::rebuild_runtime_locked(&mut state);
+        }
+        json_response(json!({"imported": accepted.len(), "listeners": accepted}))
+    }
+
+    fn handle_sites_batch(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Ref {
+            listener: String,
+            site: String,
+        }
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Batch {
+            sites: Vec<Ref>,
+            action: String,
+            domains: Vec<String>,
+            from: String,
+            to: String,
+            options: Option<Value>,
+            #[serde(rename = "move")]
+            move_: Option<Value>,
+        }
+        impl Batch {
+            fn move_target(&self) -> Option<&Value> {
+                self.move_.as_ref()
+            }
+        }
+        let batch: Batch = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let mut changed = 0usize;
+        let mut unchanged = 0usize;
+        let mut to_delete: Vec<(String, String)> = Vec::new();
+        for reference in &batch.sites {
+            let Some(listener) = state
+                .cfg
+                .listeners
+                .iter_mut()
+                .find(|item| item.key == reference.listener)
+            else {
+                continue;
+            };
+            let target = if reference.site == "default" {
+                Some(&mut listener.default)
+            } else {
+                listener
+                    .sites
+                    .iter_mut()
+                    .find(|site| site.key == reference.site)
+            };
+            let Some(site) = target else {
+                continue;
+            };
+            let before = site.clone();
+            match batch.action.as_str() {
+                "enable" => site.enable = true,
+                "disable" => site.enable = false,
+                "delete" if reference.site != "default" => {
+                    to_delete.push((reference.listener.clone(), reference.site.clone()));
+                    continue;
+                }
+                "addDomains" => {
+                    for domain in &batch.domains {
+                        if !site.domains.contains(domain) {
+                            site.domains.push(domain.clone());
+                        }
+                    }
+                }
+                "removeDomains" => site
+                    .domains
+                    .retain(|domain| !batch.domains.contains(domain)),
+                "replaceDomain" => {
+                    for domain in &mut site.domains {
+                        if domain == &batch.from || domain.ends_with(&format!(".{}", batch.from)) {
+                            *domain =
+                                format!("{}{}", batch.to, domain[batch.from.len()..].to_owned());
+                        }
+                    }
+                }
+                "set" => {
+                    if let Some(options) = &batch.options {
+                        if let Some(value) = options.get("accessLog").and_then(Value::as_bool) {
+                            site.access_log = value;
+                        }
+                        if let Some(value) = options.get("compress").and_then(Value::as_bool) {
+                            site.compress = value;
+                        }
+                        if let Some(value) = options.get("cors").and_then(Value::as_bool) {
+                            site.cors = value;
+                        }
+                        if let Some(value) = options.get("denyClose").and_then(Value::as_bool) {
+                            site.deny_close = value;
+                        }
+                        if let Some(value) =
+                            options.get("forwardedHeaders").and_then(Value::as_bool)
+                        {
+                            site.forwarded_headers = value;
+                        }
+                        if let Some(value) = options.get("waf").and_then(Value::as_str) {
+                            site.waf = value.to_owned();
+                        }
+                    }
+                }
+                "move" => {
+                    if batch.move_target().is_none() {
+                        return json_error(400, "move 动作需要提供目标监听器");
+                    }
+                    return placeholder("sites/batch move");
+                }
+                other => return json_error(400, format!("未知的批量操作 {other:?}")),
+            }
+            if *site == before {
+                unchanged += 1;
+            } else {
+                changed += 1;
+            }
+        }
+        for listener in &mut state.cfg.listeners {
+            listener.sites.retain(|site| {
+                !to_delete
+                    .iter()
+                    .any(|(l, s)| l == &listener.key && s == &site.key)
+            });
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::publish_locked(&state);
+        json_response(json!({"changed": changed, "unchanged": unchanged, "moved": []}))
+    }
+
+    fn handle_logs(&self, request: &Request, action: &str) -> Response {
+        let state = Self::lock(&self.state);
+        let Some(logs) = &state.logs else {
+            return json_response(json!({"lines": [], "sources": []}));
+        };
+        match action {
+            "list" => json_response(serde_json::to_value(logs.lines(500)).unwrap_or(Value::Null)),
+            "sources" => json_response(serde_json::to_value(logs.sources()).unwrap_or(Value::Null)),
+            "delete" => {
+                logs.clear();
+                json_response(json!({"ok": true}))
+            }
+            "export" => {
+                let format = query_param(request, "format").unwrap_or("jsonl");
+                let lines = logs.lines(usize::MAX);
+                let body = match format {
+                    "csv" => {
+                        let mut text = "seq,time,level,source,message\n".to_owned();
+                        for line in lines {
+                            text.push_str(&format!(
+                                "{},{},{},{},{}\n",
+                                line.seq,
+                                line.time,
+                                line.level,
+                                line.source,
+                                line.message.replace('"', "\"\"")
+                            ));
+                        }
+                        text
+                    }
+                    _ => lines
+                        .iter()
+                        .map(|line| serde_json::to_string(line).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                Response::text(200, body)
+            }
+            _ => placeholder("logs"),
+        }
+    }
+
+    fn crud_handle<C: Collection>(&self, request: &Request, segments: &[&str]) -> Option<Response> {
+        let method = request.method.to_ascii_uppercase();
+        let batch_delete = format!("{}-delete", C::prefix());
+        let batch_enable = format!("{}-enable", C::prefix());
+        let batch_order = format!("{}-order", C::prefix());
+        let batch_group = format!("{}-group", C::prefix());
+        if segments.is_empty() {
+            return match method.as_str() {
+                "GET" => Some(self.crud_list::<C>()),
+                "POST" => Some(self.crud_create::<C>(request)),
+                _ => None,
+            };
+        }
+        if segments.len() == 1 {
+            let head = segments[0];
+            if head == batch_delete && method == "POST" {
+                return Some(self.crud_batch_delete::<C>(request));
+            }
+            if head == batch_enable && method == "PUT" {
+                return Some(self.crud_batch_enable::<C>(request));
+            }
+            if head == batch_order && method == "PUT" {
+                return Some(self.crud_order::<C>(request));
+            }
+            if head == batch_group && method == "PUT" {
+                return Some(self.crud_group::<C>(request));
+            }
+            return match method.as_str() {
+                "PUT" => Some(self.crud_update::<C>(request, head)),
+                "DELETE" => Some(self.crud_delete::<C>(head)),
+                _ => Some(placeholder(C::prefix())),
+            };
+        }
+        if segments.len() == 2 {
+            let (key, action) = (segments[0], segments[1]);
+            if action == "copy" && method == "POST" {
+                return Some(self.crud_copy::<C>(request, key));
+            }
+            if action == "enable" && method == "PUT" {
+                return Some(self.crud_enable::<C>(request, key));
+            }
+            if action == "refresh" && method == "POST" {
+                return Some(json_response(
+                    json!({"key": key, "refreshed": true, "count": 0}),
+                ));
+            }
+        }
+        if segments.len() == 3
+            && segments[1] == "ech"
+            && segments[2] == "rotate"
+            && method == "POST"
+        {
+            let mut state = Self::lock(&self.state);
+            if let Some(listener) = state
+                .cfg
+                .listeners
+                .iter_mut()
+                .find(|item| item.key == segments[0])
+            {
+                let ech = listener.ech.get_or_insert_with(ECHSettings::default);
+                ech.keys.push(ECHKey {
+                    id: runtime::now_ns(),
+                    public_name: ech.public_name.clone(),
+                    config: format!(" ech-config-{}", ech.keys.len().saturating_add(1)),
+                    ..ECHKey::default()
+                });
+                let view = listener.view("");
+                if let Err(error) = Self::save_locked(&state) {
+                    return Some(json_error(500, format!("保存失败: {error}")));
+                }
+                return Some(json_response(view));
+            }
+            return Some(json_error(404, "监听器不存在"));
+        }
+        None
+    }
+
+    fn crud_list<C: Collection>(&self) -> Response {
+        let state = Self::lock(&self.state);
+        let values: Vec<Value> = C::items(&state)
+            .iter()
+            .map(|item| C::view(&state, item))
+            .collect();
+        json_response(Value::Array(values))
+    }
+
+    fn crud_create<C: Collection>(&self, request: &Request) -> Response {
+        let mut item: C::Item = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        C::set_key(&mut item, String::new());
+        let mut state = Self::lock(&self.state);
+        if let Err(error) = C::validate(&mut item, &state) {
+            return json_error(400, error);
+        }
+        let key = self.new_key(C::prefix());
+        C::set_key(&mut item, key.clone());
+        C::items_mut(&mut state).push(item);
+        if let Err(error) = Self::save_locked(&state) {
+            C::items_mut(&mut state).pop();
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        let view = C::items(&state)
+            .iter()
+            .find(|item| C::key(item) == key)
+            .map(|item| C::view(&state, item))
+            .unwrap_or(Value::Null);
+        C::on_change(&mut state, &key);
+        json_response(view)
+    }
+
+    fn crud_update<C: Collection>(&self, request: &Request, key: &str) -> Response {
+        let mut submitted: C::Item = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let Some(position) = C::items(&state).iter().position(|item| C::key(item) == key) else {
+            return json_error(404, "条目不存在");
+        };
+        let old = C::items(&state)[position].clone();
+        C::merge(&old, &mut submitted);
+        C::set_key(&mut submitted, key.to_owned());
+        if let Err(error) = C::validate(&mut submitted, &state) {
+            return json_error(400, error);
+        }
+        C::items_mut(&mut state)[position] = submitted;
+        if let Err(error) = Self::save_locked(&state) {
+            C::items_mut(&mut state)[position] = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        let view = C::view(&state, &C::items(&state)[position]);
+        C::on_change(&mut state, key);
+        json_response(view)
+    }
+
+    fn crud_copy<C: Collection>(&self, request: &Request, source_key: &str) -> Response {
+        let mut submitted: C::Item = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let Some(source) = C::items(&state)
+            .iter()
+            .find(|item| C::key(item) == source_key)
+            .cloned()
+        else {
+            return json_error(404, "条目不存在");
+        };
+        C::merge(&source, &mut submitted);
+        C::set_key(&mut submitted, String::new());
+        if let Err(error) = C::validate(&mut submitted, &state) {
+            return json_error(400, error);
+        }
+        let key = self.new_key(C::prefix());
+        C::set_key(&mut submitted, key.clone());
+        let source_position = C::items(&state)
+            .iter()
+            .position(|item| C::key(item) == source_key)
+            .unwrap_or(0);
+        C::items_mut(&mut state).insert(source_position + 1, submitted);
+        if let Err(error) = Self::save_locked(&state) {
+            C::items_mut(&mut state).remove(source_position + 1);
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        let view = C::items(&state)
+            .iter()
+            .find(|item| C::key(item) == key)
+            .map(|item| C::view(&state, item))
+            .unwrap_or(Value::Null);
+        C::on_change(&mut state, &key);
+        json_response(view)
+    }
+
+    fn crud_delete<C: Collection>(&self, key: &str) -> Response {
+        let mut state = Self::lock(&self.state);
+        let Some(position) = C::items(&state).iter().position(|item| C::key(item) == key) else {
+            return json_error(404, "条目不存在");
+        };
+        if let Err(error) = C::before_remove(&state, key) {
+            return json_error(400, error);
+        }
+        let old = C::items_mut(&mut state).remove(position);
+        if let Err(error) = Self::save_locked(&state) {
+            C::items_mut(&mut state).insert(position, old);
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        C::on_remove(&mut state, key);
+        json_response(json!({"ok": true}))
+    }
+
+    fn crud_enable<C: Collection>(&self, request: &Request, key: &str) -> Response {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            enable: bool,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let mut state = Self::lock(&self.state);
+        let Some(item) = C::items_mut(&mut state)
+            .iter_mut()
+            .find(|item| C::key(item) == key)
+        else {
+            return json_error(404, "条目不存在");
+        };
+        C::set_enabled(item, body.enable);
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        let view = C::items(&state)
+            .iter()
+            .find(|item| C::key(item) == key)
+            .map(|item| C::view(&state, item))
+            .unwrap_or(Value::Null);
+        C::on_change(&mut state, key);
+        json_response(view)
+    }
+
+    fn crud_batch_delete<C: Collection>(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Body {
+            keys: Vec<String>,
+        }
+        let body: Body = parse_body(request).unwrap_or_default();
+        if body.keys.is_empty() {
+            return json_error(400, "请选择要删除的条目");
+        }
+        let mut state = Self::lock(&self.state);
+        let old = C::items(&state).clone();
+        for key in &body.keys {
+            if let Err(error) = C::before_remove(&state, key) {
+                return json_error(400, error);
+            }
+        }
+        C::items_mut(&mut state).retain(|item| !body.keys.iter().any(|key| key == C::key(item)));
+        let deleted = old.len() - C::items(&state).len();
+        if let Err(error) = Self::save_locked(&state) {
+            *C::items_mut(&mut state) = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        for key in &body.keys {
+            C::on_remove(&mut state, key);
+        }
+        json_response(json!({"deleted": deleted}))
+    }
+
+    fn crud_batch_enable<C: Collection>(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Body {
+            keys: Vec<String>,
+            enable: bool,
+        }
+        let body: Body = parse_body(request).unwrap_or_default();
+        let mut state = Self::lock(&self.state);
+        let mut changed = 0usize;
+        for item in C::items_mut(&mut state).iter_mut() {
+            if body.keys.iter().any(|key| key == C::key(item)) && C::enabled(item) != body.enable {
+                C::set_enabled(item, body.enable);
+                changed += 1;
+            }
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        for key in &body.keys {
+            C::on_change(&mut state, key);
+        }
+        json_response(json!({"changed": changed}))
+    }
+
+    fn crud_order<C: Collection>(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Body {
+            keys: Vec<String>,
+        }
+        let body: Body = parse_body(request).unwrap_or_default();
+        let mut state = Self::lock(&self.state);
+        let old = C::items(&state).clone();
+        if body.keys.len() != old.len() {
+            return json_error(400, "排序列表与条目数量不一致");
+        }
+        let mut ordered = Vec::with_capacity(old.len());
+        for key in &body.keys {
+            let Some(item) = old.iter().find(|item| C::key(item) == key) else {
+                return json_error(400, "排序列表包含不存在的条目");
+            };
+            ordered.push(item.clone());
+        }
+        *C::items_mut(&mut state) = ordered;
+        if let Err(error) = Self::save_locked(&state) {
+            *C::items_mut(&mut state) = old;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(json!({"ok": true}))
+    }
+
+    fn crud_group<C: Collection>(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default)]
+        struct Body {
+            keys: Vec<String>,
+            group: String,
+        }
+        let body: Body = parse_body(request).unwrap_or_default();
+        let group = body.group.trim().to_owned();
+        if group.chars().count() > 64 {
+            return json_error(400, "分组名称不能超过 64 个字符");
+        }
+        let mut state = Self::lock(&self.state);
+        for item in C::items_mut(&mut state).iter_mut() {
+            if body.keys.iter().any(|key| key == C::key(item)) {
+                C::set_group(item, group.clone());
+            }
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        json_response(json!({"ok": true}))
+    }
+}
+
+trait Collection {
+    type Item: Clone + Serialize + DeserializeOwned;
+    fn prefix() -> &'static str;
+    fn items(state: &State) -> &Vec<Self::Item>;
+    fn items_mut(state: &mut State) -> &mut Vec<Self::Item>;
+    fn key(item: &Self::Item) -> &str;
+    fn set_key(item: &mut Self::Item, key: String);
+    fn enabled(item: &Self::Item) -> bool;
+    fn set_enabled(item: &mut Self::Item, value: bool);
+    fn set_group(item: &mut Self::Item, group: String);
+    fn validate(item: &mut Self::Item, state: &State) -> Result<(), String>;
+    fn merge(_old: &Self::Item, _updated: &mut Self::Item) {}
+    fn view(state: &State, item: &Self::Item) -> Value;
+    fn on_change(_state: &mut State, _key: &str) {}
+    fn on_remove(_state: &mut State, _key: &str) {}
+    fn before_remove(_state: &State, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct Listeners;
+impl Collection for Listeners {
+    type Item = Listener;
+    fn prefix() -> &'static str {
+        "listeners"
+    }
+    fn items(state: &State) -> &Vec<Self::Item> {
+        &state.cfg.listeners
+    }
+    fn items_mut(state: &mut State) -> &mut Vec<Self::Item> {
+        &mut state.cfg.listeners
+    }
+    fn key(item: &Self::Item) -> &str {
+        &item.key
+    }
+    fn set_key(item: &mut Self::Item, key: String) {
+        item.key = key;
+    }
+    fn enabled(item: &Self::Item) -> bool {
+        item.enable
+    }
+    fn set_enabled(item: &mut Self::Item, value: bool) {
+        item.enable = value;
+    }
+    fn set_group(item: &mut Self::Item, group: String) {
+        item.remark = group;
+    }
+    fn validate(item: &mut Self::Item, _state: &State) -> Result<(), String> {
+        item.validate()
+    }
+    fn merge(old: &Self::Item, updated: &mut Self::Item) {
+        for site in &mut updated.sites {
+            if let Some(previous) = old.sites.iter().find(|item| item.key == site.key) {
+                site.restore_secrets(previous);
+            }
+        }
+        updated.default.restore_secrets(&old.default);
+    }
+    fn view(state: &State, item: &Self::Item) -> Value {
+        item.view(state.errors.get(&item.key).map_or("", String::as_str))
+    }
+    fn on_change(state: &mut State, key: &str) {
+        if let Some(listener) = state
+            .cfg
+            .listeners
+            .iter()
+            .find(|item| item.key == key)
+            .cloned()
+        {
+            if listener.enable {
+                state.errors.remove(key);
+            }
+        } else {
+            state.errors.remove(key);
+            state
+                .pools
+                .retain(|name, _| !name.starts_with(&format!("{key}/")));
+        }
+        Self::publish(state);
+        Module::rebuild_runtime_locked(state);
+    }
+    fn on_remove(state: &mut State, key: &str) {
+        state.errors.remove(key);
+        state
+            .pools
+            .retain(|name, _| !name.starts_with(&format!("{key}/")));
+        Self::publish(state);
+    }
+}
+
+impl Listeners {
+    fn publish(state: &State) {
+        let mut refs = Vec::new();
+        for listener in &state.cfg.listeners {
+            for site in listener
+                .sites
+                .iter()
+                .chain(std::iter::once(&listener.default))
+            {
+                refs.push((
+                    runtime::site_access(site),
+                    format!("{} / {}", listener.name, site.label()),
+                ));
+            }
+        }
+        iplist::publish_users(ID, &refs, |item| (&item.0, item.1.clone()));
+    }
+}
+
+struct IpLists;
+impl Collection for IpLists {
+    type Item = IPList;
+    fn prefix() -> &'static str {
+        "iplists"
+    }
+    fn items(state: &State) -> &Vec<Self::Item> {
+        &state.cfg.ip_lists
+    }
+    fn items_mut(state: &mut State) -> &mut Vec<Self::Item> {
+        &mut state.cfg.ip_lists
+    }
+    fn key(item: &Self::Item) -> &str {
+        &item.key
+    }
+    fn set_key(item: &mut Self::Item, key: String) {
+        item.key = key;
+    }
+    fn enabled(item: &Self::Item) -> bool {
+        item.enable
+    }
+    fn set_enabled(item: &mut Self::Item, value: bool) {
+        item.enable = value;
+    }
+    fn set_group(item: &mut Self::Item, group: String) {
+        item.remark = group;
+    }
+    fn validate(item: &mut Self::Item, _state: &State) -> Result<(), String> {
+        item.validate()
+    }
+    fn merge(old: &Self::Item, updated: &mut Self::Item) {
+        if old.url == updated.url {
+            updated.updated_at = old.updated_at.clone();
+            updated.count = old.count;
+        } else {
+            updated.updated_at.clear();
+            updated.count = 0;
+        }
+    }
+    fn view(_state: &State, item: &Self::Item) -> Value {
+        serde_json::to_value(item).unwrap_or(Value::Null)
+    }
+    fn on_change(_state: &mut State, _key: &str) {}
+    fn on_remove(_state: &mut State, _key: &str) {}
+}
+
+struct ErrorPages;
+impl Collection for ErrorPages {
+    type Item = ErrorPage;
+    fn prefix() -> &'static str {
+        "errorpages"
+    }
+    fn items(state: &State) -> &Vec<Self::Item> {
+        &state.cfg.error_pages
+    }
+    fn items_mut(state: &mut State) -> &mut Vec<Self::Item> {
+        &mut state.cfg.error_pages
+    }
+    fn key(item: &Self::Item) -> &str {
+        &item.key
+    }
+    fn set_key(item: &mut Self::Item, key: String) {
+        item.key = key;
+    }
+    fn enabled(item: &Self::Item) -> bool {
+        !item.html.is_empty() || !item.file.is_empty()
+    }
+    fn set_enabled(item: &mut Self::Item, value: bool) {
+        if !value {
+            item.html.clear();
+            item.file.clear();
+        }
+    }
+    fn set_group(item: &mut Self::Item, group: String) {
+        item.remark = group;
+    }
+    fn validate(item: &mut Self::Item, _state: &State) -> Result<(), String> {
+        item.validate()
+    }
+    fn view(_state: &State, item: &Self::Item) -> Value {
+        let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("size".into(), Value::from(item.html.len() as u64));
+            object.insert("usedBy".into(), Value::Array(Vec::new()));
+        }
+        value
+    }
+}
+
+struct Panels;
+impl Collection for Panels {
+    type Item = Panel;
+    fn prefix() -> &'static str {
+        "panels"
+    }
+    fn items(state: &State) -> &Vec<Self::Item> {
+        &state.cfg.panels
+    }
+    fn items_mut(state: &mut State) -> &mut Vec<Self::Item> {
+        &mut state.cfg.panels
+    }
+    fn key(item: &Self::Item) -> &str {
+        &item.key
+    }
+    fn set_key(item: &mut Self::Item, key: String) {
+        item.key = key;
+    }
+    fn enabled(item: &Self::Item) -> bool {
+        item.enable
+    }
+    fn set_enabled(item: &mut Self::Item, value: bool) {
+        item.enable = value;
+    }
+    fn set_group(item: &mut Self::Item, group: String) {
+        item.group = group;
+    }
+    fn validate(item: &mut Self::Item, state: &State) -> Result<(), String> {
+        item.validate()?;
+        if state
+            .cfg
+            .panels
+            .iter()
+            .any(|other| other.key != item.key && other.name == item.name)
+        {
+            return Err(format!("已有名为 {} 的导航面板", item.name));
+        }
+        Ok(())
+    }
+    fn view(state: &State, item: &Self::Item) -> Value {
+        let used: Vec<Value> = state
+            .cfg
+            .listeners
+            .iter()
+            .flat_map(|listener| {
+                listener
+                    .sites
+                    .iter()
+                    .chain(std::iter::once(&listener.default))
+            })
+            .filter(|site| site.type_ == config::TYPE_PANEL && site.panel == item.key)
+            .map(|site| json!({"listener": listener_key(state, site), "site": site.key}))
+            .collect();
+        let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("usedBy".into(), Value::Array(used));
+        }
+        value
+    }
+    fn before_remove(state: &State, key: &str) -> Result<(), String> {
+        let used = state
+            .cfg
+            .listeners
+            .iter()
+            .flat_map(|listener| {
+                listener
+                    .sites
+                    .iter()
+                    .chain(std::iter::once(&listener.default))
+            })
+            .any(|site| site.type_ == config::TYPE_PANEL && site.panel == key);
+        if used {
+            return Err("导航面板仍被站点引用，请先修改这些站点".into());
+        }
+        Ok(())
+    }
+}
+
+fn listener_key<'a>(state: &'a State, site: &Site) -> &'a str {
+    state
+        .cfg
+        .listeners
+        .iter()
+        .find(|listener| listener.sites.iter().any(|item| std::ptr::eq(item, site)))
+        .map_or("", |listener| listener.key.as_str())
+}
+
+fn parse_body<T: DeserializeOwned>(request: &Request) -> Result<T, Response> {
+    serde_json::from_slice(&request.body)
+        .map_err(|error| json_error(400, format!("请求格式错误: {error}")))
+}
+
+fn query_param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request.query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        if key == name {
+            Some(value)
+        } else {
+            None
+        }
+    })
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn json_response(value: Value) -> Response {
+    Response::json(200, value.to_string())
+}
+
+fn json_error(status: u16, message: impl Into<String>) -> Response {
+    Response::json(status, json!({"error": message.into()}).to_string())
+}
+
+/// 未实现网络运行时行为的接口返回明确的 501 占位响应，而不是 404。
+pub fn placeholder(feature: &str) -> Response {
+    Response::json(
+        501,
+        json!({
+            "placeholder": true,
+            "feature": feature,
+            "error": format!("{feature} 的运行时行为在 Rust 重写中尚未实现，仅登记路由契约"),
+        })
+        .to_string(),
+    )
+}
+
+impl ModuleTrait for Module {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn title(&self) -> &'static str {
+        TITLE
+    }
+
+    fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
+        let store = Store::open(&env.config_dir).map_err(|error| ModuleError(error.0))?;
+        let bytes = store
+            .load_or_empty(ID)
+            .map_err(|error| ModuleError(error.0))?;
+        let mut cfg: FileConfig = serde_json::from_slice(&bytes).unwrap_or_default();
+        if cfg.settings.auth_secret.is_empty() {
+            cfg.settings.auth_secret = format!(
+                "{:016x}{:016x}",
+                runtime::now_ns().unsigned_abs(),
+                std::process::id()
+            );
+        }
+        for listener in &mut cfg.listeners {
+            listener.fill_defaults();
+        }
+        let mut state = Self::lock(&self.state);
+        state.store = Some(store);
+        state.logs = Some(Arc::clone(&env.logs));
+        state.cfg = cfg;
+        state.replay = ReplayRing::new(state.cfg.replay.size_mb);
+        Self::publish_locked(&state);
+        drop(state);
+        let state = Self::lock(&self.state);
+        Self::save_locked(&state).map_err(ModuleError)?;
+        Ok(())
+    }
+
+    fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
+        let _ = runtime;
+        let mut state = Self::lock(&self.state);
+        state.started = true;
+        if !state.cfg.settings.enable {
+            Self::log_locked(&state, ID, "Web 服务模块已禁用");
+            return Ok(());
+        }
+        Self::rebuild_runtime_locked(&mut state);
+        let listeners = state
+            .cfg
+            .listeners
+            .iter()
+            .filter(|item| item.enable)
+            .count();
+        Self::log_locked(
+            &state,
+            ID,
+            format!("已加载 {listeners} 个监听器的配置与状态"),
+        );
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), ModuleError> {
+        let mut state = Self::lock(&self.state);
+        state.started = false;
+        state.pools.clear();
+        Ok(())
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        let read = |path: &str| Route::new("GET", path).scoped("webservice:read");
+        let write =
+            |method: &'static str, path: &str| Route::new(method, path).scoped("webservice:write");
+        vec![
+            read("bans"),
+            write("POST", "bans"),
+            write("DELETE", "bans"),
+            read("cache"),
+            write("POST", "cache/purge"),
+            read("connections"),
+            write("POST", "connections/close"),
+            read("errorpages"),
+            write("POST", "errorpages"),
+            read("errorpages/{key}"),
+            write("PUT", "errorpages/{key}"),
+            write("DELETE", "errorpages/{key}"),
+            read("errorpages/{key}/preview"),
+            write("POST", "errorpages/check"),
+            read("errorpages/styles"),
+            read("geoip"),
+            write("DELETE", "geoip"),
+            write("POST", "geoip/download"),
+            write("POST", "geoip/upload"),
+            write("POST", "import/nginx"),
+            read("iplists"),
+            write("POST", "iplists"),
+            write("PUT", "iplists/{key}"),
+            write("DELETE", "iplists/{key}"),
+            write("POST", "iplists/{key}/copy"),
+            write("PUT", "iplists/{key}/enable"),
+            write("POST", "iplists/{key}/refresh"),
+            write("POST", "iplists-delete"),
+            write("PUT", "iplists-enable"),
+            write("PUT", "iplists-order"),
+            read("listeners"),
+            write("POST", "listeners"),
+            write("PUT", "listeners/{key}"),
+            write("DELETE", "listeners/{key}"),
+            write("POST", "listeners/{key}/copy"),
+            write("PUT", "listeners/{key}/enable"),
+            write("POST", "listeners/{key}/ech/rotate"),
+            write("POST", "listeners-delete"),
+            write("PUT", "listeners-enable"),
+            write("PUT", "listeners-order"),
+            read("loginpage"),
+            write("PUT", "loginpage"),
+            write("POST", "loginpage/preview"),
+            read("logs"),
+            write("DELETE", "logs"),
+            read("logs/export"),
+            read("logs/sources"),
+            read("metrics"),
+            read("panels"),
+            write("POST", "panels"),
+            write("PUT", "panels/{key}"),
+            write("DELETE", "panels/{key}"),
+            write("POST", "panels/{key}/copy"),
+            write("PUT", "panels/{key}/enable"),
+            write("POST", "panels/favicon"),
+            read("panels/icons"),
+            write("POST", "panels/preview"),
+            write("POST", "panels/sunpanel"),
+            write("POST", "panels-delete"),
+            write("PUT", "panels-enable"),
+            write("PUT", "panels-group"),
+            write("PUT", "panels-order"),
+            read("settings"),
+            write("PUT", "settings"),
+            read("settings/secrets/marker"),
+            read("settings/secrets/oauth"),
+            read("settings/secrets/totp"),
+            write("POST", "sites/batch"),
+            read("stats"),
+            read("topology"),
+            read("topology/replay"),
+            read("topology/replay/frame"),
+            write("PUT", "topology/replay/settings"),
+            write("POST", "totp-secret"),
+            read("users"),
+            write("PUT", "users"),
+            write("DELETE", "users/{id}/passkeys/{cred}"),
+            read("visitors"),
+            write("POST", "visitors/delete"),
+            read("visitors/detail"),
+            read("visitors/settings"),
+            write("PUT", "visitors/settings"),
+        ]
+    }
+
+    fn handle(&self, request: &Request) -> Option<Response> {
+        let path = request.path.strip_prefix("/api/webservice")?;
+        let method = request.method.to_ascii_uppercase();
+        let segments: Vec<&str> = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        match (method.as_str(), segments.as_slice()) {
+            ("GET", ["bans"]) | ("POST", ["bans"]) | ("DELETE", ["bans"]) => {
+                Some(self.handle_bans(request))
+            }
+            ("GET", ["cache"]) | ("POST", ["cache", "purge"]) => Some(self.handle_cache(request)),
+            ("GET", ["connections"]) => Some(self.handle_connections(request, false)),
+            ("POST", ["connections", "close"]) => Some(self.handle_connections(request, true)),
+            ("GET", ["settings"]) | ("PUT", ["settings"]) => Some(self.handle_settings(request)),
+            ("GET", ["settings", "secrets", kind]) => Some(self.handle_secrets(kind)),
+            ("POST", ["totp-secret"]) => Some(self.handle_totp_secret()),
+            ("GET" | "PUT", ["users"]) => Some(self.handle_users(request)),
+            ("DELETE", ["users", id, "passkeys", cred]) => {
+                Some(self.handle_delete_passkey(id, cred))
+            }
+            ("GET", ["stats"]) => Some(self.handle_stats(request)),
+            ("GET", ["metrics"]) => Some(self.handle_metrics()),
+            ("GET", ["topology"]) => Some(self.handle_topology()),
+            ("GET", ["topology", "replay"]) => Some(self.handle_replay(request, "index")),
+            ("GET", ["topology", "replay", "frame"]) => Some(self.handle_replay(request, "frame")),
+            ("PUT", ["topology", "replay", "settings"]) => {
+                Some(self.handle_replay(request, "settings"))
+            }
+            ("GET", ["visitors"]) => Some(self.handle_visitors(request, "list")),
+            ("GET", ["visitors", "detail"]) => Some(self.handle_visitors(request, "detail")),
+            ("POST", ["visitors", "delete"]) => Some(self.handle_visitors(request, "delete")),
+            ("GET" | "PUT", ["visitors", "settings"]) => {
+                Some(self.handle_visitors(request, "settings"))
+            }
+            ("GET", ["loginpage"]) => Some(self.handle_login_page(request, false)),
+            ("PUT", ["loginpage"]) => Some(self.handle_login_page(request, false)),
+            ("POST", ["loginpage", "preview"]) => Some(self.handle_login_page(request, true)),
+            ("POST", ["import", "nginx"]) => Some(self.handle_import_nginx(request)),
+            ("POST", ["sites", "batch"]) => Some(self.handle_sites_batch(request)),
+            ("GET", ["geoip"]) => Some(self.handle_geoip(request, "info")),
+            ("DELETE", ["geoip"]) => Some(self.handle_geoip(request, "delete")),
+            ("POST", ["geoip", "upload"]) => Some(self.handle_geoip(request, "upload")),
+            ("POST", ["geoip", "download"]) => Some(self.handle_geoip(request, "download")),
+            ("GET", ["logs"]) => Some(self.handle_logs(request, "list")),
+            ("DELETE", ["logs"]) => Some(self.handle_logs(request, "delete")),
+            ("GET", ["logs", "sources"]) => Some(self.handle_logs(request, "sources")),
+            ("GET", ["logs", "export"]) => Some(self.handle_logs(request, "export")),
+            ("GET", ["panels", "icons"]) => Some(json_response(json!([
+                {"name": "home", "src": "builtin:1", "srcDark": "builtin:1"},
+                {"name": "server", "src": "builtin:2", "srcDark": "builtin:2"}
+            ]))),
+            ("POST", ["panels", "preview"]) => Some(placeholder("panels/preview")),
+            ("POST", ["panels", "favicon"]) => Some(placeholder("panels/favicon")),
+            ("POST", ["panels", "sunpanel"]) => Some(placeholder("panels/sunpanel")),
+            ("POST", ["errorpages", "check"]) => Some(placeholder("errorpages/check")),
+            ("GET", ["errorpages", "styles"]) => Some(json_response(json!([
+                {"style": "", "page": "<html><body>502</body></html>"}
+            ]))),
+            ("GET", ["errorpages", key, "preview"]) => Some(json_response(json!({
+                "style": "", "page": format!("<html><body>{}</body></html>", escape_label(key))
+            }))),
+            ("POST", ["listeners-delete"]) => Some(self.crud_batch_delete::<Listeners>(request)),
+            ("PUT", ["listeners-enable"]) => Some(self.crud_batch_enable::<Listeners>(request)),
+            ("PUT", ["listeners-order"]) => Some(self.crud_order::<Listeners>(request)),
+            ("POST", ["iplists-delete"]) => Some(self.crud_batch_delete::<IpLists>(request)),
+            ("PUT", ["iplists-enable"]) => Some(self.crud_batch_enable::<IpLists>(request)),
+            ("PUT", ["iplists-order"]) => Some(self.crud_order::<IpLists>(request)),
+            ("POST", ["panels-delete"]) => Some(self.crud_batch_delete::<Panels>(request)),
+            ("PUT", ["panels-enable"]) => Some(self.crud_batch_enable::<Panels>(request)),
+            ("PUT", ["panels-order"]) => Some(self.crud_order::<Panels>(request)),
+            ("PUT", ["panels-group"]) => Some(self.crud_group::<Panels>(request)),
+            (_, prefixes) if prefixes.first().is_some_and(|value| *value == "listeners") => {
+                self.crud_handle::<Listeners>(request, &prefixes[1..])
+            }
+            (_, prefixes) if prefixes.first().is_some_and(|value| *value == "iplists") => {
+                self.crud_handle::<IpLists>(request, &prefixes[1..])
+            }
+            (_, prefixes) if prefixes.first().is_some_and(|value| *value == "errorpages") => {
+                self.crud_handle::<ErrorPages>(request, &prefixes[1..])
+            }
+            (_, prefixes) if prefixes.first().is_some_and(|value| *value == "panels") => {
+                self.crud_handle::<Panels>(request, &prefixes[1..])
+            }
+            _ => None,
+        }
+    }
+
+    fn as_log_sourcer(&self) -> Option<&dyn LogSourcer> {
+        Some(self)
+    }
+
+    fn is_access_logger(&self) -> bool {
+        true
+    }
+}
+
+impl LogSourcer for Module {
+    fn log_sources(&self) -> Vec<String> {
+        let state = Self::lock(&self.state);
+        let mut out = Vec::new();
+        for listener in &state.cfg.listeners {
+            let address = if listener.listen_ip.is_empty() {
+                format!("*:{}", listener.port)
+            } else {
+                format!("{}:{}", listener.listen_ip, listener.port)
+            };
+            out.push(format!("{address} ({})", listener.label_name()));
+        }
+        for list in &state.cfg.ip_lists {
+            if !list.name.is_empty() && !out.contains(&list.name) {
+                out.push(list.name.clone());
+            }
+        }
+        out
+    }
+}
+
+impl Summarizer for Module {
+    fn summary(&self) -> String {
+        let state = Self::lock(&self.state);
+        let enabled = state
+            .cfg
+            .listeners
+            .iter()
+            .filter(|item| item.enable)
+            .count();
+        let sites: usize = state
+            .cfg
+            .listeners
+            .iter()
+            .map(|listener| listener.sites.len())
+            .sum();
+        let requests: u64 = state
+            .traffic
+            .values()
+            .map(|stats| stats.snapshot()["requests"].as_u64().unwrap_or(0))
+            .sum();
+        if state.errors.is_empty() {
+            format!(
+                "运行中: {} / {}；站点: {sites}；请求数: {requests}",
+                state.pools.len(),
+                enabled
+            )
+        } else {
+            format!(
+                "运行中: {} / {}；站点: {sites}；请求数: {requests}（{} 个错误）",
+                state.pools.len(),
+                enabled,
+                state.errors.len()
+            )
+        }
+    }
+}
+
+impl Listener {
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            format!(":{}", self.port)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn label_name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gately_logbuf::LogBuffer;
+
+    fn request(method: &str, path: &str, body: Value) -> Request {
+        let mut request = Request::new(method, path);
+        request.body = serde_json::to_vec(&body).unwrap();
+        request
+    }
+
+    fn setup() -> Module {
+        let dir = std::env::temp_dir().join(format!(
+            "gately-webservice-test-{}-{}",
+            std::process::id(),
+            runtime::now_ns()
+        ));
+        let logs = Arc::new(LogBuffer::new(100));
+        let mut module = Module::new();
+        module.init(&Env::new(dir, logs)).unwrap();
+        module
+    }
+
+    fn json_body(response: Option<Response>) -> Value {
+        serde_json::from_slice(&response.expect("响应为空").body).unwrap()
+    }
+
+    #[test]
+    fn module_contract_and_routes() {
+        let module = Module::new();
+        assert_eq!(module.id(), "webservice");
+        assert_eq!(module.title(), "Web 服务");
+        assert!(module.is_access_logger());
+        let routes = module.routes();
+        assert_eq!(routes.len(), 82);
+        assert!(routes.iter().all(|route| route.scope.is_some()));
+        assert!(routes.contains(&Route::new("GET", "settings").scoped("webservice:read")));
+        assert!(routes.contains(&Route::new("POST", "import/nginx").scoped("webservice:write")));
+        assert!(routes.contains(
+            &Route::new("DELETE", "users/{id}/passkeys/{cred}").scoped("webservice:write")
+        ));
+        assert!(module
+            .handle(&Request::new("GET", "/api/unknown"))
+            .is_none());
+    }
+
+    #[test]
+    fn every_registered_route_has_a_handler() {
+        let module = setup();
+        for route in module.routes() {
+            let path = format!("/api/webservice/{}", route.path);
+            let path = path
+                .replace("{key}", "missing")
+                .replace("{id}", "missing")
+                .replace("{cred}", "missing");
+            let response = module.handle(&request(route.method, &path, json!({})));
+            assert!(
+                response.is_some(),
+                "route {} {} 未登记处理函数",
+                route.method,
+                route.path
+            );
+        }
+    }
+
+    #[test]
+    fn init_creates_config_file() {
+        let dir = std::env::temp_dir().join(format!("gately-ws-init-{}", runtime::now_ns()));
+        let logs = Arc::new(LogBuffer::new(10));
+        let mut module = Module::new();
+        module.init(&Env::new(&dir, logs)).unwrap();
+        assert!(dir.join("webservice.json").exists());
+        let state = Module::lock(&module.state);
+        assert!(!state.cfg.settings.auth_secret.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_get_put_and_secret_keep() {
+        let module = setup();
+        let get = module
+            .handle(&Request::new("GET", "/api/webservice/settings"))
+            .unwrap();
+        assert_eq!(get.status, 200);
+        let mut settings: Value = serde_json::from_slice(&get.body).unwrap();
+        assert_eq!(settings["authSecret"], "");
+        settings["authMarkerKey"] = json!(SECRET_MASK);
+        settings["autoBanSeconds"] = json!(60);
+        let response = module
+            .handle(&request("PUT", "/api/webservice/settings", settings))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let state = Module::lock(&module.state);
+        assert_eq!(state.cfg.settings.auto_ban_seconds, 60);
+        assert!(state.cfg.settings.auth_marker_key.is_empty());
+    }
+
+    #[test]
+    fn settings_validation_rejects_bad_prefix() {
+        let module = setup();
+        let body = json!({"enable": true, "trustedProxies": ["not-a-cidr"]});
+        let response = module
+            .handle(&request("PUT", "/api/webservice/settings", body))
+            .unwrap();
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn listener_crud_round_trip() {
+        let module = setup();
+        let created = module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({
+                "name": "web", "enable": true, "port": 8080,
+                "sites": [{"name": "app", "enable": true, "domains": ["app.example.com"],
+                           "targets": ["http://127.0.0.1:3000"]}]
+            }),
+        ));
+        assert_eq!(created.as_ref().unwrap().status, 200);
+        let created = json_body(created);
+        let key = created["key"].as_str().unwrap();
+        assert_eq!(created["sites"][0]["type"], "proxy");
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        let updated = json_body(module.handle(&request(
+            "PUT",
+            &format!("/api/webservice/listeners/{key}"),
+            json!({"name": "renamed", "port": 8080}),
+        )));
+        assert_eq!(updated["name"], "renamed");
+        let response = module.handle(&Request::new(
+            "DELETE",
+            format!("/api/webservice/listeners/{key}"),
+        ));
+        assert_eq!(response.unwrap().status, 200);
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert!(list.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn listener_list_view_masks_users() {
+        let module = setup();
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({
+                "name": "auth", "port": 80,
+                "sites": [{"name": "app", "domains": ["a.example.com"],
+                           "targets": ["http://127.0.0.1:8080"], "users": ["alice:secret"]}]
+            }),
+        ));
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert_eq!(list[0]["sites"][0]["users"][0], "alice:********");
+    }
+
+    #[test]
+    fn iplist_crud_and_merge() {
+        let module = setup();
+        let created = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/iplists",
+            json!({"name": "trusted", "url": "https://example.com/list.txt", "enable": true}),
+        )));
+        let key = created["key"].as_str().unwrap().to_owned();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.ip_lists[0].count = 42;
+            state.cfg.ip_lists[0].updated_at = "2026-01-01T00:00:00Z".into();
+        }
+        let updated = json_body(module.handle(&request(
+            "PUT",
+            &format!("/api/webservice/iplists/{key}"),
+            json!({"name": "trusted", "url": "https://example.com/list.txt", "enable": true}),
+        )));
+        assert_eq!(updated["count"], 42);
+        let refreshed = module.handle(&request(
+            "POST",
+            &format!("/api/webservice/iplists/{key}/refresh"),
+            json!({}),
+        ));
+        assert_eq!(refreshed.unwrap().status, 200);
+    }
+
+    #[test]
+    fn panel_crud_and_reference_guard() {
+        let module = setup();
+        let panel = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/panels",
+            json!({"name": "main", "enable": true}),
+        )));
+        let key = panel["key"].as_str().unwrap().to_owned();
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "web", "port": 80, "sites": [{
+                "name": "nav", "enable": true, "type": "panel", "panel": key, "domains": ["nav.example.com"]
+            }]}),
+        ));
+        let response = module.handle(&request(
+            "DELETE",
+            &format!("/api/webservice/panels/{key}"),
+            json!({}),
+        ));
+        assert_eq!(response.unwrap().status, 400);
+        let group = module.handle(&request(
+            "PUT",
+            "/api/webservice/panels-group",
+            json!({"keys": [key], "group": "apps"}),
+        ));
+        assert_eq!(group.unwrap().status, 200);
+    }
+
+    #[test]
+    fn users_view_and_masked_passwords() {
+        let module = setup();
+        let body = json!({
+            "authUsers": [{"name": "alice", "password": "secret", "totpSecret": "totp"}],
+            "ssoDomains": ["example.com"]
+        });
+        let view = json_body(module.handle(&request("PUT", "/api/webservice/users", body)));
+        assert_eq!(view["authUsers"][0]["password"], SECRET_MASK);
+        let state = Module::lock(&module.state);
+        assert_eq!(state.cfg.settings.auth_users[0].password, "secret");
+        assert_eq!(
+            state.cfg.settings.sso_domains,
+            vec!["example.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn secrets_endpoints_return_plaintext() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.settings.auth_marker_key = "marker-key-0123456789".into();
+            state.cfg.settings.auth_users.push(AuthUser {
+                name: "u".into(),
+                totp_secret: "totp-secret".into(),
+                ..AuthUser::default()
+            });
+        }
+        let marker = json_body(module.handle(&Request::new(
+            "GET",
+            "/api/webservice/settings/secrets/marker",
+        )));
+        assert_eq!(marker["authMarkerKey"], "marker-key-0123456789");
+        let totp = json_body(module.handle(&Request::new(
+            "GET",
+            "/api/webservice/settings/secrets/totp",
+        )));
+        assert_eq!(totp["u"], "totp-secret");
+    }
+
+    #[test]
+    fn nginx_import_registers_listeners() {
+        let module = setup();
+        let body = json!({"text": "server { listen 8081; server_name a.example.com; location / { proxy_pass http://127.0.0.1:9000; } }"});
+        let result =
+            json_body(module.handle(&request("POST", "/api/webservice/import/nginx", body)));
+        assert_eq!(result["imported"], 1);
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["port"], 8081);
+    }
+
+    #[test]
+    fn batch_site_actions() {
+        let module = setup();
+        let created = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "web", "port": 80, "sites": [{
+                "name": "app", "enable": true, "domains": ["a.example.com"],
+                "targets": ["http://127.0.0.1:8080"]
+            }]}),
+        )));
+        let key = created["sites"][0]["key"].as_str().unwrap().to_owned();
+        let result = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": created["key"], "site": key}],
+                "action": "addDomains",
+                "domains": ["b.example.com"]
+            }),
+        )));
+        assert_eq!(result["changed"], 1);
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert_eq!(list[0]["sites"][0]["domains"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stats_metrics_and_topology_views() {
+        let mut module = setup();
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "web", "enable": true, "port": 80, "sites": [{
+                "name": "app", "enable": true, "domains": ["a.example.com"],
+                "targets": ["http://127.0.0.1:8080"]
+            }]}),
+        ));
+        module.start(&Runtime::new()).unwrap();
+        let stats = json_body(module.handle(&Request::new("GET", "/api/webservice/stats")));
+        assert!(stats["upstreams"].as_array().is_some());
+        let metrics = module
+            .handle(&Request::new("GET", "/api/webservice/metrics"))
+            .unwrap();
+        assert!(String::from_utf8_lossy(&metrics.body).contains("gately_webservice_requests"));
+        let topology = json_body(module.handle(&Request::new("GET", "/api/webservice/topology")));
+        assert_eq!(topology["listeners"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn placeholders_are_explicit() {
+        let module = setup();
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/panels/favicon",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 501);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["placeholder"], true);
+    }
+
+    #[test]
+    fn summary_and_log_sources() {
+        let module = setup();
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "web", "enable": true, "port": 8080}),
+        ));
+        let summary: String = gately_module::Summarizer::summary(&module);
+        assert!(summary.contains("Web") || summary.contains("运行中"));
+        let sources: Vec<String> = gately_module::LogSourcer::log_sources(&module);
+        assert!(sources.iter().any(|source| source.contains("8080")));
+    }
+
+    #[test]
+    fn lucky_mapping_is_exposed() {
+        let (report, listeners) = convert_lucky_document(
+            &json!({"ReverseProxyRuleList": [{
+                "RuleName": "lucky", "Enable": true, "ListenPort": 80,
+                "ProxyList": [{"Enable": true, "Domains": ["a.example.com"], "Locations": ["http://127.0.0.1:8080"]}]
+            }]}),
+            LuckyOptions::default(),
+        );
+        assert_eq!(report.imported, 1);
+        assert_eq!(listeners[0].sites.len(), 1);
+    }
+}

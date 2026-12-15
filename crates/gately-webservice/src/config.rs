@@ -1,0 +1,1290 @@
+//! Web 服务模块的持久化模型与校验，对应 Go `internal/modules/webservice/config.go`
+//! 及相关 DTO 文件。所有结构体使用 camelCase 对齐 Go 的 JSON 契约。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 与 Go `crud.SecretMask` 一致。
+pub const SECRET_MASK: &str = "********";
+
+pub const TYPE_PROXY: &str = "proxy";
+pub const TYPE_REDIRECT: &str = "redirect";
+pub const TYPE_STATIC: &str = "static";
+pub const TYPE_TEXT: &str = "text";
+pub const TYPE_PANEL: &str = "panel";
+pub const TYPE_CLOSE: &str = "close";
+
+pub const LB_RANDOM: &str = "random";
+pub const LB_IP_HASH: &str = "ip_hash";
+pub const LB_LEAST_CONN: &str = "least_conn";
+
+pub fn mask(value: &str) -> String {
+    if value.is_empty() {
+        String::new()
+    } else {
+        SECRET_MASK.to_owned()
+    }
+}
+
+pub fn keep_secret(old: &str, updated: &mut String) {
+    if updated == SECRET_MASK {
+        *updated = old.to_owned();
+    }
+}
+
+/// 掩码 `user:password` 形式的站点用户条目。
+pub fn mask_users(users: &[String]) -> Vec<String> {
+    users
+        .iter()
+        .map(|entry| match entry.split_once(':') {
+            Some((name, password)) if !password.is_empty() => format!("{name}:{SECRET_MASK}"),
+            _ => entry.clone(),
+        })
+        .collect()
+}
+
+/// 提交时掩码或空口令沿用旧条目；按用户名匹配，找不到时按位置匹配。
+pub fn keep_users(old: &[String], updated: &mut [String]) {
+    let mut used = vec![false; old.len()];
+    for entry in &mut *updated {
+        let (name, password) = match entry.split_once(':') {
+            Some(parts) => parts,
+            None => continue,
+        };
+        if password != SECRET_MASK && !password.is_empty() {
+            continue;
+        }
+        let found = old
+            .iter()
+            .enumerate()
+            .find(|(index, item)| {
+                !used[*index]
+                    && item
+                        .split_once(':')
+                        .is_some_and(|(old_name, _)| old_name == name)
+            })
+            .or_else(|| old.iter().enumerate().find(|(index, _)| !used[*index]));
+        if let Some((index, item)) = found {
+            used[index] = true;
+            if let Some((_, old_password)) = item.split_once(':') {
+                *entry = format!("{name}:{old_password}");
+            }
+        } else {
+            *entry = name.to_owned();
+        }
+    }
+}
+
+/// 掩码 URL 中 `user:password@` 的口令部分，保留其余内容便于展示。
+pub fn mask_url(value: &str) -> String {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return mask(value);
+    };
+    let Some((userinfo, host)) = rest.split_once('@') else {
+        return mask(value);
+    };
+    if userinfo.contains(':') {
+        format!(
+            "{scheme}://{}:{SECRET_MASK}@{host}",
+            userinfo.split(':').next().unwrap_or("")
+        )
+    } else {
+        format!("{scheme}://{userinfo}@{host}")
+    }
+}
+
+/// 从 URL 中提取口令，供提交时沿用。
+pub fn url_password(value: &str) -> Option<String> {
+    let (_, rest) = value.split_once("://")?;
+    let (userinfo, _) = rest.split_once('@')?;
+    let (_, password) = userinfo.split_once(':')?;
+    if password == SECRET_MASK || password.is_empty() {
+        None
+    } else {
+        Some(password.to_owned())
+    }
+}
+
+/// 恢复提交时仍为掩码的 URL 口令。
+pub fn keep_url_password(old: &str, updated: &mut String) {
+    if url_password(updated).is_some() || url_password(old).is_none() {
+        return;
+    }
+    let Some((scheme, rest)) = updated.split_once("://") else {
+        return;
+    };
+    let Some((userinfo, host)) = rest.split_once('@') else {
+        return;
+    };
+    let name = userinfo.split(':').next().unwrap_or("");
+    *updated = format!(
+        "{scheme}://{name}:{}@{host}",
+        url_password(old).unwrap_or_default()
+    );
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ECHKey {
+    pub id: i64,
+    pub config: String,
+    pub private_key: String,
+    pub public_name: String,
+    pub created: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ECHSettings {
+    pub enable: bool,
+    pub public_name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<ECHKey>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub config_list: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Location {
+    pub prefix: String,
+    #[serde(alias = "targets")]
+    pub targets: Vec<String>,
+    pub strip_prefix: bool,
+    pub upstream_h2c: bool,
+    pub request_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserRoute {
+    pub users: Vec<String>,
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IdentityHeader {
+    pub header: String,
+    pub field: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PathRule {
+    pub prefix: String,
+    pub auth: String,
+    pub ip_mode: String,
+    pub ip_list: Vec<String>,
+    pub ip_sets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShareLink {
+    pub key: String,
+    pub name: String,
+    pub token: String,
+    pub expires_at: String,
+    pub max_uses: i64,
+    pub path_prefix: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Rewrite {
+    pub pattern: String,
+    pub to: String,
+    pub code: i64,
+    pub redirect: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HealthCheck {
+    pub enable: bool,
+    pub mode: String,
+    pub path: String,
+    pub interval: i64,
+    pub timeout: i64,
+    pub fails: i64,
+    pub passes: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackendTimeouts {
+    pub connect: i64,
+    pub tls_handshake: i64,
+    pub response_header: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClientTimeouts {
+    pub read_idle: i64,
+    pub write_idle: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RateLimit {
+    pub enable: bool,
+    pub rate: f64,
+    pub burst: i64,
+    pub max_conns: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CacheRule {
+    pub path: String,
+    pub ttl: i64,
+    pub no_cache: bool,
+    #[serde(rename = "override")]
+    pub override_: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CacheConfig {
+    pub enable: bool,
+    pub ttl: i64,
+    pub max_mb: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<CacheRule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ForwardAuth {
+    pub url: String,
+    pub login_url: String,
+    pub copy_headers: Vec<String>,
+    pub login_from_location: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KnockGrant {
+    pub rule: String,
+    pub minutes: i64,
+    pub probe_v4: String,
+    pub probe_v6: String,
+    pub v6_prefix: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ErrorPageOptions {
+    pub style: String,
+    pub page: String,
+    pub codes: String,
+    pub intercept: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Site {
+    pub key: String,
+    pub name: String,
+    pub enable: bool,
+    pub group: String,
+    pub domains: Vec<String>,
+    #[serde(rename = "type")]
+    pub type_: String,
+
+    pub targets: Vec<String>,
+    pub insecure_skip_verify: bool,
+    pub use_target_host: bool,
+    pub disable_keep_alives: bool,
+    pub send_proxy_protocol: bool,
+    pub forwarded_headers: bool,
+    pub upstream_sni_from_host: bool,
+    #[serde(alias = "upstreamH2C")]
+    pub upstream_h2c: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub upstream_proxy: String,
+    pub pass_auth_cookies: bool,
+    pub forward_admin_cookies: bool,
+    pub locations: Vec<Location>,
+    pub user_routes: Vec<UserRoute>,
+    pub identity_headers: Vec<IdentityHeader>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_header: String,
+
+    pub redirect_to: String,
+    pub redirect_code: i64,
+    pub keep_path: bool,
+
+    pub root: String,
+    pub list_dir: bool,
+    pub clean_urls: bool,
+    pub not_found_page: String,
+    pub spa_fallback: bool,
+
+    pub panel: String,
+    pub text: String,
+    pub content_type: String,
+    pub status_code: i64,
+
+    pub basic_auth: bool,
+    pub web_auth: bool,
+    pub users: Vec<String>,
+    pub shared_users: bool,
+    pub oauth_users: Vec<String>,
+
+    pub ip_mode: String,
+    pub ip_list: Vec<String>,
+    pub ip_sets: Vec<String>,
+    pub ip_deny_list: Vec<String>,
+    pub ip_deny_sets: Vec<String>,
+    pub country_mode: String,
+    pub countries: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub knock: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub knock_lan: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub knock_lan_cidrs: Vec<String>,
+    pub knock_grant: KnockGrant,
+    #[serde(skip_serializing_if = "is_false")]
+    pub deny_close: bool,
+    pub forward_auth: ForwardAuth,
+    pub auth_optional: bool,
+    pub admin_pass: bool,
+    pub trust_auth_users: bool,
+    pub trust_backend_auth: bool,
+    pub rules: Vec<PathRule>,
+    pub share_links: Vec<ShareLink>,
+
+    pub lb_policy: String,
+    pub health: HealthCheck,
+    pub timeouts: BackendTimeouts,
+    pub client_timeouts: ClientTimeouts,
+    pub compress: bool,
+    pub rate_limit: RateLimit,
+    pub cache: CacheConfig,
+    pub rewrites: Vec<Rewrite>,
+
+    pub request_headers: Vec<String>,
+    pub response_headers: Vec<String>,
+    pub cors: bool,
+    pub access_log: bool,
+    pub waf: String,
+    pub error_page: ErrorPageOptions,
+    pub robots: String,
+    pub robots_text: String,
+    pub favicon: String,
+    pub login_style: String,
+    pub remark: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl Site {
+    /// Go `Site.fillDefaults`。
+    pub fn fill_defaults(&mut self) {
+        if self.type_.is_empty() {
+            self.type_ = TYPE_PROXY.to_owned();
+        }
+        match self.type_.as_str() {
+            TYPE_REDIRECT if self.redirect_code == 0 => self.redirect_code = 302,
+            TYPE_TEXT => {
+                if self.status_code == 0 {
+                    self.status_code = 200;
+                }
+                if self.content_type.is_empty() {
+                    self.content_type = "text/plain; charset=utf-8".to_owned();
+                }
+            }
+            _ => {}
+        }
+        if self.user_header.is_empty() && !self.identity_headers.is_empty() {
+            // 新配置只使用 identityHeaders。
+        }
+    }
+
+    /// Go `Site.validate` 的纯配置部分（不涉及静态目录与哈希转换）。
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_owned();
+        self.fill_defaults();
+        if self.group.chars().count() > 64 {
+            return Err("分组名称不能超过 64 个字符".into());
+        }
+        let mut domains = Vec::new();
+        for raw in &self.domains {
+            let (normalized, ok) = gately_hostname::normalize_pattern(raw.trim());
+            if !ok {
+                return Err(format!("域名 {:?} 格式错误", raw.trim()));
+            }
+            if !normalized.is_empty() && !domains.contains(&normalized) {
+                domains.push(normalized);
+            }
+        }
+        self.domains = domains;
+        match self.type_.as_str() {
+            TYPE_PROXY => {
+                if self.targets.iter().all(|target| target.trim().is_empty()) {
+                    return Err("反向代理站点需要填写后端地址".into());
+                }
+                for target in &self.targets {
+                    crate::runtime::parse_upstream(target)
+                        .map_err(|error| format!("后端地址 {target:?} 无效: {error}"))?;
+                }
+            }
+            TYPE_REDIRECT => {
+                if self.redirect_to.is_empty() {
+                    return Err("跳转地址不能为空".into());
+                }
+                if !(300..=399).contains(&self.redirect_code) {
+                    return Err("跳转状态码无效".into());
+                }
+            }
+            TYPE_TEXT => {
+                if !(100..=599).contains(&self.status_code) {
+                    return Err("响应状态码无效".into());
+                }
+            }
+            TYPE_STATIC | TYPE_PANEL | TYPE_CLOSE => {}
+            other => return Err(format!("不支持的站点类型 {other:?}")),
+        }
+        if !matches!(
+            self.lb_policy.as_str(),
+            "" | LB_RANDOM | LB_IP_HASH | LB_LEAST_CONN
+        ) {
+            return Err(format!("不支持的负载均衡策略 {:?}", self.lb_policy));
+        }
+        for rule in &self.rules {
+            if !gately_iplist::valid_mode(&rule.ip_mode) {
+                return Err(format!(
+                    "路径规则使用了未知的访问控制模式 {:?}",
+                    rule.ip_mode
+                ));
+            }
+            if !rule.ip_list.is_empty() {
+                gately_iplist::parse_prefixes(&rule.ip_list).map_err(|error| error.0)?;
+            }
+        }
+        if !gately_iplist::valid_mode(&self.ip_mode) {
+            return Err(format!("未知的访问控制模式 {:?}", self.ip_mode));
+        }
+        if !self.ip_list.is_empty() {
+            gately_iplist::parse_prefixes(&self.ip_list).map_err(|error| error.0)?;
+        }
+        if !self.ip_deny_list.is_empty() {
+            gately_iplist::parse_prefixes(&self.ip_deny_list).map_err(|error| error.0)?;
+        }
+        if !self.knock_lan_cidrs.is_empty() {
+            gately_iplist::parse_prefixes(&self.knock_lan_cidrs).map_err(|error| error.0)?;
+        }
+        if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
+            return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
+        }
+        for rule in &self.cache.rules {
+            if !rule.path.is_empty() && !rule.path.starts_with('/') {
+                return Err(format!("缓存规则路径 {:?} 必须以 / 开头", rule.path));
+            }
+        }
+        Ok(())
+    }
+
+    /// API 输出的脱敏视图。
+    pub fn view(&self) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "users".into(),
+                serde_json::to_value(mask_users(&self.users)).unwrap_or(Value::Null),
+            );
+            object.insert(
+                "upstreamProxy".into(),
+                Value::String(mask_url(&self.upstream_proxy)),
+            );
+        }
+        value
+    }
+
+    /// 提交时沿用掩码形式的口令。
+    pub fn restore_secrets(&mut self, old: &Self) {
+        keep_users(&old.users, &mut self.users);
+        keep_url_password(&old.upstream_proxy, &mut self.upstream_proxy);
+    }
+
+    pub fn label(&self) -> String {
+        if !self.name.is_empty() {
+            self.name.clone()
+        } else if let Some(domain) = self.domains.first() {
+            domain.clone()
+        } else {
+            self.key.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Listener {
+    pub key: String,
+    pub name: String,
+    pub enable: bool,
+    pub network: String,
+    pub listen_ip: String,
+    pub port: i64,
+    pub tls: bool,
+    pub min_tls: String,
+    pub http3: bool,
+    pub plain_http: String,
+    pub http_port: i64,
+    pub http_port_mode: String,
+    pub accept_proxy_protocol: bool,
+    pub access_scheme: String,
+    pub access_port: i64,
+    pub auto_firewall: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ech: Option<ECHSettings>,
+    pub sites: Vec<Site>,
+    pub default: Site,
+    pub remark: String,
+}
+
+impl Listener {
+    pub fn fill_defaults(&mut self) {
+        if self.network.is_empty() {
+            self.network = "tcp".to_owned();
+        }
+        if self.http_port > 0 && self.http_port_mode.is_empty() {
+            self.http_port_mode = if self.tls { "redirect" } else { "serve" }.to_owned();
+        }
+        for site in &mut self.sites {
+            site.fill_defaults();
+        }
+        self.default.fill_defaults();
+    }
+
+    /// Go `Listener.Validate` 的纯配置部分。
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_owned();
+        self.fill_defaults();
+        if !matches!(self.network.as_str(), "tcp" | "tcp4" | "tcp6") {
+            return Err(format!("不支持的网络类型 {:?}", self.network));
+        }
+        self.listen_ip = self
+            .listen_ip
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        if !self.listen_ip.is_empty() && self.listen_ip.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("监听地址 {:?} 无效", self.listen_ip));
+        }
+        if !(1..=65535).contains(&self.port) {
+            return Err("监听端口无效".into());
+        }
+        if self.http3 && !self.tls {
+            return Err("HTTP/3 需要同时开启 HTTPS".into());
+        }
+        if !matches!(self.plain_http.as_str(), "" | "redirect" | "serve") {
+            return Err(format!("不支持的明文 HTTP 处理方式 {:?}", self.plain_http));
+        }
+        if !self.tls {
+            self.plain_http.clear();
+        }
+        if self.http_port != 0 {
+            if !(0..=65535).contains(&self.http_port) {
+                return Err("HTTP 端口无效".into());
+            }
+            if self.http_port == self.port {
+                return Err("HTTP 端口不能与监听端口相同".into());
+            }
+            if self.http_port_mode.is_empty() {
+                self.http_port_mode = "redirect".to_owned();
+            }
+            if !matches!(self.http_port_mode.as_str(), "redirect" | "serve") {
+                return Err(format!(
+                    "不支持的 HTTP 端口处理方式 {:?}",
+                    self.http_port_mode
+                ));
+            }
+            if !self.tls {
+                self.http_port_mode = "serve".to_owned();
+            }
+        } else {
+            self.http_port_mode.clear();
+        }
+        if !matches!(self.min_tls.as_str(), "" | "1.0" | "1.1" | "1.2" | "1.3") {
+            return Err(format!("不支持的 TLS 版本 {:?}", self.min_tls));
+        }
+        self.access_scheme = self.access_scheme.trim().to_ascii_lowercase();
+        if !matches!(self.access_scheme.as_str(), "" | "http" | "https") {
+            return Err(format!("不支持的访问协议 {:?}", self.access_scheme));
+        }
+        if !(0..=65535).contains(&self.access_port) {
+            return Err("访问端口无效".into());
+        }
+        for (index, site) in self.sites.iter_mut().enumerate() {
+            if let Err(error) = site.validate() {
+                let label = site.label();
+                if label.is_empty() {
+                    return Err(format!("第 {} 个站点: {error}", index + 1));
+                }
+                return Err(format!("站点 {label}: {error}"));
+            }
+        }
+        assign_site_keys(&mut self.sites);
+        if self.default.enable {
+            self.default
+                .validate()
+                .map_err(|error| format!("默认站点: {error}"))?;
+        }
+        self.default.key = "default".to_owned();
+        self.default.group.clear();
+        Ok(())
+    }
+
+    /// API 视图：掩码站点用户与后端代理口令。
+    pub fn view(&self, error: &str) -> Value {
+        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("error".into(), Value::String(error.to_owned()));
+            let sites = self.sites.iter().map(Site::view).collect::<Vec<_>>();
+            object.insert(
+                "sites".into(),
+                serde_json::to_value(sites).unwrap_or(Value::Null),
+            );
+            object.insert(
+                "default".into(),
+                serde_json::to_value(self.default.view()).unwrap_or(Value::Null),
+            );
+        }
+        value
+    }
+
+    pub fn find_site(&self, key: &str) -> Option<&Site> {
+        self.sites.iter().find(|site| site.key == key)
+    }
+}
+
+/// 为未填写或重复的站点分配稳定 key。
+pub fn assign_site_keys(sites: &mut [Site]) {
+    let used: std::collections::HashSet<String> = sites
+        .iter()
+        .filter(|s| !s.key.is_empty())
+        .map(|s| s.key.clone())
+        .collect();
+    let mut counter = 0usize;
+    for site in sites {
+        if !site.key.is_empty() && !used.contains(&site.key) {
+            // 唯一 key 保留。
+            continue;
+        }
+        loop {
+            counter += 1;
+            let candidate = format!("s{counter}");
+            if !used.contains(&candidate) {
+                site.key = candidate.clone();
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuthUser {
+    pub id: String,
+    pub name: String,
+    pub password: String,
+    pub display_name: String,
+    pub email: String,
+    pub groups: Vec<String>,
+    pub totp_secret: String,
+    pub passkeys: Vec<Value>,
+    pub remark: String,
+}
+
+pub fn mask_auth_users(users: &[AuthUser]) -> Vec<AuthUser> {
+    users
+        .iter()
+        .map(|user| AuthUser {
+            password: mask(&user.password),
+            totp_secret: mask(&user.totp_secret),
+            ..user.clone()
+        })
+        .collect()
+}
+
+pub fn keep_auth_users(old: &[AuthUser], users: &mut [AuthUser]) {
+    for user in users {
+        let previous = old
+            .iter()
+            .find(|item| !item.id.is_empty() && item.id == user.id)
+            .or_else(|| old.iter().find(|item| item.name == user.name));
+        if let Some(previous) = previous {
+            keep_secret(&previous.password, &mut user.password);
+            keep_secret(&previous.totp_secret, &mut user.totp_secret);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OAuthProvider {
+    pub key: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub issuer: String,
+    pub auth_url: String,
+    pub token_url: String,
+    pub user_info_url: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OIDCClient {
+    pub id: String,
+    pub secret: String,
+    pub name: String,
+    pub public: bool,
+    pub redirect_uris: Vec<String>,
+    pub allow: Vec<String>,
+    pub remark: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OIDCSettings {
+    pub enable: bool,
+    pub issuer: String,
+    pub signing_key: String,
+    pub clients: Vec<OIDCClient>,
+}
+
+pub fn mask_oidc(oidc: &OIDCSettings) -> OIDCSettings {
+    OIDCSettings {
+        signing_key: mask(&oidc.signing_key),
+        clients: oidc
+            .clients
+            .iter()
+            .map(|client| OIDCClient {
+                secret: mask(&client.secret),
+                ..client.clone()
+            })
+            .collect(),
+        ..oidc.clone()
+    }
+}
+
+pub fn keep_oidc(old: &OIDCSettings, updated: &mut OIDCSettings) {
+    keep_secret(&old.signing_key, &mut updated.signing_key);
+    for client in &mut updated.clients {
+        if let Some(previous) = old.clients.iter().find(|item| item.id == client.id) {
+            keep_secret(&previous.secret, &mut client.secret);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub enable: bool,
+    pub trusted_proxies: Vec<String>,
+    #[serde(alias = "realIPFrom")]
+    pub real_ip_from: Vec<String>,
+    #[serde(alias = "realIPHeaders")]
+    pub real_ip_headers: Vec<String>,
+    pub real_port_header: String,
+    pub auth_secret: String,
+    pub oauth_providers: Vec<OAuthProvider>,
+    pub oauth_callback_base: String,
+    pub auto_ban_seconds: i64,
+    pub auth_users: Vec<AuthUser>,
+    pub sso_domains: Vec<String>,
+    pub sso_domain: String,
+    pub oidc: OIDCSettings,
+    pub self_service_password: bool,
+    pub passkey_login: bool,
+    pub auth_marker_key: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            trusted_proxies: Vec::new(),
+            real_ip_from: Vec::new(),
+            real_ip_headers: vec!["X-Forwarded-For".into(), "X-Real-IP".into()],
+            real_port_header: String::new(),
+            auth_secret: String::new(),
+            oauth_providers: Vec::new(),
+            oauth_callback_base: String::new(),
+            auto_ban_seconds: 0,
+            auth_users: Vec::new(),
+            sso_domains: Vec::new(),
+            sso_domain: String::new(),
+            oidc: OIDCSettings::default(),
+            self_service_password: false,
+            passkey_login: false,
+            auth_marker_key: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn normalize(&mut self) {
+        if !self.sso_domain.is_empty() && !self.sso_domains.contains(&self.sso_domain) {
+            self.sso_domains.push(std::mem::take(&mut self.sso_domain));
+        } else {
+            self.sso_domain.clear();
+        }
+        self.trusted_proxies = trim_list(&self.trusted_proxies);
+        self.real_ip_from = trim_list(&self.real_ip_from);
+        self.real_ip_headers = trim_list(&self.real_ip_headers);
+        self.sso_domains = trim_list(&self.sso_domains);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.trusted_proxies.is_empty() {
+            gately_iplist::parse_prefixes(&self.trusted_proxies).map_err(|error| error.0)?;
+        }
+        if !self.real_ip_from.is_empty() {
+            gately_iplist::parse_prefixes(&self.real_ip_from).map_err(|error| error.0)?;
+        }
+        if self.auto_ban_seconds < 0 {
+            return Err("自动封禁时长不能为负数".into());
+        }
+        if !self.auth_marker_key.trim().is_empty()
+            && self.auth_marker_key.trim().chars().count() < 16
+        {
+            return Err("认证标记密钥至少 16 个字符".into());
+        }
+        for domain in &self.sso_domains {
+            if domain.is_empty() || domain.starts_with('.') || domain.contains("//") {
+                return Err(format!("单点登录域名 {domain:?} 无效"));
+            }
+        }
+        Ok(())
+    }
+
+    /// API 视图：不输出签名密钥，掩码其余密钥。
+    pub fn view(&self) -> Self {
+        let mut out = self.clone();
+        out.auth_secret.clear();
+        out.auth_marker_key = mask(&self.auth_marker_key);
+        out.auth_users = mask_auth_users(&self.auth_users);
+        out.oauth_providers = self
+            .oauth_providers
+            .iter()
+            .map(|provider| OAuthProvider {
+                client_secret: mask(&provider.client_secret),
+                ..provider.clone()
+            })
+            .collect();
+        out.oidc = mask_oidc(&self.oidc);
+        out.sso_domain.clear();
+        out
+    }
+
+    /// 提交时沿用掩码形式的密钥；签名密钥始终沿用旧值。
+    pub fn restore_secrets(&mut self, old: &Self) {
+        self.auth_secret = old.auth_secret.clone();
+        keep_secret(&old.auth_marker_key, &mut self.auth_marker_key);
+        self.auth_marker_key = self.auth_marker_key.trim().to_owned();
+        keep_auth_users(&old.auth_users, &mut self.auth_users);
+        keep_oidc(&old.oidc, &mut self.oidc);
+        for provider in &mut self.oauth_providers {
+            if let Some(previous) = old
+                .oauth_providers
+                .iter()
+                .find(|item| item.key == provider.key)
+            {
+                keep_secret(&previous.client_secret, &mut provider.client_secret);
+            }
+        }
+    }
+}
+
+fn trim_list(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !value.is_empty() && !out.iter().any(|item: &String| item == value) {
+            out.push(value.to_owned());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IPList {
+    pub key: String,
+    pub name: String,
+    pub enable: bool,
+    pub url: String,
+    pub proxy: String,
+    pub refresh_hours: i64,
+    pub remark: String,
+    pub updated_at: String,
+    pub count: i64,
+}
+
+impl IPList {
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            return Err("列表名称不能为空".into());
+        }
+        if !self.url.is_empty()
+            && !self.url.starts_with("http://")
+            && !self.url.starts_with("https://")
+        {
+            return Err("列表地址必须是 http/https URL".into());
+        }
+        if !(0..=8760).contains(&self.refresh_hours) {
+            return Err("刷新间隔无效".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ErrorPage {
+    pub key: String,
+    pub name: String,
+    pub html: String,
+    pub file: String,
+    pub source: String,
+    pub remark: String,
+    pub updated_at: String,
+}
+
+impl ErrorPage {
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            return Err("页面名称不能为空".into());
+        }
+        if self.source.is_empty() {
+            self.source = "html".to_owned();
+        }
+        if !matches!(self.source.as_str(), "html" | "file") {
+            return Err(format!("不支持的页面来源 {:?}", self.source));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PanelLink {
+    pub name: String,
+    pub url: String,
+    pub lan_url: String,
+    pub icon: String,
+    pub color: String,
+    pub description: String,
+    pub group: String,
+    pub size: String,
+    pub alts: Vec<Value>,
+    pub auth_only: bool,
+    pub mdns: bool,
+    pub hide: bool,
+    pub hide_name: bool,
+    pub hide_desc: bool,
+    pub same_tab: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PanelEngine {
+    pub name: String,
+    pub url: String,
+    pub auth_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Panel {
+    pub key: String,
+    pub name: String,
+    pub title: String,
+    pub subtitle: String,
+    pub description: String,
+    pub icon: String,
+    pub favicon: String,
+    pub background: String,
+    pub theme: String,
+    pub skin: String,
+    pub card_style: String,
+    pub columns: i64,
+    pub mobile_columns: i64,
+    pub gap: i64,
+    pub max_width: i64,
+    pub icon_size: i64,
+    pub bg_blur: i64,
+    pub bg_dim: i64,
+    pub group: String,
+    pub enable: bool,
+    pub hide_brand: bool,
+    pub hide_footer: bool,
+    pub hide_go: bool,
+    pub hide_lock: bool,
+    pub hide_skin: bool,
+    pub hide_app_name: bool,
+    pub show_lang: bool,
+    pub group_count: bool,
+    pub alt_badge: bool,
+    pub fold_net: bool,
+    pub footer: String,
+    pub footer_url: String,
+    pub home_icon: String,
+    pub default_engine: i64,
+    pub lan_cidrs: Vec<String>,
+    pub auth_groups: Vec<String>,
+    pub links: Vec<PanelLink>,
+    pub engines: Vec<PanelEngine>,
+    pub remark: String,
+}
+
+impl Panel {
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() {
+            return Err("面板名称不能为空".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoginPage {
+    pub style: String,
+    pub color: String,
+    pub background: String,
+    pub bg_dim: i64,
+    pub logo: String,
+    pub title: String,
+    pub subtitle: String,
+    pub css: String,
+    pub hide_brand: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VisitorSettings {
+    pub enable: bool,
+    pub keep_days: i64,
+    pub ignore_local: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReplaySettings {
+    pub enable: bool,
+    #[serde(alias = "sizeMB")]
+    pub size_mb: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileConfig {
+    pub settings: Settings,
+    pub listeners: Vec<Listener>,
+    pub ip_lists: Vec<IPList>,
+    pub error_pages: Vec<ErrorPage>,
+    pub visitors: VisitorSettings,
+    pub replay: ReplaySettings,
+    pub panels: Vec<Panel>,
+    pub login_page: LoginPage,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_and_keep_secret() {
+        assert_eq!(mask(""), "");
+        assert_eq!(mask("secret"), SECRET_MASK);
+        let mut submitted = SECRET_MASK.to_owned();
+        keep_secret("original", &mut submitted);
+        assert_eq!(submitted, "original");
+        submitted = "new".into();
+        keep_secret("original", &mut submitted);
+        assert_eq!(submitted, "new");
+    }
+
+    #[test]
+    fn masks_site_users_and_passwords() {
+        let users = vec!["alice:secret".to_owned(), "bob:".to_owned()];
+        assert_eq!(mask_users(&users), vec!["alice:********", "bob:"]);
+        let mut submitted = vec!["alice:********".to_owned(), "carol:new".to_owned()];
+        keep_users(&users, &mut submitted);
+        assert_eq!(submitted, vec!["alice:secret", "carol:new"]);
+    }
+
+    #[test]
+    fn settings_defaults_and_validation() {
+        let mut settings = Settings::default();
+        assert!(settings.enable);
+        assert_eq!(
+            settings.real_ip_headers,
+            vec!["X-Forwarded-For", "X-Real-IP"]
+        );
+        assert!(settings.validate().is_ok());
+        settings.auth_marker_key = "short".into();
+        assert!(settings.validate().is_err());
+        settings.auth_marker_key = "0123456789abcdef".into();
+        settings.sso_domain = "example.com".into();
+        settings.normalize();
+        assert_eq!(settings.sso_domains, vec!["example.com".to_owned()]);
+        assert!(settings.sso_domain.is_empty());
+    }
+
+    #[test]
+    fn settings_view_hides_secrets() {
+        let settings = Settings {
+            auth_secret: "sig".into(),
+            auth_marker_key: "marker-key-0123456789".into(),
+            auth_users: vec![AuthUser {
+                name: "u".into(),
+                password: "pw".into(),
+                totp_secret: "totp".into(),
+                ..AuthUser::default()
+            }],
+            ..Settings::default()
+        };
+        let view = settings.view();
+        assert!(view.auth_secret.is_empty());
+        assert_eq!(view.auth_marker_key, SECRET_MASK);
+        assert_eq!(view.auth_users[0].password, SECRET_MASK);
+        assert_eq!(view.auth_users[0].totp_secret, SECRET_MASK);
+    }
+
+    #[test]
+    fn settings_restore_masked_secrets() {
+        let old = Settings {
+            auth_secret: "sig".into(),
+            auth_marker_key: "marker-key-0123456789".into(),
+            oauth_providers: vec![OAuthProvider {
+                key: "github".into(),
+                client_secret: "cs".into(),
+                ..OAuthProvider::default()
+            }],
+            ..Settings::default()
+        };
+        let mut updated = old.view();
+        updated.auth_secret.clear();
+        updated.restore_secrets(&old);
+        assert_eq!(updated.auth_secret, "sig");
+        assert_eq!(updated.auth_marker_key, "marker-key-0123456789");
+        assert_eq!(updated.oauth_providers[0].client_secret, "cs");
+    }
+
+    #[test]
+    fn site_fill_defaults_and_validate() {
+        let mut site = Site {
+            domains: vec!["EXAMPLE.COM".into(), "*.example.com".into()],
+            targets: vec!["http://127.0.0.1:8080".into()],
+            ..Site::default()
+        };
+        site.validate().unwrap();
+        assert_eq!(site.type_, TYPE_PROXY);
+        assert_eq!(site.domains, vec!["example.com", "*.example.com"]);
+        let mut text = Site {
+            type_: TYPE_TEXT.into(),
+            ..Site::default()
+        };
+        text.fill_defaults();
+        assert_eq!(text.status_code, 200);
+        assert_eq!(text.content_type, "text/plain; charset=utf-8");
+    }
+
+    #[test]
+    fn site_view_masks_secrets() {
+        let site = Site {
+            users: vec!["alice:secret".into()],
+            upstream_proxy: "http://user:pass@127.0.0.1:1080".into(),
+            ..Site::default()
+        };
+        let view = site.view();
+        assert_eq!(view["users"][0], "alice:********");
+        assert_eq!(view["upstreamProxy"], "http://user:********@127.0.0.1:1080");
+    }
+
+    #[test]
+    fn listener_validation_and_site_keys() {
+        let mut listener = Listener {
+            port: 8443,
+            tls: true,
+            http_port: 80,
+            sites: vec![
+                Site {
+                    name: "a".into(),
+                    targets: vec!["http://127.0.0.1:8080".into()],
+                    ..Site::default()
+                },
+                Site {
+                    name: "b".into(),
+                    targets: vec!["http://127.0.0.1:8081".into()],
+                    ..Site::default()
+                },
+            ],
+            ..Listener::default()
+        };
+        listener.validate().unwrap();
+        assert_eq!(listener.network, "tcp");
+        assert_eq!(listener.http_port_mode, "redirect");
+        assert_eq!(listener.sites[0].key, "s1");
+        assert_eq!(listener.sites[1].key, "s2");
+        assert_eq!(listener.default.key, "default");
+        listener.http3 = true;
+        listener.tls = false;
+        assert!(listener.validate().is_err());
+    }
+
+    #[test]
+    fn oidc_secrets_are_masked_and_restored() {
+        let old = OIDCSettings {
+            signing_key: "signing".into(),
+            clients: vec![OIDCClient {
+                id: "app".into(),
+                secret: "cs".into(),
+                ..OIDCClient::default()
+            }],
+            ..OIDCSettings::default()
+        };
+        let mut updated = mask_oidc(&old);
+        assert_eq!(updated.signing_key, SECRET_MASK);
+        assert_eq!(updated.clients[0].secret, SECRET_MASK);
+        keep_oidc(&old, &mut updated);
+        assert_eq!(updated.signing_key, "signing");
+        assert_eq!(updated.clients[0].secret, "cs");
+    }
+
+    #[test]
+    fn file_config_json_round_trip() {
+        let config = FileConfig {
+            settings: Settings::default(),
+            listeners: vec![Listener {
+                key: "l1".into(),
+                port: 80,
+                ..Listener::default()
+            }],
+            ..FileConfig::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains("\"listeners\""));
+        let restored: FileConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.listeners.len(), 1);
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "gately-webservice"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+gately-config = { path = "../gately-config" }
+gately-hostname = { path = "../gately-hostname" }
+gately-iplist = { path = "../gately-iplist" }
+gately-logbuf = { path = "../gately-logbuf" }
+gately-module = { path = "../gately-module" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

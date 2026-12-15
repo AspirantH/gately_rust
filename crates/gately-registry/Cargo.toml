@@ -33,6 +33,7 @@ gately-webdav = { path = "../gately-webdav" }
 gately-ftp = { path = "../gately-ftp" }
 gately-smb = { path = "../gately-smb" }
 gately-filebrowser = { path = "../gately-filebrowser" }
+gately-webservice = { path = "../gately-webservice" }
 
 [features]
 default = []

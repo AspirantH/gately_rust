@@ -801,6 +801,7 @@ dependencies = [
  "gately-tailscale",
  "gately-waf",
  "gately-webdav",
+ "gately-webservice",
  "gately-webterminal",
  "gately-wol",
 ]
@@ -919,6 +920,19 @@ dependencies = [
 [[package]]
 name = "gately-webprobe"
 version = "0.1.0"
+
+[[package]]
+name = "gately-webservice"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-hostname",
+ "gately-iplist",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "gately-webterminal"
