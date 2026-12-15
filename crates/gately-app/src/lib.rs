@@ -1553,11 +1553,18 @@ fn needs_log_redaction(request: &Request, name: &str) -> bool {
     !matches_scopes(&identity.scopes, &write)
 }
 
-fn logs_sources(buffer: &LogBuffer, lang: Lang) -> Response {
-    let sources = buffer
-        .sources()
-        .into_iter()
-        .map(|source| gately_i18n::tr_log_source(lang, &source))
+fn logs_sources(buffer: &LogBuffer, module_sources: Vec<String>, lang: Lang) -> Response {
+    let mut set: HashSet<String> = buffer.sources().into_iter().collect();
+    set.extend(
+        module_sources
+            .into_iter()
+            .filter(|source| !source.is_empty()),
+    );
+    let mut sources = set.into_iter().collect::<Vec<_>>();
+    sources.sort();
+    let sources = sources
+        .iter()
+        .map(|source| gately_i18n::tr_log_source(lang, source))
         .collect::<Vec<_>>();
     json_response(json!(sources))
 }
@@ -2041,6 +2048,122 @@ impl ModuleEntry {
     }
 }
 
+const LOG_MB: u64 = 1024 * 1024;
+const DEFAULT_ACCESS_LOG_DAYS: u32 = 7;
+const DEFAULT_ACCESS_LOG_MB: u64 = 32;
+const MIN_ACCESS_LOG_MB: u64 = 4;
+const ACCESS_LOG_DISK_SHARE: u64 = 20;
+
+fn log_capacity(settings: &Settings) -> usize {
+    usize::try_from(settings.log_lines.max(1)).unwrap_or(2000)
+}
+
+fn log_dir_path(settings: &Settings, config_dir: &Path) -> PathBuf {
+    if settings.log_dir.trim().is_empty() {
+        config_dir.join("logs")
+    } else {
+        PathBuf::from(settings.log_dir.trim())
+    }
+}
+
+#[cfg(unix)]
+fn disk_total_bytes(path: &Path) -> Option<u64> {
+    let raw = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(raw.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let total = u128::from(stat.f_blocks) * u128::from(stat.f_frsize);
+    u64::try_from(total).ok()
+}
+
+#[cfg(not(unix))]
+fn disk_total_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn access_log_keep_bytes(settings: &Settings, dir: &Path) -> u64 {
+    if settings.access_log_mb > 0 {
+        return u64::try_from(settings.access_log_mb).unwrap_or(DEFAULT_ACCESS_LOG_MB) * LOG_MB;
+    }
+    let mut limit = DEFAULT_ACCESS_LOG_MB * LOG_MB;
+    if let Some(total) = disk_total_bytes(dir) {
+        limit = limit.min(total / ACCESS_LOG_DISK_SHARE);
+    }
+    limit.max(MIN_ACCESS_LOG_MB * LOG_MB)
+}
+
+fn log_persist_path(settings: &Settings, config_dir: &Path, name: &str) -> PathBuf {
+    log_dir_path(settings, config_dir).join(format!("{name}.log"))
+}
+
+fn log_persist_options(
+    settings: &Settings,
+    dir: &Path,
+    access: bool,
+) -> gately_logbuf::PersistOptions {
+    if access {
+        let days = if settings.access_log_days > 0 {
+            u32::try_from(settings.access_log_days).unwrap_or(DEFAULT_ACCESS_LOG_DAYS)
+        } else {
+            DEFAULT_ACCESS_LOG_DAYS
+        };
+        gately_logbuf::PersistOptions::archived(days, access_log_keep_bytes(settings, dir))
+    } else {
+        let bytes = u64::try_from(settings.log_file_mb.max(0)).unwrap_or(0) * LOG_MB;
+        gately_logbuf::PersistOptions::plain(bytes)
+    }
+}
+
+fn apply_log_persist(
+    buffer: &LogBuffer,
+    settings: &Settings,
+    config_dir: &Path,
+    name: &str,
+    access: bool,
+) {
+    buffer.set_capacity(log_capacity(settings));
+    if settings.disable_log_persist {
+        buffer.close_persist();
+        return;
+    }
+    let path = log_persist_path(settings, config_dir, name);
+    let options = log_persist_options(settings, &log_dir_path(settings, config_dir), access);
+    if let Err(error) = buffer.configure_persist(&path, options) {
+        buffer.push(
+            "warn",
+            "app",
+            format!("日志落盘不可用 {}: {error}", path.display()),
+        );
+    }
+}
+
+fn open_log_buffer(
+    settings: &Settings,
+    config_dir: &Path,
+    name: &str,
+    access: bool,
+) -> Arc<LogBuffer> {
+    let capacity = log_capacity(settings);
+    if settings.disable_log_persist {
+        return Arc::new(LogBuffer::new(capacity));
+    }
+    let path = log_persist_path(settings, config_dir, name);
+    let options = log_persist_options(settings, &log_dir_path(settings, config_dir), access);
+    match LogBuffer::open(capacity, &path, options) {
+        Ok(buffer) => Arc::new(buffer),
+        Err(error) => {
+            let buffer = Arc::new(LogBuffer::new(capacity));
+            buffer.push(
+                "warn",
+                "app",
+                format!("日志落盘不可用 {}: {error}", path.display()),
+            );
+            buffer
+        }
+    }
+}
+
 fn load_file_settings(config_dir: &Path) -> Result<Settings, AppError> {
     let bytes = match fs::read(config_dir.join("gately.json")) {
         Ok(bytes) => bytes,
@@ -2228,7 +2351,8 @@ pub struct App {
 impl App {
     pub fn new(mut opts: Options) -> Result<Self, AppError> {
         let config_dir = absolute_path(&opts.config_dir);
-        let logs = Arc::new(LogBuffer::new(2000));
+        let early_logs = Arc::new(LogBuffer::new(2000));
+        let logs = Arc::clone(&early_logs);
         let boot_now = unix_now();
         let (pending_confirm, confirm_recovery) = recover_pending_confirm(&config_dir, boot_now);
         let file_settings = load_file_settings(&config_dir)?;
@@ -2260,6 +2384,15 @@ impl App {
         }
         settings.normalize();
         settings.validate().map_err(|err| AppError(err.0))?;
+        let logs = open_log_buffer(&settings, &config_dir, "gately", false);
+        for entry in early_logs.lines(usize::MAX) {
+            logs.push_fields(
+                &entry.level,
+                &entry.source,
+                entry.message.clone(),
+                entry.fields.clone(),
+            );
+        }
         let boot_settings = settings.clone();
         let token_provider = GitHubTokenProvider::new(settings.github_token.clone());
 
@@ -2267,6 +2400,7 @@ impl App {
         let mut entries = Vec::new();
         for module in opts.modules {
             let id = module.id();
+            let access = module.is_access_logger();
             if id.is_empty() || matches!(id, "gately" | "account") {
                 return Err(AppError(format!("保留模块 ID: {id}")));
             }
@@ -2277,7 +2411,7 @@ impl App {
                 id,
                 title: module.title(),
                 module,
-                logs: Arc::new(LogBuffer::new(2000)),
+                logs: open_log_buffer(&settings, &config_dir, id, access),
                 enabled: false,
                 running: false,
             });
@@ -2536,7 +2670,17 @@ impl App {
                 Some(logs_delete(buffer))
             }
             "/sources" if method.eq_ignore_ascii_case("GET") => {
-                Some(logs_sources(buffer, log_lang(request)))
+                let module_sources = if name == "system" {
+                    Vec::new()
+                } else {
+                    self.entries
+                        .iter()
+                        .find(|entry| entry.id == name)
+                        .and_then(|entry| entry.module.as_log_sourcer())
+                        .map(|sourcer| sourcer.log_sources())
+                        .unwrap_or_default()
+                };
+                Some(logs_sources(buffer, module_sources, log_lang(request)))
             }
             "/export" if method.eq_ignore_ascii_case("GET") => {
                 Some(self.logs_export(buffer, name, request))
@@ -2551,9 +2695,10 @@ impl App {
             Err(message) => return json_error(400, &message),
         };
         let store = gately_banlist::default_store();
-        let mut entries = buffer.query(query.since, query.before, query.limit, |entry| {
-            query.filter.matches_with(entry, &|ip| store.banned(ip))
-        });
+        let mut entries =
+            buffer.query_with_history(query.since, query.before, query.limit, |entry| {
+                query.filter.matches_with(entry, &|ip| store.banned(ip))
+            });
         let redact = needs_log_redaction(request, name);
         let lang = log_lang(request);
         for entry in &mut entries {
@@ -2584,7 +2729,7 @@ impl App {
         let lang = Lang::parse(&log_api::query_value(raw_query, "lang"))
             .unwrap_or_else(|| log_lang(request));
         let store = gately_banlist::default_store();
-        let mut entries = buffer.query(0, 0, 0, |entry| {
+        let mut entries = buffer.query_with_history(0, 0, 0, |entry| {
             filter.matches_with(entry, &|ip| store.banned(ip))
         });
         let redact = needs_log_redaction(request, name);
@@ -2756,6 +2901,21 @@ impl App {
         gately_i18n::set_server_lang(&settings.language);
         gately_i18n::set_ui_lang(&settings.ui_language);
         self.token_provider.set(settings.github_token.clone());
+        apply_log_persist(&self.logs, settings, &self.config_dir, "gately", false);
+        let targets: Vec<(Arc<LogBuffer>, String, bool)> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    Arc::clone(&entry.logs),
+                    entry.id.to_owned(),
+                    entry.module.is_access_logger(),
+                )
+            })
+            .collect();
+        for (buffer, name, access) in targets {
+            apply_log_persist(&buffer, settings, &self.config_dir, &name, access);
+        }
     }
 
     pub fn update_settings(&mut self, mut next: Settings) -> Result<bool, AppError> {
@@ -3898,7 +4058,9 @@ mod tests {
     };
     use gately_config::Store;
     use gately_http::Handler;
-    use gately_module::{Identity, Module, ModuleError, Request, Response, Route, Runtime};
+    use gately_module::{
+        Identity, LogSourcer, Module, ModuleError, Request, Response, Route, Runtime,
+    };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex, MutexGuard};
@@ -4144,6 +4306,43 @@ mod tests {
 
         fn routes(&self) -> Vec<Route> {
             Vec::new()
+        }
+    }
+
+    struct SourceModule {
+        inner: RecordingModule,
+        sources: Vec<String>,
+    }
+
+    impl Module for SourceModule {
+        fn id(&self) -> &'static str {
+            self.inner.id()
+        }
+
+        fn title(&self) -> &'static str {
+            self.inner.title()
+        }
+
+        fn init(&mut self, env: &gately_module::Env) -> Result<(), ModuleError> {
+            self.inner.init(env)
+        }
+
+        fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
+            self.inner.start(runtime)
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            self.inner.stop()
+        }
+
+        fn as_log_sourcer(&self) -> Option<&dyn LogSourcer> {
+            Some(self)
+        }
+    }
+
+    impl LogSourcer for SourceModule {
+        fn log_sources(&self) -> Vec<String> {
+            self.sources.clone()
         }
     }
 
@@ -4480,6 +4679,28 @@ mod tests {
     }
 
     #[test]
+    fn logs_sources_merge_module_configuration() {
+        let mut opts = Options::new(temp_config_dir("logs-sources-merge"));
+        opts.modules = vec![Box::new(SourceModule {
+            inner: RecordingModule::new("cron", Arc::new(Mutex::new(Vec::new()))),
+            sources: vec!["动态域名".to_owned(), "Web 服务".to_owned(), String::new()],
+        })];
+        let app = App::new(opts).unwrap();
+        let logs = Arc::clone(app.module_logs("cron").unwrap());
+        logs.push("info", "seen", "one");
+        logs.push("info", "动态域名", "two");
+        let handler = AppHandler::new(app);
+        let mut request = log_request("GET", "/api/cron/logs/sources", "");
+        request
+            .headers
+            .push(("accept-language".to_owned(), "en".to_owned()));
+        let response = handler.handle(&request);
+        assert_eq!(response.status, 200);
+        let sources: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(sources, json!(["Web service", "seen", "Dynamic DNS"]));
+    }
+
+    #[test]
     fn logs_translate_and_redact_for_read_only_views() {
         let mut opts = Options::new(temp_config_dir("logs-translate-redact"));
         opts.modules = vec![Box::new(RecordingModule::new(
@@ -4530,6 +4751,74 @@ mod tests {
         let exported = String::from_utf8_lossy(&exported.body);
         assert!(exported.contains("\"message\":\"Dynamic DNS\""));
         assert!(exported.contains("\"password\":\"********\""));
+    }
+
+    #[test]
+    fn module_logs_persist_across_restart_and_delete_clears_files() {
+        let dir = temp_config_dir("logs-persist");
+        let build = || {
+            let mut opts = Options::new(dir.clone());
+            opts.modules = vec![Box::new(RecordingModule::new(
+                "cron",
+                Arc::new(Mutex::new(Vec::new())),
+            ))];
+            App::new(opts).unwrap()
+        };
+        {
+            let app = build();
+            let logs = Arc::clone(app.module_logs("cron").unwrap());
+            logs.push("info", "persisted-source", "before restart");
+        }
+        let log_path = dir.join("logs").join("cron.log");
+        let sources_path = dir.join("logs").join("cron.sources");
+        assert!(log_path.exists());
+        assert!(sources_path.exists());
+
+        let app = build();
+        let handler = AppHandler::new(app);
+        let restored = handler.handle(&log_request("GET", "/api/cron/logs", ""));
+        let restored: Value = serde_json::from_slice(&restored.body).unwrap();
+        assert_eq!(restored[0]["message"], "before restart");
+        let sources = handler.handle(&log_request("GET", "/api/cron/logs/sources", ""));
+        assert_eq!(json_body(&sources), json!(["persisted-source"]));
+
+        let deleted = handler.handle(&log_request("DELETE", "/api/cron/logs", ""));
+        assert_eq!(deleted.status, 200);
+        assert!(!sources_path.exists());
+        let after = handler.handle(&log_request("GET", "/api/cron/logs", ""));
+        assert_eq!(json_body(&after), json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_update_applies_log_persistence() {
+        let dir = temp_config_dir("logs-settings-reconfigure");
+        let initial = gately_core::Settings {
+            disable_log_persist: true,
+            ..gately_core::Settings::default()
+        };
+        let mut opts = Options::new(dir.clone());
+        opts.settings = Some(initial);
+        let mut app = App::new(opts).unwrap();
+        let path = dir.join("logs").join("gately.log");
+        assert!(!path.exists());
+
+        let mut settings = app.settings().clone();
+        settings.disable_log_persist = false;
+        app.update_settings(settings).unwrap();
+        app.logs().push("info", "app", "after settings");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("after settings"));
+
+        let mut settings = app.settings().clone();
+        settings.disable_log_persist = true;
+        app.update_settings(settings).unwrap();
+        app.logs().push("info", "app", "memory only");
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("memory only"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

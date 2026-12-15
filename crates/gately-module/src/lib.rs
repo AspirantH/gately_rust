@@ -237,6 +237,16 @@ pub trait Module: Send + Sync {
     fn websocket(&self, _request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
         None
     }
+
+    /// 可选接口：模块当前配置中尚未写过日志的来源标签。
+    fn as_log_sourcer(&self) -> Option<&dyn LogSourcer> {
+        None
+    }
+
+    /// 访问日志模块：日志按天归档压缩，并应用独立的保留策略。
+    fn is_access_logger(&self) -> bool {
+        false
+    }
 }
 
 /// 免登录路由（Go 的 `PublicRouter`）。
@@ -249,9 +259,9 @@ pub trait Migrator: Module {
     fn migrate(&mut self, env: &Env) -> Result<(), ModuleError>;
 }
 
-/// 独立日志源（Go 的 `LogSourcer`）。
+/// 独立日志源（Go 的 `LogSourcer`）：返回模块配置中的全部来源标签，空串由调用方忽略。
 pub trait LogSourcer: Module {
-    fn log_source(&self) -> &'static str;
+    fn log_sources(&self) -> Vec<String>;
 }
 
 /// 摘要输出（Go 的 `Summarizer`）。

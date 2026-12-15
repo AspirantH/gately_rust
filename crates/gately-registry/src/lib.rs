@@ -201,7 +201,7 @@ fn default_parts() -> Vec<Part> {
     parts.push(part!("ssl", "certs"));
     #[cfg(not(feature = "no_waf"))]
     parts.push(part!("waf", "waf"));
-    parts.push(part!("webservice", "web"));
+    parts.push(Part::new("webservice", webservice_module).with_capability("web"));
     #[cfg(not(feature = "no_guard"))]
     parts.push(Part::new("guard", guard_module));
     #[cfg(not(feature = "no_knock"))]
@@ -318,16 +318,18 @@ struct PlaceholderModule {
     initialized: bool,
     started: bool,
     stopped: bool,
+    access_logger: bool,
 }
 
 impl PlaceholderModule {
-    fn new(id: &'static str, config_dir: PathBuf) -> Self {
+    fn new(id: &'static str, config_dir: PathBuf, access_logger: bool) -> Self {
         Self {
             info: Info::new(id, id),
             config_dir,
             initialized: false,
             started: false,
             stopped: false,
+            access_logger,
         }
     }
 }
@@ -363,10 +365,18 @@ impl Module for PlaceholderModule {
     fn routes(&self) -> Vec<Route> {
         vec![Route::new("GET", format!("/api/{}/", self.info.id))]
     }
+
+    fn is_access_logger(&self) -> bool {
+        self.access_logger
+    }
 }
 
 fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
-    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone()))
+    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), false))
+}
+
+fn webservice_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
+    Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), true))
 }
 
 #[cfg(not(feature = "no_webterminal"))]

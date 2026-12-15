@@ -1,16 +1,311 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 一条日志。`seq` 由缓冲分配并单调递增，前端用它做增量拉取；`time` 为 Unix 毫秒时间戳。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     pub seq: u64,
+    #[serde(
+        serialize_with = "serialize_time",
+        deserialize_with = "deserialize_time"
+    )]
     pub time: i64,
     pub level: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub fields: HashMap<String, String>,
+}
+
+const DEFAULT_FILE_BYTES: u64 = 2 << 20;
+const DEFAULT_KEEP_BYTES: u64 = 32 << 20;
+const MIN_ARCHIVE_FILE_BYTES: u64 = 1 << 20;
+const MAX_ARCHIVE_FILE_BYTES: u64 = 16 << 20;
+const MAX_SOURCES: usize = 1000;
+const DAY_MS: i64 = 86_400_000;
+
+/// 对应 Go 的 `logbuf.PersistOptions`。普通模式只留一份 `.1`，归档模式按天与大小切分并压缩。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistOptions {
+    pub file_bytes: u64,
+    pub archive: bool,
+    pub keep_days: u32,
+    pub keep_bytes: u64,
+}
+
+impl PersistOptions {
+    pub fn plain(file_bytes: u64) -> Self {
+        Self {
+            file_bytes,
+            archive: false,
+            keep_days: 0,
+            keep_bytes: 0,
+        }
+    }
+
+    pub fn archived(keep_days: u32, keep_bytes: u64) -> Self {
+        Self {
+            file_bytes: 0,
+            archive: true,
+            keep_days,
+            keep_bytes,
+        }
+    }
+
+    fn normalized(self) -> Self {
+        if !self.archive {
+            return Self {
+                file_bytes: if self.file_bytes == 0 {
+                    DEFAULT_FILE_BYTES
+                } else {
+                    self.file_bytes
+                },
+                archive: false,
+                keep_days: 0,
+                keep_bytes: 0,
+            };
+        }
+        let keep_bytes = if self.keep_bytes == 0 {
+            DEFAULT_KEEP_BYTES
+        } else {
+            self.keep_bytes
+        };
+        let file_bytes = if self.file_bytes == 0 {
+            (keep_bytes / 4).clamp(MIN_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_FILE_BYTES)
+        } else {
+            self.file_bytes
+        };
+        Self {
+            file_bytes,
+            archive: true,
+            keep_days: self.keep_days,
+            keep_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ArchiveFile {
+    start_ms: i64,
+    plain: Option<PathBuf>,
+    gz: Option<PathBuf>,
+}
+
+impl ArchiveFile {
+    fn paths(&self) -> Vec<PathBuf> {
+        [self.plain.clone(), self.gz.clone()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+struct PersistState {
+    path: PathBuf,
+    opt: PersistOptions,
+    writer: Option<BufWriter<File>>,
+    size: u64,
+    start_ms: i64,
+}
+
+impl PersistState {
+    fn backup_path(&self) -> PathBuf {
+        with_suffix(&self.path, ".1")
+    }
+
+    fn sources_path(&self) -> PathBuf {
+        sources_path(&self.path)
+    }
+
+    fn archive_name(&self, start_ms: i64) -> PathBuf {
+        let stem = self.path.with_extension("");
+        let base = stem
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "gately".to_owned());
+        let stamp = format_archive_stamp(start_ms);
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        for index in 0..u32::MAX {
+            let suffix = if index == 0 {
+                String::new()
+            } else {
+                format!("-{index}")
+            };
+            let plain = parent.join(format!("{base}.{stamp}{suffix}.log"));
+            let gz = parent.join(format!("{base}.{stamp}{suffix}.log.gz"));
+            if !plain.exists() && !gz.exists() {
+                return plain;
+            }
+        }
+        parent.join(format!("{base}.{stamp}.log"))
+    }
+
+    fn reopen(&mut self) -> std::io::Result<()> {
+        self.writer = Some(BufWriter::new(open_append(&self.path)?));
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            drop(writer);
+        }
+    }
+
+    fn maintain(&mut self) {
+        if !self.opt.archive {
+            return;
+        }
+        remove_temp_files(&self.path);
+        for archive in list_archives(&self.path) {
+            let plain = archive.plain.clone();
+            let gz = archive.gz.clone();
+            if let Some(path) = plain {
+                if gz.is_some() {
+                    let _ = fs::remove_file(path);
+                } else {
+                    let _ = compress_file(&path);
+                }
+            }
+        }
+        self.prune();
+    }
+
+    fn prune(&self) {
+        if !self.opt.archive {
+            return;
+        }
+        let mut items: Vec<(Vec<PathBuf>, u64, i64)> = Vec::new();
+        let backup = self.backup_path();
+        if let Ok(meta) = fs::metadata(&backup) {
+            items.push((
+                vec![backup],
+                meta.len(),
+                meta.modified().map(file_time_ms).unwrap_or(0),
+            ));
+        }
+        let archives = list_archives(&self.path);
+        for (index, archive) in archives.iter().enumerate() {
+            let mut end_ms = if index + 1 < archives.len() {
+                archives[index + 1].start_ms
+            } else {
+                self.start_ms
+            };
+            if end_ms <= 0 {
+                end_ms = now_ms();
+            }
+            let mut size: u64 = 0;
+            let mut modified = 0;
+            for path in archive.paths() {
+                if let Ok(meta) = fs::metadata(&path) {
+                    size = size.saturating_add(meta.len());
+                    let mtime = meta.modified().map(file_time_ms).unwrap_or(0);
+                    if modified == 0 || (mtime > 0 && mtime < modified) {
+                        modified = mtime;
+                    }
+                }
+            }
+            if modified > 0 && modified < end_ms {
+                end_ms = modified;
+            }
+            items.push((archive.paths(), size, end_ms));
+        }
+        let mut total = self.size;
+        for (_, size, _) in &items {
+            total = total.saturating_add(*size);
+        }
+        let cutoff = if self.opt.keep_days > 0 {
+            now_ms().saturating_sub(i64::from(self.opt.keep_days) * DAY_MS)
+        } else {
+            0
+        };
+        for (paths, size, end_ms) in items {
+            let expired = cutoff > 0 && end_ms < cutoff;
+            if !expired && total <= self.opt.keep_bytes {
+                break;
+            }
+            for path in paths {
+                let _ = fs::remove_file(path);
+            }
+            total = total.saturating_sub(size);
+        }
+    }
+
+    fn rotate(&mut self, _time_ms: i64) -> bool {
+        self.close();
+        let backup = self.backup_path();
+        if !self.opt.archive {
+            let _ = fs::remove_file(&backup);
+            match fs::rename(&self.path, &backup) {
+                Ok(()) => {
+                    self.size = 0;
+                    self.start_ms = 0;
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.size = 0;
+                    self.start_ms = 0;
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        let start = if self.start_ms > 0 {
+            self.start_ms
+        } else {
+            fs::metadata(&self.path)
+                .and_then(|meta| meta.modified())
+                .map(file_time_ms)
+                .unwrap_or_else(|_| now_ms())
+        };
+        let archive = self.archive_name(start);
+        match fs::rename(&self.path, &archive) {
+            Ok(()) => {
+                self.size = 0;
+                self.start_ms = 0;
+                self.maintain();
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.size = 0;
+                self.start_ms = 0;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn write(&mut self, line: &str, time_ms: i64) -> std::io::Result<()> {
+        let incoming = u64::try_from(line.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let too_large = self.size.saturating_add(incoming) > self.opt.file_bytes;
+        let new_day =
+            self.opt.archive && self.start_ms > 0 && utc_day(self.start_ms) != utc_day(time_ms);
+        if (too_large || new_day) && !self.rotate(time_ms) {
+            // 轮转失败时继续追加，避免每条日志都重试改名。
+        }
+        if self.writer.is_none() {
+            self.reopen()?;
+        }
+        if self.size == 0 {
+            self.start_ms = time_ms;
+        }
+        let writer = self.writer.as_mut().expect("写入前已打开日志文件");
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        self.size = self.size.saturating_add(incoming);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -20,6 +315,7 @@ struct LogState {
     entries: VecDeque<LogEntry>,
     modules: HashMap<String, VecDeque<LogEntry>>,
     sources: BTreeSet<String>,
+    persist: Option<PersistState>,
 }
 
 #[derive(Debug)]
@@ -37,8 +333,121 @@ impl LogBuffer {
                 entries: VecDeque::with_capacity(capacity),
                 modules: HashMap::new(),
                 sources: BTreeSet::new(),
+                persist: None,
             }),
         }
+    }
+
+    /// 打开 JSONL 日志：恢复当前文件、`.1` 备份和归档，并按配置持久化后续写入。
+    pub fn open(
+        capacity: usize,
+        path: impl AsRef<Path>,
+        options: PersistOptions,
+    ) -> std::io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let options = options.normalized();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let start_ms = first_entry_time(&path).unwrap_or(0);
+        let mut persist = PersistState {
+            path: path.clone(),
+            opt: options,
+            writer: None,
+            size,
+            start_ms,
+        };
+        if options.archive {
+            persist.maintain();
+        }
+        let mut history = Vec::new();
+        for entry_path in history_paths(&path, options) {
+            history.extend(read_entries(&entry_path));
+        }
+        history.sort_by_key(|entry| entry.seq);
+        let next_seq = history
+            .last()
+            .map(|entry| entry.seq.saturating_add(1))
+            .unwrap_or(1);
+        let mut sources: BTreeSet<String> =
+            read_sources(&sources_path(&path)).into_iter().collect();
+        for entry in &history {
+            if !entry.source.is_empty() && sources.len() < MAX_SOURCES {
+                sources.insert(entry.source.clone());
+            }
+        }
+        let mut entries = VecDeque::with_capacity(capacity);
+        let modules = if capacity == 0 {
+            HashMap::new()
+        } else {
+            let mut modules: HashMap<String, VecDeque<LogEntry>> = HashMap::new();
+            for entry in history.into_iter().rev().take(capacity) {
+                if !entry.source.is_empty() {
+                    let lines = modules.entry(entry.source.clone()).or_default();
+                    push_bounded(lines, entry.clone(), capacity);
+                }
+                push_bounded(&mut entries, entry, capacity);
+            }
+            modules
+        };
+        persist.reopen()?;
+        Ok(Self {
+            state: Mutex::new(LogState {
+                capacity,
+                next_seq,
+                entries,
+                modules,
+                sources,
+                persist: Some(persist),
+            }),
+        })
+    }
+
+    /// 运行时更新落盘设置：路径不变时只更新轮转与保留参数，路径变化时切换到新文件。
+    pub fn configure_persist(
+        &self,
+        path: impl AsRef<Path>,
+        options: PersistOptions,
+    ) -> std::io::Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let options = options.normalized();
+        let mut state = self.lock();
+        if let Some(persist) = state.persist.as_mut() {
+            if persist.path == path {
+                persist.opt = options;
+                persist.maintain();
+                return Ok(());
+            }
+            persist.close();
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let start_ms = first_entry_time(&path).unwrap_or(0);
+        let mut persist = PersistState {
+            path,
+            opt: options,
+            writer: None,
+            size,
+            start_ms,
+        };
+        if options.archive {
+            persist.maintain();
+        }
+        persist.reopen()?;
+        state.persist = Some(persist);
+        Ok(())
+    }
+
+    /// 停止落盘，未写出的日志仍保留在内存缓冲。
+    pub fn close_persist(&self) {
+        let mut state = self.lock();
+        if let Some(persist) = state.persist.as_mut() {
+            persist.close();
+        }
+        state.persist = None;
     }
 
     fn lock(&self) -> MutexGuard<'_, LogState> {
@@ -69,14 +478,33 @@ impl LogBuffer {
         // 序号用普通整数在锁内分配：Mutex 在 32 位 MIPS 上可用，AtomicU64 不可用。
         entry.seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
-        if !entry.source.is_empty() {
-            state.sources.insert(entry.source.clone());
+        let mut source_added = false;
+        if !entry.source.is_empty() && state.sources.len() < MAX_SOURCES {
+            source_added = state.sources.insert(entry.source.clone());
         }
         let capacity = state.capacity;
         push_bounded(&mut state.entries, entry.clone(), capacity);
         if !entry.source.is_empty() {
             let lines = state.modules.entry(entry.source.clone()).or_default();
-            push_bounded(lines, entry, capacity);
+            push_bounded(lines, entry.clone(), capacity);
+        }
+        let sources_to_save = if source_added {
+            state.persist.as_ref().map(|persist| {
+                (
+                    persist.sources_path(),
+                    state.sources.iter().cloned().collect::<Vec<_>>(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(persist) = state.persist.as_mut() {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                let _ = persist.write(&line, entry.time);
+            }
+        }
+        if let Some((path, sources)) = sources_to_save {
+            let _ = write_sources(&path, &sources);
         }
     }
 
@@ -105,6 +533,56 @@ impl LogBuffer {
     {
         let snapshot: VecDeque<LogEntry> = self.lock().entries.iter().cloned().collect();
         query_lines(&snapshot, after, before, limit, predicate)
+    }
+
+    /// 查询内存日志；需要更早的日志时继续读取当前文件、`.1` 与全部归档，结果按序号升序。
+    pub fn query_with_history<F>(
+        &self,
+        after: u64,
+        before: u64,
+        limit: usize,
+        predicate: F,
+    ) -> Vec<LogEntry>
+    where
+        F: Fn(&LogEntry) -> bool,
+    {
+        let mut out = self.query(after, before, limit, &predicate);
+        let (oldest, paths) = {
+            let state = self.lock();
+            let Some(persist) = state.persist.as_ref() else {
+                return out;
+            };
+            let oldest = state
+                .entries
+                .front()
+                .map(|entry| entry.seq)
+                .unwrap_or(state.next_seq);
+            (oldest, history_paths(&persist.path, persist.opt))
+        };
+        // 内存已经覆盖到游标处时，不需要扫描文件；limit 为 0（导出）时始终读取全部历史。
+        if limit > 0 && after.saturating_add(1) >= oldest {
+            return out;
+        }
+        let mut seen = out.iter().map(|entry| entry.seq).collect::<HashSet<_>>();
+        for path in paths {
+            for entry in read_entries(&path) {
+                if !seen.insert(entry.seq) {
+                    continue;
+                }
+                if entry.seq <= after || (before > 0 && entry.seq >= before) {
+                    continue;
+                }
+                if predicate(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        out.sort_by_key(|entry| entry.seq);
+        if limit > 0 && out.len() > limit {
+            let start = out.len() - limit;
+            out.drain(..start);
+        }
+        out
     }
 
     /// 与 `query` 相同，但只查询指定来源的日志。
@@ -137,12 +615,35 @@ impl LogBuffer {
         self.lock().modules.remove(source);
     }
 
-    /// 清空全部日志与来源；序号继续递增，避免增量拉取错位。
+    /// 清空全部日志与来源（含当前文件、`.1`、全部归档与来源记录）；序号继续递增。
     pub fn clear(&self) {
         let mut state = self.lock();
         state.entries.clear();
         state.modules.clear();
         state.sources.clear();
+        if let Some(persist) = state.persist.as_mut() {
+            let mut paths = vec![
+                persist.path.clone(),
+                persist.backup_path(),
+                persist.sources_path(),
+            ];
+            let archived = persist.opt.archive;
+            if archived {
+                for archive in list_archives(&persist.path) {
+                    paths.extend(archive.paths());
+                }
+            }
+            persist.close();
+            for path in paths {
+                let _ = fs::remove_file(path);
+            }
+            if archived {
+                remove_temp_files(&persist.path);
+            }
+            persist.size = 0;
+            persist.start_ms = 0;
+            let _ = persist.reopen();
+        }
     }
 
     pub fn set_capacity(&self, capacity: usize) {
@@ -157,6 +658,385 @@ impl LogBuffer {
             }
         }
     }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from("gately.log"));
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn sources_path(path: &Path) -> PathBuf {
+    with_suffix(&path.with_extension(""), ".sources")
+}
+
+fn history_paths(path: &Path, options: PersistOptions) -> Vec<PathBuf> {
+    let mut paths = vec![path.to_path_buf()];
+    if options.archive {
+        let mut archives = list_archives(path);
+        archives.reverse();
+        for archive in archives {
+            let mut found = archive.paths();
+            found.reverse();
+            paths.extend(found);
+        }
+    }
+    paths.push(with_suffix(path, ".1"));
+    paths
+}
+
+fn list_archives(path: &Path) -> Vec<ArchiveFile> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let stem = path.with_extension("");
+    let Some(base) = stem
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    let prefix = format!("{base}.");
+    let mut by_key: BTreeMap<(i64, u32), ArchiveFile> = BTreeMap::new();
+    for entry in entries.flatten() {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        let Some(dot) = rest.find(".log") else {
+            continue;
+        };
+        let (head, extension) = rest.split_at(dot);
+        if extension != ".log" && extension != ".log.gz" {
+            continue;
+        }
+        let bytes = head.as_bytes();
+        if bytes.len() < 16 {
+            continue;
+        }
+        let n = if bytes.len() == 16 {
+            0
+        } else if bytes[16] == b'-' {
+            let Some(value) = head.get(17..).and_then(|value| value.parse::<u32>().ok()) else {
+                continue;
+            };
+            value
+        } else {
+            continue;
+        };
+        let Some(start_ms) = parse_archive_stamp(&head[..16]) else {
+            continue;
+        };
+        let archive = by_key.entry((start_ms, n)).or_insert_with(|| ArchiveFile {
+            start_ms,
+            plain: None,
+            gz: None,
+        });
+        let target = parent.join(&name);
+        if extension == ".log.gz" {
+            archive.gz = Some(target);
+        } else {
+            archive.plain = Some(target);
+        }
+    }
+    by_key.into_values().collect()
+}
+
+fn remove_temp_files(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let stem = path.with_extension("");
+    let Some(base) = stem
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!("{base}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+            && name.starts_with(&prefix)
+            && name.ends_with(".log.gz.tmp")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn open_append(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn open_new(path: &Path) -> std::io::Result<File> {
+    let _ = fs::remove_file(path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn compress_file(path: &Path) -> std::io::Result<()> {
+    let mut input = File::open(path)?;
+    let meta = input.metadata()?;
+    let tmp = with_suffix(path, ".gz.tmp");
+    let output = open_new(&tmp)?;
+    let mut encoder = GzEncoder::new(BufWriter::new(output), Compression::default());
+    std::io::copy(&mut input, &mut encoder)?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    let archive = with_suffix(path, ".gz");
+    if let Err(error) = fs::rename(&tmp, &archive) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Ok(modified) = meta.modified() {
+        if let Ok(file) = File::open(&archive) {
+            let _ = file.set_modified(modified);
+        }
+    }
+    fs::remove_file(path)
+}
+
+fn file_time_ms(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+        Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TimeValue {
+    Number(i64),
+    Text(String),
+}
+
+fn serialize_time<S>(time: &i64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&format_rfc3339_ms(*time))
+}
+
+fn deserialize_time<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match TimeValue::deserialize(deserializer)? {
+        TimeValue::Number(value) => Ok(value),
+        TimeValue::Text(value) => {
+            parse_rfc3339_ms(&value).ok_or_else(|| serde::de::Error::custom("invalid log time"))
+        }
+    }
+}
+
+fn format_rfc3339_ms(time: i64) -> String {
+    let seconds = time.div_euclid(1000);
+    let millis = time.rem_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        day_seconds / 3600,
+        (day_seconds % 3600) / 60,
+        day_seconds % 60
+    )
+}
+
+fn parse_rfc3339_ms(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    let month: u32 = value.get(5..7)?.parse().ok()?;
+    let day: u32 = value.get(8..10)?.parse().ok()?;
+    let hour: i64 = value.get(11..13)?.parse().ok()?;
+    let minute: i64 = value.get(14..16)?.parse().ok()?;
+    let second: i64 = value.get(17..19)?.parse().ok()?;
+    let mut index = 19;
+    let mut millis = 0i64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let fraction = value.get(start..index)?;
+        if fraction.is_empty() {
+            return None;
+        }
+        let digits = &fraction[..fraction.len().min(3)];
+        millis = digits.parse::<i64>().ok()? * 10_i64.pow((3 - digits.len()) as u32);
+    }
+    let offset = match value.get(index..)? {
+        "Z" => 0,
+        rest if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) => {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let hours: i64 = rest.get(1..3)?.parse().ok()?;
+            let minutes: i64 = rest.get(4..6)?.parse().ok()?;
+            sign * (hours * 3600 + minutes * 60)
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(year, month, day);
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000 + millis)
+}
+
+fn format_archive_stamp(time: i64) -> String {
+    let seconds = time.div_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        day_seconds / 3600,
+        (day_seconds % 3600) / 60,
+        day_seconds % 60
+    )
+}
+
+fn parse_archive_stamp(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
+        return None;
+    }
+    let year: i64 = value.get(0..4)?.parse().ok()?;
+    let month: u32 = value.get(4..6)?.parse().ok()?;
+    let day: u32 = value.get(6..8)?.parse().ok()?;
+    let hour: i64 = value.get(9..11)?.parse().ok()?;
+    let minute: i64 = value.get(11..13)?.parse().ok()?;
+    let second: i64 = value.get(13..15)?.parse().ok()?;
+    Some((days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) * 1000)
+}
+
+fn utc_day(time: i64) -> i64 {
+    time.div_euclid(DAY_MS)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn first_entry_time(path: &Path) -> Option<i64> {
+    read_entries(path).first().map(|entry| entry.time)
+}
+
+fn read_entries(path: &Path) -> Vec<LogEntry> {
+    let bytes = if path.extension().and_then(|ext| ext.to_str()) == Some("gz") {
+        let Ok(file) = File::open(path) else {
+            return Vec::new();
+        };
+        let mut decoder = GzDecoder::new(file);
+        let mut data = Vec::new();
+        if decoder.read_to_end(&mut data).is_err() {
+            return Vec::new();
+        }
+        data
+    } else {
+        let Ok(data) = fs::read(path) else {
+            return Vec::new();
+        };
+        data
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<LogEntry>(line).ok())
+        .filter(|entry| entry.seq > 0)
+        .collect()
+}
+
+fn read_sources(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(values) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    values
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn write_sources(path: &Path, sources: &[String]) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(sources).unwrap_or_else(|_| b"[]".to_vec());
+    let tmp = with_suffix(path, ".tmp");
+    fs::write(&tmp, bytes)?;
+    let _ = fs::remove_file(path);
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -707,5 +1587,110 @@ mod tests {
         assert_eq!(buf.lines(10).len(), 1);
         assert_eq!(buf.lines(10)[0].message, "three");
         assert_eq!(buf.module_lines("cron", 10)[0].message, "three");
+    }
+
+    #[test]
+    fn persists_restores_rotates_and_clears_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "gately-logbuf-persist-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("cron.log");
+        {
+            let buf = LogBuffer::open(2, &path, PersistOptions::plain(600)).unwrap();
+            for index in 0..6 {
+                buf.push(
+                    LEVEL_INFO,
+                    if index % 2 == 0 { "alpha" } else { "beta" },
+                    format!("message-{index}-with-enough-length-to-rotate-file"),
+                );
+            }
+        }
+        assert!(path.exists());
+        assert!(with_suffix(&path, ".1").exists());
+        let sources: Vec<String> =
+            serde_json::from_slice(&std::fs::read(sources_path(&path)).unwrap()).unwrap();
+        assert_eq!(sources, vec!["alpha", "beta"]);
+
+        let restored = LogBuffer::open(2, &path, PersistOptions::plain(600)).unwrap();
+        assert_eq!(restored.sources(), vec!["alpha", "beta"]);
+        assert_eq!(restored.lines(10).len(), 2);
+        let all = restored.query_with_history(0, 0, 0, |_| true);
+        assert_eq!(
+            all.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        let older = restored.query_with_history(0, 6, 0, |_| true);
+        assert_eq!(
+            older.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        restored.clear();
+        assert!(!with_suffix(&path, ".1").exists());
+        assert!(!sources_path(&path).exists());
+        assert!(restored.query_with_history(0, 0, 0, |_| true).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archives_compresses_and_clears_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "gately-logbuf-archive-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("webservice.log");
+        let options = PersistOptions {
+            file_bytes: 180,
+            archive: true,
+            keep_days: 0,
+            keep_bytes: 1 << 20,
+        };
+        {
+            let buf = LogBuffer::open(2, &path, options).unwrap();
+            for index in 0..8 {
+                buf.push(
+                    LEVEL_INFO,
+                    "HTTPS",
+                    format!("message-{index}-with-enough-length-to-rotate-file"),
+                );
+            }
+        }
+        let archives = list_archives(&path);
+        assert!(archives.len() >= 2);
+        assert!(
+            archives
+                .iter()
+                .all(|archive| archive.plain.is_none() && archive.gz.is_some()),
+            "归档应全部压缩: {archives:?}"
+        );
+        let restored = LogBuffer::open(2, &path, options).unwrap();
+        let all = restored.query_with_history(0, 0, 0, |_| true);
+        assert_eq!(
+            all.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            (1..=8).collect::<Vec<_>>()
+        );
+        restored.clear();
+        assert!(list_archives(&path).is_empty());
+        assert!(restored.query_with_history(0, 0, 0, |_| true).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_and_writes_go_compatible_rfc3339_time() {
+        let raw = r#"{"seq":9,"time":"2026-11-01T11:00:00.123Z","level":"info","message":"go"}"#;
+        let entry: LogEntry = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            entry.time,
+            parse_rfc3339_ms("2026-11-01T11:00:00.123Z").unwrap()
+        );
+        assert!(entry.source.is_empty());
+        assert!(entry.fields.is_empty());
+        let encoded = serde_json::to_string(&entry).unwrap();
+        assert!(encoded.contains("\"time\":\"2026-11-01T11:00:00.123Z\""));
+        assert!(!encoded.contains("\"source\""));
+        assert!(!encoded.contains("\"fields\""));
     }
 }
