@@ -371,7 +371,9 @@ dependencies = [
  "gately-config",
  "gately-logbuf",
  "gately-module",
+ "gately-stunaddr",
  "libc",
+ "regex",
  "serde",
  "serde_json",
 ]

@@ -613,8 +613,10 @@ mod tests {
                 gately_module::Route::new("POST", "tasks/{key}/remote-delete"),
                 gately_module::Route::new("PUT", "tasks/{key}/records-layout"),
                 gately_module::Route::new("GET", "providers"),
-                gately_module::Route::new("GET", "defaults"),
                 gately_module::Route::new("GET", "netinterfaces"),
+                gately_module::Route::new("POST", "iptest"),
+                gately_module::Route::new("POST", "test-webhook"),
+                gately_module::Route::new("GET", "defaults"),
                 gately_module::Route::new("GET", "settings"),
                 gately_module::Route::new("PUT", "settings"),
             ]
