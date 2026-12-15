@@ -1,0 +1,1 @@
+import{n as e}from"./api-1-eNwJSn.js";async function t(t){let n=await e.get(`/api/system/settings`);return e.put(`/api/system/settings`,{...n,...t})}export{t};

@@ -37,6 +37,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// 构建期从 `web/dist` 生成，字段只包含逻辑请求路径与字节数据。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WebAsset {
+    path: &'static str,
+    bytes: &'static [u8],
+    content_type: &'static str,
+    gzip: bool,
+}
+
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppError(pub String);
 
@@ -222,6 +233,33 @@ impl AppHandler {
             thread::sleep(Duration::from_millis(500));
             restart();
         });
+    }
+
+    /// 非 API 的 GET 请求交给嵌入式前端处理；安全入口前缀沿用 `strip_safe_path`。
+    fn is_static_get(&self, request: &Request) -> bool {
+        if !request.method.eq_ignore_ascii_case("GET") {
+            return false;
+        }
+        let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+        app.strip_safe_path(&request.path)
+            .is_some_and(|path| !path.starts_with("/api/"))
+    }
+
+    /// 提供前端静态资源与 SPA 回退；API 路径不会进入这里。
+    fn handle_static(&self, request: &Request) -> Response {
+        if !request.method.eq_ignore_ascii_case("GET") {
+            return Response::not_found();
+        }
+        let Some(path) = self
+            .app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .strip_safe_path(&request.path)
+            .map(str::to_owned)
+        else {
+            return Response::not_found();
+        };
+        serve_static(request, &path)
     }
 
     fn auth_path(&self, request: &Request) -> String {
@@ -1694,6 +1732,156 @@ fn readonly_allowed(request: &Request) -> bool {
     need == ANY || need.ends_with(&format!(":{LEVEL_READ}"))
 }
 
+/// Go 版 `uiCSP`：管理界面页面的兜底内容安全策略。
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; \
+font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' ws: wss:; worker-src 'self' blob:; frame-src 'self'; \
+object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const ICON_CACHE_CONTROL: &str = "private, max-age=86400";
+const NO_CACHE: &str = "no-cache";
+const FRONTEND_MISSING: &str = "前端未构建：请在 web 目录构建后重新编译";
+const ROOT_ICONS: &[&str] = &[
+    "/favicon.svg",
+    "/favicon.ico",
+    "/icon-192.png",
+    "/icon-512.png",
+    "/icon-maskable-512.png",
+    "/apple-touch-icon.png",
+];
+const PWA_FILES: &[&str] = &["/sw.js", "/offline.html", "/offline.js"];
+const ASSET_REWRITES: &[(&str, &str)] = &[
+    ("./assets/", "/assets/"),
+    ("./favicon", "/favicon"),
+    ("./manifest", "/manifest"),
+    ("./icon-", "/icon-"),
+    ("./apple-touch-icon", "/apple-touch-icon"),
+];
+
+/// 与 Go 版 `acceptsGzip` 一致：显式 `gzip` 优先于 `*`，`q=0` 视为拒绝。
+fn accepts_gzip(header: Option<&str>) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let mut star = false;
+    for part in header.split(',') {
+        let part = part.trim();
+        let (encoding, params) = part.split_once(';').unwrap_or((part, ""));
+        let encoding = encoding.trim().to_ascii_lowercase();
+        if encoding != "gzip" && encoding != "*" {
+            continue;
+        }
+        let quality = params
+            .split(';')
+            .filter_map(|param| param.trim().strip_prefix("q="))
+            .filter_map(|value| value.trim().parse::<f64>().ok())
+            .next()
+            .unwrap_or(1.0);
+        let allowed = quality > 0.0;
+        if encoding == "gzip" {
+            return allowed;
+        }
+        star = allowed;
+    }
+    star
+}
+
+/// SPA 回退时把构建产物的相对引用改成根绝对路径，任意深度的路径都能加载资源。
+fn absolutize_assets(html: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(html) else {
+        return html.to_vec();
+    };
+    let mut rewritten = text.to_owned();
+    for (from, to) in ASSET_REWRITES {
+        rewritten = rewritten.replace(from, to);
+    }
+    rewritten.into_bytes()
+}
+
+fn cache_control_for(path: &str) -> Option<&'static str> {
+    if path == "/index.html" || PWA_FILES.contains(&path) {
+        Some(NO_CACHE)
+    } else if path.starts_with("/assets/") {
+        Some(ASSET_CACHE_CONTROL)
+    } else if ROOT_ICONS.contains(&path) {
+        Some(ICON_CACHE_CONTROL)
+    } else {
+        None
+    }
+}
+
+fn static_response(
+    status: u16,
+    body: Vec<u8>,
+    content_type: &str,
+    cache_control: Option<&'static str>,
+) -> Response {
+    let mut response = Response::new(status, body);
+    response.headers.extend([
+        ("content-type".to_owned(), content_type.to_owned()),
+        ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+        ("content-security-policy".to_owned(), UI_CSP.to_owned()),
+    ]);
+    if let Some(cache_control) = cache_control {
+        response
+            .headers
+            .push(("cache-control".to_owned(), cache_control.to_owned()));
+    }
+    response
+}
+
+fn gzip_required_response() -> Response {
+    let message = "该静态资源仅提供 gzip 压缩版本；当前 Rust 版本未内置 gzip 解压依赖，请客户端支持 gzip（Accept-Encoding: gzip）";
+    static_response(
+        406,
+        json!({"error": message}).to_string().into_bytes(),
+        "application/json; charset=utf-8",
+        None,
+    )
+}
+
+fn serve_static(request: &Request, path: &str) -> Response {
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return Response::not_found();
+    }
+    let Some(asset) = WEB_ASSETS.iter().find(|asset| asset.path == path) else {
+        // 只有未压缩的 index.html 才能改写相对路径；缺失时明确提示重新构建。
+        let Some(index) = WEB_ASSETS
+            .iter()
+            .find(|asset| asset.path == "/index.html" && !asset.gzip)
+        else {
+            return static_response(
+                404,
+                FRONTEND_MISSING.as_bytes().to_vec(),
+                "text/plain; charset=utf-8",
+                None,
+            );
+        };
+        return static_response(
+            200,
+            absolutize_assets(index.bytes),
+            index.content_type,
+            Some(NO_CACHE),
+        );
+    };
+
+    if asset.gzip && !accepts_gzip(request.header("accept-encoding")) {
+        return gzip_required_response();
+    }
+    let mut response = static_response(
+        200,
+        asset.bytes.to_vec(),
+        asset.content_type,
+        cache_control_for(path),
+    );
+    if asset.gzip {
+        response.headers.extend([
+            ("content-encoding".to_owned(), "gzip".to_owned()),
+            ("vary".to_owned(), "Accept-Encoding".to_owned()),
+        ]);
+    }
+    response
+}
+
 impl Handler for AppHandler {
     fn handle(&self, request: &Request) -> Response {
         let request = match self.authenticate(request) {
@@ -1702,6 +1890,9 @@ impl Handler for AppHandler {
         };
         if let Some(response) = self.handle_admin(&request) {
             return response;
+        }
+        if self.is_static_get(&request) {
+            return self.handle_static(&request);
         }
         self.app
             .lock()
@@ -2375,11 +2566,12 @@ impl App {
         let Some(path) = self.strip_safe_path(&request.path) else {
             return Response::not_found();
         };
-        if request.method.eq_ignore_ascii_case("GET") && path == "/" {
-            return Response::text(200, "Gately Rust");
-        }
         if !path.starts_with("/api/") {
-            return Response::not_found();
+            return if request.method.eq_ignore_ascii_case("GET") {
+                serve_static(request, path)
+            } else {
+                Response::not_found()
+            };
         }
         if let Some(response) = self.handle_logs_route(request, path) {
             return response;
@@ -3638,6 +3830,137 @@ mod tests {
         let mut request = bearer(method, path, token);
         request.query = query.to_owned();
         request
+    }
+
+    fn response_header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+        response
+            .headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn static_root_and_index_serve_built_frontend() {
+        let handler =
+            AppHandler::new(App::new(Options::new(temp_config_dir("static-root"))).unwrap());
+
+        let response = handler.handle(&Request::new("GET", "/"));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response_header(&response, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            response_header(&response, "cache-control"),
+            Some("no-cache")
+        );
+        assert_eq!(
+            response_header(&response, "x-content-type-options"),
+            Some("nosniff")
+        );
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(body.contains("/assets/"), "首页必须引用绝对路径静态资源");
+        assert!(!body.contains("./assets/"), "相对引用必须改写为绝对路径");
+
+        let direct = handler.handle(&Request::new("GET", "/index.html"));
+        assert_eq!(direct.status, 200);
+        assert_eq!(response_header(&direct, "cache-control"), Some("no-cache"));
+    }
+
+    #[test]
+    fn static_gzip_asset_is_returned_only_when_accepted() {
+        let handler =
+            AppHandler::new(App::new(Options::new(temp_config_dir("static-gzip"))).unwrap());
+
+        let mut accepted = Request::new("GET", "/assets/index-RGHrriew.js");
+        accepted
+            .headers
+            .push(("accept-encoding".into(), "deflate, gzip;q=0.8".into()));
+        let response = handler.handle(&accepted);
+        assert_eq!(response.status, 200);
+        assert_eq!(response_header(&response, "content-encoding"), Some("gzip"));
+        assert_eq!(response_header(&response, "vary"), Some("Accept-Encoding"));
+        assert_eq!(
+            response_header(&response, "content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            response_header(&response, "cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let rejected = handler.handle(&Request::new("GET", "/assets/index-RGHrriew.js"));
+        assert_eq!(rejected.status, 406);
+        assert!(json_body(&rejected)["error"]
+            .as_str()
+            .unwrap()
+            .contains("gzip"));
+    }
+
+    #[test]
+    fn static_icon_and_spa_fallback_are_served() {
+        let handler =
+            AppHandler::new(App::new(Options::new(temp_config_dir("static-spa"))).unwrap());
+
+        let icon = handler.handle(&Request::new("GET", "/favicon.svg"));
+        assert_eq!(icon.status, 200);
+        assert_eq!(
+            response_header(&icon, "content-type"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            response_header(&icon, "cache-control"),
+            Some("private, max-age=86400")
+        );
+
+        let spa = handler.handle(&Request::new("GET", "/some/spa/route"));
+        assert_eq!(spa.status, 200);
+        let body = String::from_utf8(spa.body).unwrap();
+        assert!(body.contains("/assets/index-RGHrriew.js"));
+        assert!(body.contains("/favicon.svg"));
+        assert!(!body.contains("./assets/"));
+    }
+
+    #[test]
+    fn static_assets_respect_safe_path_prefix() {
+        let mut opts = Options::new(temp_config_dir("static-safe-path"));
+        opts.safe_path = Some("/entry".into());
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        let root = handler.handle(&Request::new("GET", "/entry"));
+        assert_eq!(root.status, 200);
+        assert!(String::from_utf8_lossy(&root.body).contains("/assets/"));
+
+        let mut request = Request::new("GET", "/entry/favicon.svg");
+        request
+            .headers
+            .push(("accept-encoding".into(), "gzip".into()));
+        let icon = handler.handle(&request);
+        assert_eq!(icon.status, 200);
+        assert_eq!(
+            response_header(&icon, "content-type"),
+            Some("image/svg+xml")
+        );
+    }
+
+    #[test]
+    fn api_status_still_requires_authentication_with_static_enabled() {
+        let fixtures = auth_fixtures();
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/status"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixtures.session))
+                .status,
+            200
+        );
     }
 
     struct PingModule;
