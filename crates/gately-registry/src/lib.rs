@@ -18,6 +18,11 @@ use gately_module::{Env, Info, Module, ModuleError, Route, Runtime};
 use gately_nettools::Module as NettoolsModule;
 #[cfg(not(feature = "no_notify"))]
 use gately_notify::Module as NotifyModule;
+use gately_portforward::Module as PortForwardModule;
+#[cfg(not(feature = "no_protoroute"))]
+use gately_protoroute::Module as ProtoRouteModule;
+#[cfg(not(feature = "no_stun"))]
+use gately_stun::Module as StunModule;
 #[cfg(not(feature = "no_webterminal"))]
 use gately_webterminal::Module as WebTerminalModule;
 use std::collections::{HashMap, HashSet};
@@ -183,13 +188,13 @@ macro_rules! part {
 }
 
 fn default_parts() -> Vec<Part> {
-    let mut parts = vec![part!("portforward")];
+    let mut parts = vec![Part::new("portforward", portforward_module)];
     #[cfg(not(feature = "no_protoroute"))]
-    parts.push(part!("protoroute"));
+    parts.push(Part::new("protoroute", protoroute_module));
     #[cfg(not(feature = "no_ddns"))]
     parts.push(Part::new("ddns", ddns_module));
     #[cfg(not(feature = "no_stun"))]
-    parts.push(part!("stun"));
+    parts.push(Part::new("stun", stun_module));
     #[cfg(not(feature = "no_tailscale"))]
     parts.push(part!("tailscale"));
     #[cfg(not(feature = "no_netbird"))]
@@ -386,6 +391,20 @@ fn cloudflared_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(CloudflaredModule::new())
 }
 
+fn portforward_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(PortForwardModule::new())
+}
+
+#[cfg(not(feature = "no_protoroute"))]
+fn protoroute_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(ProtoRouteModule::new())
+}
+
+#[cfg(not(feature = "no_stun"))]
+fn stun_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(StunModule::new())
+}
+
 #[cfg(not(feature = "no_webterminal"))]
 fn webterminal_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
     Box::new(WebTerminalModule::new())
@@ -443,12 +462,89 @@ mod tests {
     #[test]
     fn default_registry_builds_in_catalog_order() {
         let registry = Registry::new(".");
-        assert_eq!(registry.built(), MODULE_IDS);
-        assert!(registry.absent().is_empty());
+        let built: Vec<&str> = MODULE_IDS
+            .iter()
+            .copied()
+            .filter(|id| is_built(id))
+            .collect();
+        assert_eq!(registry.built(), built);
+        let absent = registry.absent();
+        assert_eq!(absent.len(), MODULE_IDS.len() - built.len());
+        for info in &absent {
+            assert!(!is_built(info.id), "{} 不应出现在 absent 列表", info.id);
+        }
         let modules = registry.build();
-        assert_eq!(modules.len(), MODULE_IDS.len());
-        for (module, expected) in modules.iter().zip(MODULE_IDS.iter()) {
+        assert_eq!(modules.len(), built.len());
+        for (module, expected) in modules.iter().zip(built.iter()) {
             assert_eq!(module.id(), *expected);
+        }
+    }
+
+    #[test]
+    fn portforward_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "portforward")
+            .expect("portforward 应已注册");
+        assert_eq!(module.title(), "端口转发");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 12);
+        for route in [
+            gately_module::Route::new("GET", "rules").scoped("portforward:read"),
+            gately_module::Route::new("POST", "rules").scoped("portforward:write"),
+            gately_module::Route::new("POST", "rules/{key}/copy").scoped("portforward:write"),
+            gately_module::Route::new("PUT", "rules/{key}").scoped("portforward:write"),
+            gately_module::Route::new("DELETE", "rules/{key}").scoped("portforward:write"),
+            gately_module::Route::new("PUT", "rules-group").scoped("portforward:write"),
+            gately_module::Route::new("GET", "settings").scoped("portforward:read"),
+            gately_module::Route::new("PUT", "settings").scoped("portforward:write"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_protoroute"))]
+    #[test]
+    fn protoroute_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "protoroute")
+            .expect("protoroute 应已注册");
+        assert_eq!(module.title(), "协议分流");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 12);
+        for route in [
+            gately_module::Route::new("GET", "rules").scoped("protoroute:read"),
+            gately_module::Route::new("POST", "rules").scoped("protoroute:write"),
+            gately_module::Route::new("PUT", "rules-order").scoped("protoroute:write"),
+            gately_module::Route::new("POST", "rules-delete").scoped("protoroute:write"),
+            gately_module::Route::new("PUT", "settings").scoped("protoroute:write"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
+    }
+
+    #[cfg(not(feature = "no_stun"))]
+    #[test]
+    fn stun_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "stun")
+            .expect("stun 应已注册");
+        assert_eq!(module.title(), "STUN 穿透");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 15);
+        for route in [
+            gately_module::Route::new("GET", "rules").scoped("stun:read"),
+            gately_module::Route::new("POST", "rules/{key}/restart").scoped("stun:write"),
+            gately_module::Route::new("GET", "netinterfaces").scoped("stun:read"),
+            gately_module::Route::new("POST", "test-hook").scoped("stun:write"),
+            gately_module::Route::new("GET", "settings").scoped("stun:read"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
         }
     }
 
@@ -471,10 +567,16 @@ mod tests {
     #[test]
     fn absent_modules_report_catalog_entries() {
         let registry = Registry::new(".");
-        #[cfg(not(feature = "no_waf"))]
-        assert!(registry.absent().is_empty());
-        #[cfg(feature = "no_waf")]
-        assert!(registry.absent().iter().any(|info| info.id == "waf"));
+        let absent = registry.absent();
+        for id in MODULE_IDS {
+            let expected = !is_built(id);
+            assert_eq!(
+                absent.iter().any(|info| info.id == *id),
+                expected,
+                "模块 {} 的 absent 状态与 feature 不一致",
+                id
+            );
+        }
         assert!(is_built("portforward"));
     }
 

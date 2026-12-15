@@ -1,0 +1,10 @@
+[package]
+name = "gately-l4proxy"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-banlist = { path = "../gately-banlist" }
+gately-iplist = { path = "../gately-iplist" }
+serde = { version = "1", features = ["derive"] }

@@ -543,6 +543,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gately-l4proxy"
+version = "0.1.0"
+dependencies = [
+ "gately-banlist",
+ "gately-iplist",
+ "serde",
+]
+
+[[package]]
 name = "gately-logbuf"
 version = "0.1.0"
 dependencies = [
@@ -607,6 +616,23 @@ name = "gately-outbound"
 version = "0.1.0"
 
 [[package]]
+name = "gately-portforward"
+version = "0.1.0"
+dependencies = [
+ "gately-applyhold",
+ "gately-banlist",
+ "gately-config",
+ "gately-fwopen",
+ "gately-iplist",
+ "gately-l4proxy",
+ "gately-logbuf",
+ "gately-module",
+ "gately-openports",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-proc"
 version = "0.1.0"
 dependencies = [
@@ -614,6 +640,24 @@ dependencies = [
  "gately-logbuf",
  "libc",
  "serde",
+]
+
+[[package]]
+name = "gately-protoroute"
+version = "0.1.0"
+dependencies = [
+ "gately-applyhold",
+ "gately-config",
+ "gately-fwopen",
+ "gately-hostname",
+ "gately-iplist",
+ "gately-knockgate",
+ "gately-l4proxy",
+ "gately-logbuf",
+ "gately-module",
+ "gately-openports",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -628,12 +672,34 @@ dependencies = [
  "gately-module",
  "gately-nettools",
  "gately-notify",
+ "gately-portforward",
+ "gately-protoroute",
+ "gately-stun",
  "gately-webterminal",
 ]
 
 [[package]]
 name = "gately-servername"
 version = "0.1.0"
+
+[[package]]
+name = "gately-stun"
+version = "0.1.0"
+dependencies = [
+ "gately-applyhold",
+ "gately-banlist",
+ "gately-config",
+ "gately-events",
+ "gately-fwopen",
+ "gately-iplist",
+ "gately-l4proxy",
+ "gately-logbuf",
+ "gately-module",
+ "gately-openports",
+ "gately-stunaddr",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "gately-stunaddr"
