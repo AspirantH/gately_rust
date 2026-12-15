@@ -1,9 +1,9 @@
-//! Go 版 `internal/modules/ddns` 的配置模型、任务 CRUD、设置与测试路由。
+//! Go 版 `internal/modules/ddns` 的配置模型、任务 CRUD、设置、测试路由与同步运行态。
 //!
-//! 本阶段实现配置持久化、校验、脱敏视图、任务增删改查、IP 来源探测与 Webhook 试运行；
-//! 服务商同步协议仍保留显式未实现错误，不用假成功掩盖差异。
+//! 服务商同步与删除通过 `gately-dnsprovider` 执行；缺少协议实现时返回明确错误，不伪造成功。
 
 use gately_config::Store;
+use gately_dnsprovider as dns;
 use gately_logbuf::LogBuffer;
 use gately_module::{
     Env, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Route, Runtime,
@@ -22,9 +22,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod netinterfaces;
 mod providers;
+mod runtime;
 
 use netinterfaces::list as list_net_interfaces;
-use providers::{list as list_providers, supports_delete, DEFAULT_IPV4_URLS, DEFAULT_IPV6_URLS};
+use providers::{list as list_providers, DEFAULT_IPV4_URLS, DEFAULT_IPV6_URLS};
 
 pub const ID: &str = "ddns";
 pub const TITLE: &str = "动态域名";
@@ -37,6 +38,8 @@ const DEFAULT_INTERVAL: i32 = 300;
 const DEFAULT_HTTP_TIMEOUT: i32 = 20;
 const MAX_GROUP_LEN: usize = 64;
 const MAX_BATCH: usize = 500;
+const STARTUP_DELAY: Duration = Duration::from_secs(10);
+const RESUME_DELAY: Duration = Duration::from_secs(30);
 
 /// Go 版 `dnsprovider` 注册的全部服务商名称；静态列表避免引入 registry 依赖。
 pub const PROVIDERS: &[&str] = &[
@@ -301,20 +304,7 @@ pub struct FileConfig {
     pub tasks: Vec<Task>,
 }
 
-/// 对应 Go `TaskState`，无 runner 时各项为空或零值。
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskState {
-    pub ipv4: String,
-    pub ipv6: String,
-    pub ip_error: String,
-    pub last_run: String,
-    pub next_run: String,
-    pub running: bool,
-    pub records: BTreeMap<String, Value>,
-    pub webhook_at: String,
-    pub webhook_ok: bool,
-}
+pub use runtime::{RecordState, TaskState};
 
 /// 把任务序列化为 JSON 对象，脱敏凭据并插入缺省 `state`。
 pub fn task_view(task: &Task) -> Value {
@@ -416,6 +406,14 @@ fn assign_record_keys(records: &mut [Record]) {
 fn keep_secret(old: &str, updated: &mut String) {
     if updated == SECRET_MASK {
         *updated = old.to_string();
+    }
+}
+
+fn dns_credentials(credentials: &Credentials) -> dns::Credentials {
+    dns::Credentials {
+        id: credentials.id.clone(),
+        secret: credentials.secret.clone(),
+        extra: credentials.extra.clone(),
     }
 }
 
@@ -1361,13 +1359,14 @@ struct ModuleState {
     logs: Option<Arc<LogBuffer>>,
     settings: Settings,
     tasks: Vec<Task>,
-    task_states: HashMap<String, TaskState>,
+    runners: HashMap<String, runtime::Runner>,
     seq: u64,
     cancel: Arc<AtomicBool>,
     started: bool,
     stopped: bool,
     ip_fetcher: Arc<dyn IpFetcher>,
     webhook_runner: Arc<dyn WebhookRunner>,
+    provider: Option<Arc<dyn dns::Provider>>,
 }
 
 impl Default for ModuleState {
@@ -1377,13 +1376,14 @@ impl Default for ModuleState {
             logs: None,
             settings: Settings::default(),
             tasks: Vec::new(),
-            task_states: HashMap::new(),
+            runners: HashMap::new(),
             seq: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             started: false,
             stopped: false,
             ip_fetcher: Arc::new(DefaultIpFetcher),
             webhook_runner: Arc::new(DefaultWebhookRunner),
+            provider: None,
         }
     }
 }
@@ -1484,8 +1484,62 @@ impl Module {
         Ok(out)
     }
 
+    fn new_runner_locked(state: &ModuleState, task: &Task) -> runtime::Runner {
+        runtime::Runner::new(
+            task.clone(),
+            state.logs.clone(),
+            Arc::clone(&state.ip_fetcher),
+            Arc::clone(&state.webhook_runner),
+            state.provider.clone(),
+        )
+    }
+
+    fn start_locked(state: &mut ModuleState, task: &Task, delay: Duration) {
+        if !state.started || !state.settings.enable || !task.enable {
+            return;
+        }
+        let previous = state.runners.remove(&task.key).map(|mut old| {
+            old.stop();
+            (old.task().clone(), old.snapshot())
+        });
+        let mut runner = Self::new_runner_locked(state, task);
+        if let Some((previous_task, previous_state)) = previous {
+            runner.inherit_state(&previous_state, &previous_task);
+        }
+        runner.start(delay);
+        state.runners.insert(task.key.clone(), runner);
+    }
+
+    fn stop_runner_locked(state: &mut ModuleState, key: &str) {
+        if let Some(mut runner) = state.runners.remove(key) {
+            runner.stop();
+        }
+    }
+
+    fn stop_all_runners_locked(state: &mut ModuleState) {
+        let keys = state.runners.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            Self::stop_runner_locked(state, &key);
+        }
+    }
+
+    /// 任务配置变化后按 Go `restartLocked` 语义重建或停止 runner。
+    fn restart_locked(state: &mut ModuleState, key: &str) {
+        if !state.started {
+            return;
+        }
+        let task = state.tasks.iter().find(|task| task.key == key).cloned();
+        match task {
+            Some(task) if state.settings.enable && task.enable => {
+                Self::start_locked(state, &task, Duration::from_secs(0));
+            }
+            _ => Self::stop_runner_locked(state, key),
+        }
+    }
+
     fn view_locked(state: &ModuleState, task: &Task) -> Value {
-        task_view_with_state(task, state.task_states.get(&task.key))
+        let snapshot = state.runners.get(&task.key).map(runtime::Runner::snapshot);
+        task_view_with_state(task, snapshot.as_ref())
     }
 
     fn view_for_key(state: &ModuleState, key: &str) -> Value {
@@ -1543,6 +1597,7 @@ impl Module {
             state.tasks.remove(at);
             return json_error(500, format!("保存失败: {error}"));
         }
+        Self::restart_locked(&mut state, &key);
         let view = Self::view_for_key(&state, &key);
         json_response(view)
     }
@@ -1569,6 +1624,7 @@ impl Module {
             state.tasks.remove(position + 1);
             return json_error(500, format!("保存失败: {error}"));
         }
+        Self::restart_locked(&mut state, &key);
         let view = Self::view_for_key(&state, &key);
         json_response(view)
     }
@@ -1593,6 +1649,7 @@ impl Module {
             state.tasks[position] = old;
             return json_error(500, format!("保存失败: {error}"));
         }
+        Self::restart_locked(&mut state, key);
         json_response(Self::view_locked(&state, &state.tasks[position]))
     }
 
@@ -1672,51 +1729,101 @@ impl Module {
             state.tasks[position] = old;
             return json_error(500, format!("保存失败: {error}"));
         }
+        Self::restart_locked(&mut state, key);
         json_response(Self::view_locked(&state, &state.tasks[position]))
     }
 
     fn handle_sync(&self, request: &HttpRequest, key: &str) -> Response {
         let force = query_flag(request, "force");
-        let mut state = Self::lock(&self.state);
-        let Some(task) = state.tasks.iter().find(|task| task.key == key) else {
-            return json_error(404, "条目不存在");
-        };
-        if !state.settings.enable || !task.enable {
+        let state = Self::lock(&self.state);
+        // Go 只以 runner 是否存在判断任务是否在运行，避免配置与运行态不一致时误判。
+        let Some(runner) = state.runners.get(key) else {
             return json_error(400, "任务未运行");
-        }
-        let interval = task.interval;
-        let label = if task.name.trim().is_empty() {
-            task.provider.clone()
-        } else {
-            task.name.clone()
         };
-        let now = SystemTime::now();
-        let next = now
-            .checked_add(Duration::from_secs(u64::try_from(interval).unwrap_or(0)))
-            .unwrap_or(now);
-        state.task_states.insert(
-            key.to_string(),
-            TaskState {
-                last_run: format_rfc3339(now),
-                next_run: format_rfc3339(next),
-                running: false,
-                records: BTreeMap::new(),
-                ..TaskState::default()
-            },
-        );
-        let logs = state.logs.clone();
-        if let Some(logs) = logs {
+        runner.request_sync(force);
+        let label = state
+            .tasks
+            .iter()
+            .find(|task| task.key == key)
+            .map(|task| {
+                if task.name.trim().is_empty() {
+                    task.provider.clone()
+                } else {
+                    task.name.clone()
+                }
+            })
+            .unwrap_or_else(|| key.to_owned());
+        if let Some(logs) = &state.logs {
             logs.push(
                 "info",
                 ID,
-                format!(
-                    "任务 {label} 请求同步（本地降级，force={}）",
-                    u8::from(force)
-                ),
+                format!("任务 {label} 请求同步（force={}）", u8::from(force)),
             );
         }
-        // 本地降级：不调用任何服务商网络；真实 provider 同步协议待后续任务实现。
         json_response(json!({"ok": true}))
+    }
+
+    fn remote_delete_targets(
+        task: &Task,
+        requested: &[String],
+        states: Option<&TaskState>,
+    ) -> Result<Vec<(Record, String)>, String> {
+        let mut targets = Vec::new();
+        for record in &task.records {
+            if !requested.is_empty() && !requested.contains(&record.key) {
+                continue;
+            }
+            let synced = states
+                .and_then(|snapshot| snapshot.records.get(&record.key))
+                .map(|state| state.value.clone())
+                .unwrap_or_default();
+            let value = if synced.is_empty() && !record.value.contains('{') {
+                record.value.clone()
+            } else {
+                synced
+            };
+            targets.push((record.clone(), value));
+        }
+        for key in requested {
+            if !targets.iter().any(|(record, _)| &record.key == key) {
+                return Err(format!("记录 {key} 不存在"));
+            }
+        }
+        Ok(targets)
+    }
+
+    /// 删除结束后恢复 runner：任务在删除期间被改/删、模块已停止或设置已禁用时不再放回。
+    fn resume_deleted_runner_locked(
+        state: &mut ModuleState,
+        key: &str,
+        runner: Option<runtime::Runner>,
+        runner_id: Option<u64>,
+        removed: &[String],
+    ) {
+        let Some(mut runner) = runner else {
+            return;
+        };
+        let Some(id) = runner_id else {
+            return;
+        };
+        if let Some(current) = state.runners.get(key) {
+            if current.id() != id {
+                return;
+            }
+        }
+        state.runners.remove(key);
+        runner.clear_records(removed);
+        let can_resume = state.started
+            && state.settings.enable
+            && state
+                .tasks
+                .iter()
+                .any(|task| task.key == key && task.enable);
+        if !can_resume {
+            return;
+        }
+        runner.start(RESUME_DELAY);
+        state.runners.insert(key.to_owned(), runner);
     }
 
     fn handle_remote_delete(&self, request: &HttpRequest, key: &str) -> Response {
@@ -1726,41 +1833,148 @@ impl Module {
             records: Vec<String>,
             task: Option<Task>,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RemoteDeleteResult {
+            key: String,
+            domain: String,
+            #[serde(rename = "type")]
+            record_type: String,
+            deleted: usize,
+            #[serde(skip_serializing_if = "String::is_empty")]
+            error: String,
+        }
+
         let body: Body = match parse_body(request) {
             Ok(body) => body,
             Err(response) => return response,
         };
-        let state = Self::lock(&self.state);
-        let Some(task) = state.tasks.iter().find(|task| task.key == key) else {
+        let mut state = Self::lock(&self.state);
+        let Some(task) = state.tasks.iter().find(|task| task.key == key).cloned() else {
             return json_error(404, "条目不存在");
         };
-        let stored = task.clone();
         if let Some(mut candidate) = body.task {
             candidate.key = key.to_string();
-            keep_secret(
-                &stored.credentials.secret,
-                &mut candidate.credentials.secret,
-            );
+            keep_secret(&task.credentials.secret, &mut candidate.credentials.secret);
             if let Err(error) = candidate.validate_mut() {
                 return json_error(400, error.0);
             }
         }
-        if !supports_delete(&stored.provider) {
+        if !dns::supports_delete(&task.provider) {
             return json_error(400, "该 DNS 服务商不支持删除解析记录");
         }
-        let known: HashSet<&str> = stored
-            .records
-            .iter()
-            .map(|record| record.key.as_str())
-            .collect();
-        for record in &body.records {
-            if !known.contains(record.as_str()) {
-                return json_error(400, format!("记录 {record} 不存在"));
-            }
+        let mut runner = state.runners.remove(key);
+        let runner_id = runner.as_ref().map(runtime::Runner::id);
+        if let Some(runner) = &mut runner {
+            runner.stop();
         }
-        // Rust 尚无 provider 删除协议：此处不调用网络、不修改配置或运行状态，也不伪造删除结果。
-        // 真实删除协议待后续任务实现。
-        json_error(502, "DNS 服务商删除协议尚未实现")
+        let states = runner.as_ref().map(runtime::Runner::snapshot);
+        let provider_override = state.provider.clone();
+        let logs = state.logs.clone();
+        drop(state);
+
+        let targets = match Self::remote_delete_targets(&task, &body.records, states.as_ref()) {
+            Ok(targets) => targets,
+            Err(error) => {
+                let mut state = Self::lock(&self.state);
+                Self::resume_deleted_runner_locked(&mut state, key, runner, runner_id, &[]);
+                return json_error(400, error);
+            }
+        };
+
+        let timeout = Duration::from_secs(
+            u64::try_from(if task.http_timeout > 0 {
+                task.http_timeout
+            } else {
+                DEFAULT_HTTP_TIMEOUT
+            })
+            .unwrap_or(DEFAULT_HTTP_TIMEOUT as u64),
+        );
+        let client = dns::Http::new(Some(&task.webhook.proxy), timeout);
+        let credentials = dns_credentials(&task.credentials);
+        let mut provider_error = None;
+        let provider_owned = if provider_override.is_none() {
+            match dns::create(&task.provider, &credentials, None) {
+                Ok(provider) => Some(provider),
+                Err(error) => {
+                    provider_error = Some(error.to_string());
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let provider: Option<&dyn dns::Provider> =
+            provider_override.as_deref().or(provider_owned.as_deref());
+
+        let mut results = Vec::new();
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for (record, value) in &targets {
+            let remote = dns::Record {
+                zone: record.zone.clone(),
+                sub: record.sub.to_lowercase(),
+                r#type: record.r#type.clone(),
+                value: value.clone(),
+                ttl: record.ttl,
+                line: record.line.clone(),
+                remark: String::new(),
+            };
+            let domain = remote.fqdn();
+            let outcome = match (&client, provider) {
+                (Ok(client), Some(provider)) => dns::delete(client, provider, &remote),
+                (Err(error), _) => Err(dns::ProviderError::Transport(error.to_string())),
+                (_, None) => Err(dns::ProviderError::Other(
+                    provider_error
+                        .clone()
+                        .unwrap_or_else(|| format!("不支持的 DNS 服务商 {:?}", task.provider)),
+                )),
+            };
+            let error = outcome
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let deleted = outcome.unwrap_or(0);
+            if error.is_empty() {
+                removed.push(record.key.clone());
+                if deleted > 0 {
+                    if let Some(logs) = &logs {
+                        logs.push(
+                            "info",
+                            ID,
+                            format!("{} {domain} 已从服务商删除", record.r#type),
+                        );
+                    }
+                }
+            } else {
+                failed.push(format!("{} {domain}: {error}", record.r#type));
+                if let Some(logs) = &logs {
+                    logs.push(
+                        "error",
+                        ID,
+                        format!("{} {domain} 从服务商删除失败: {error}", record.r#type),
+                    );
+                }
+            }
+            results.push(RemoteDeleteResult {
+                key: record.key.clone(),
+                domain,
+                record_type: record.r#type.clone(),
+                deleted,
+                error,
+            });
+        }
+
+        let mut state = Self::lock(&self.state);
+        Self::resume_deleted_runner_locked(&mut state, key, runner, runner_id, &removed);
+        drop(state);
+
+        if failed.is_empty() {
+            json_response(serde_json::to_value(results).unwrap_or(Value::Null))
+        } else {
+            json_error(502, format!("从服务商删除解析失败：{}", failed.join("；")))
+        }
     }
 
     fn handle_remove(&self, key: &str) -> Response {
@@ -1774,7 +1988,7 @@ impl Module {
             state.tasks = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        state.task_states.remove(key);
+        Self::stop_runner_locked(&mut state, key);
         json_response(json!({"ok": true}))
     }
 
@@ -1800,6 +2014,7 @@ impl Module {
             }
             return json_error(500, format!("保存失败: {error}"));
         }
+        Self::restart_locked(&mut state, key);
         json_response(json!({"ok": true}))
     }
 
@@ -1872,6 +2087,9 @@ impl Module {
                 state.tasks = old;
                 return json_error(500, format!("保存失败: {error}"));
             }
+            for key in &keys {
+                Self::restart_locked(&mut state, key);
+            }
         }
         json_response(json!({"changed": changed}))
     }
@@ -1904,7 +2122,7 @@ impl Module {
             return json_error(500, format!("保存失败: {error}"));
         }
         for key in &keys {
-            state.task_states.remove(key);
+            Self::stop_runner_locked(&mut state, key);
         }
         json_response(json!({"deleted": keys.len()}))
     }
@@ -1965,13 +2183,25 @@ impl Module {
             Ok(settings) => settings,
             Err(response) => return response,
         };
-        // `deleteRemote` 只是默认值开关；`enable` 变化本阶段也只更新状态，不启动线程。
         let mut state = Self::lock(&self.state);
         let old = state.settings.clone();
         state.settings = settings.clone();
         if let Err(error) = Self::save_locked(&state) {
             state.settings = old;
             return json_error(500, format!("保存失败: {error}"));
+        }
+        // 与 Go 一致：只改 deleteRemote 不重启；enable 翻转时停止或在立即同步后重建 runner。
+        if state.started && old.enable != settings.enable {
+            if settings.enable {
+                let tasks = state.tasks.clone();
+                for task in tasks {
+                    if task.enable {
+                        Self::start_locked(&mut state, &task, Duration::from_secs(0));
+                    }
+                }
+            } else {
+                Self::stop_all_runners_locked(&mut state);
+            }
         }
         json_response(serde_json::to_value(&settings).unwrap_or(Value::Null))
     }
@@ -2190,6 +2420,18 @@ impl ModuleTrait for Module {
         state.cancel.store(false, Ordering::Relaxed);
         state.started = true;
         state.stopped = false;
+        if !state.settings.enable {
+            if let Some(logs) = &state.logs {
+                logs.push("info", ID, "动态域名模块已禁用".to_owned());
+            }
+            return Ok(());
+        }
+        let tasks = state.tasks.clone();
+        for task in tasks {
+            if task.enable {
+                Self::start_locked(&mut state, &task, STARTUP_DELAY);
+            }
+        }
         Ok(())
     }
 
@@ -2198,6 +2440,7 @@ impl ModuleTrait for Module {
         state.cancel.store(true, Ordering::Relaxed);
         state.started = false;
         state.stopped = true;
+        Self::stop_all_runners_locked(&mut state);
         Ok(())
     }
 
@@ -3283,11 +3526,16 @@ mod tests {
     #[test]
     fn sync_updates_local_state_and_logs_without_provider_network() {
         let dir = temp_dir();
-        let module = init_module(&dir);
+        let fetcher = Arc::new(FakeIpFetcher::default());
+        let provider = Arc::new(FakeDnsProvider::default());
+        let mut module = init_module_with_provider(&dir, provider.clone(), fetcher.clone());
+        module.start(&Runtime::new()).unwrap();
+
         let mut task = task_body("sync-task");
         task["enable"] = json!(true);
         task["interval"] = json!(60);
         let key = create_task_with_body(&module, task);
+        let record_keys = task_record_keys(&module, &key);
 
         let response = module
             .handle(&request(
@@ -3297,7 +3545,8 @@ mod tests {
                 Vec::new(),
             ))
             .unwrap();
-        assert_eq!(response.status, 404);
+        assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"], "任务未运行");
 
         let response = module
             .handle(&request(
@@ -3308,6 +3557,13 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(response.status, 200);
+        for _ in 0..200 {
+            if runner_id(&module, &key).is_none() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        assert!(runner_id(&module, &key).is_none());
         let response = module
             .handle(&request(
                 "POST",
@@ -3328,6 +3584,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(response.status, 200);
+        assert!(runner_id(&module, &key).is_some());
         let response = module
             .handle(&request(
                 "PUT",
@@ -3337,6 +3594,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(response.status, 200);
+        assert!(runner_id(&module, &key).is_none());
         let response = module
             .handle(&request(
                 "POST",
@@ -3357,6 +3615,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(response.status, 200);
+        let before_upserts = provider.upserts.lock().unwrap().len();
         let mut sync = request(
             "POST",
             &format!("/api/ddns/tasks/{key}/sync"),
@@ -3367,6 +3626,9 @@ mod tests {
         let response = module.handle(&sync).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(body(&response), json!({"ok": true}));
+        wait_for("fake provider 应收到本次 force 同步请求", || {
+            provider.upserts.lock().unwrap().len() > before_upserts
+        });
 
         let list = module
             .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
@@ -3376,12 +3638,19 @@ mod tests {
         let next_run = state["nextRun"].as_str().unwrap();
         assert!(last_run.ends_with('Z'));
         assert!(next_run.ends_with('Z'));
-        assert_eq!(rfc3339_unix(next_run) - rfc3339_unix(last_run), 60);
-        assert_eq!(state["running"], false);
-        assert_eq!(state["records"], json!({}));
-        assert_eq!(state["ipv4"], "");
-        assert_eq!(state["ipv6"], "");
+        let delta = rfc3339_unix(next_run) - rfc3339_unix(last_run);
+        assert!((59..=61).contains(&delta), "间隔异常: {delta}");
+        assert_eq!(state["running"], true);
+        assert_eq!(state["ipv4"], "203.0.113.9");
         assert_eq!(state["webhookAt"], "");
+        assert_eq!(
+            state["records"][record_keys[0].as_str()]["value"],
+            json!("203.0.113.9")
+        );
+        assert_eq!(
+            state["records"][record_keys[0].as_str()]["lastAction"],
+            json!(dns::ACTION_CREATED)
+        );
 
         let logs = module.logs().unwrap().module_lines(ID, 10);
         assert!(logs.iter().any(|entry| {
@@ -3390,19 +3659,24 @@ mod tests {
                 && entry.message.contains("force=1")
                 && entry.message.contains("sync-task")
         }));
+        module.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn remote_delete_validates_then_returns_unimplemented_error() {
+    fn remote_delete_validates_and_deletes_with_fake_provider() {
         let dir = temp_dir();
-        let module = init_module(&dir);
+        let provider = Arc::new(FakeDnsProvider::default());
+        let mut module =
+            init_module_with_provider(&dir, provider.clone(), Arc::new(FakeIpFetcher::default()));
         let mut task = task_body("remote-delete");
+        task["enable"] = json!(true);
         task["records"] = json!([
             {"zone": "a.example.com", "type": "A", "value": "192.0.2.1"},
             {"zone": "b.example.com", "type": "A", "value": "192.0.2.2"},
         ]);
         let key = create_task_with_body(&module, task);
+        module.start(&Runtime::new()).unwrap();
         let keys = task_record_keys(&module, &key);
         let path = format!("/api/ddns/tasks/{key}/remote-delete");
 
@@ -3416,6 +3690,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 404);
 
+        let initial_id = runner_id(&module, &key).unwrap();
         let response = module
             .handle(&request(
                 "POST",
@@ -3425,6 +3700,8 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(response.status, 400);
+        assert_eq!(body(&response)["error"], "记录 missing 不存在");
+        assert_eq!(runner_id(&module, &key), Some(initial_id));
 
         let mut invalid_task = task_body("invalid");
         invalid_task["interval"] = json!(10);
@@ -3468,8 +3745,36 @@ mod tests {
                 Vec::new(),
             ))
             .unwrap();
-        assert_eq!(response.status, 502);
-        assert_eq!(body(&response)["error"], "DNS 服务商删除协议尚未实现");
+        assert_eq!(response.status, 200);
+        let results = body(&response).as_array().unwrap().clone();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|result| result["deleted"] == 1 && result.get("error").is_none()));
+        assert_eq!(provider.removed.lock().unwrap().len(), 2);
+
+        let resumed = Module::lock(&module.state)
+            .runners
+            .get(&key)
+            .map(runtime::Runner::snapshot)
+            .unwrap();
+        assert!(resumed.records.is_empty());
+        assert_eq!(runner_id(&module, &key), Some(initial_id));
+        let expected = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 30_000;
+        assert!(
+            (expected - 1_000..=expected + 1_000).contains(&resumed.next_run),
+            "恢复延迟异常: {}",
+            resumed.next_run
+        );
+
+        let logs = module.logs().unwrap().module_lines(ID, 10);
+        assert!(logs
+            .iter()
+            .any(|entry| entry.message.contains("已从服务商删除")));
         let after = module
             .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
             .unwrap();
@@ -3479,6 +3784,106 @@ mod tests {
             before_file
         );
         assert_eq!(keys.len(), 2);
+        module.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_delete_aggregates_provider_failures_and_still_resumes() {
+        let dir = temp_dir();
+        let provider = Arc::new(FakeDnsProvider {
+            fail_remove: true,
+            ..FakeDnsProvider::default()
+        });
+        let mut module =
+            init_module_with_provider(&dir, provider.clone(), Arc::new(FakeIpFetcher::default()));
+        let mut task = task_body("remote-delete-failure");
+        task["enable"] = json!(true);
+        task["records"] = json!([{"zone": "a.example.com", "type": "A", "value": "192.0.2.1"}]);
+        let key = create_task_with_body(&module, task);
+        module.start(&Runtime::new()).unwrap();
+
+        let response = module
+            .handle(&request(
+                "POST",
+                &format!("/api/ddns/tasks/{key}/remote-delete"),
+                json!({"records": []}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 502);
+        let error = body(&response);
+        let message = error["error"].as_str().unwrap();
+        assert!(message.starts_with("从服务商删除解析失败："));
+        assert!(message.contains("fake delete failed"));
+        assert!(runner_id(&module, &key).is_some());
+        assert!(provider.removed.lock().unwrap().is_empty());
+        module.stop().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_rebuilds_or_stops_runners_on_task_changes() {
+        let dir = temp_dir();
+        let mut module = init_module_with_provider(
+            &dir,
+            Arc::new(FakeDnsProvider::default()),
+            Arc::new(FakeIpFetcher::default()),
+        );
+        module.start(&Runtime::new()).unwrap();
+        let mut task = task_body("live");
+        task["enable"] = json!(true);
+        let key = create_task_with_body(&module, task);
+        let initial = runner_id(&module, &key).unwrap();
+
+        let mut update = task_body("renamed");
+        update["enable"] = json!(true);
+        update["credentials"]["secret"] = json!(SECRET_MASK);
+        update["interval"] = json!(120);
+        let response = module
+            .handle(&request(
+                "PUT",
+                &format!("/api/ddns/tasks/{key}"),
+                update,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let rebuilt = runner_id(&module, &key).unwrap();
+        assert_ne!(initial, rebuilt);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/ddns/settings",
+                json!({"enable": false, "deleteRemote": false}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(runner_id(&module, &key).is_none());
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/ddns/settings",
+                json!({"enable": true, "deleteRemote": false}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_ne!(runner_id(&module, &key), Some(rebuilt));
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                &format!("/api/ddns/tasks/{key}"),
+                json!({}),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(runner_id(&module, &key).is_none());
+        module.stop().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3530,6 +3935,78 @@ mod tests {
                 duration_ms: 7,
             }
         }
+    }
+
+    #[derive(Default)]
+    struct FakeDnsProvider {
+        upserts: Mutex<Vec<dns::Record>>,
+        removed: Mutex<Vec<dns::Record>>,
+        fail_remove: bool,
+    }
+
+    impl dns::Provider for FakeDnsProvider {
+        fn upsert(
+            &self,
+            _client: &dyn dns::Client,
+            record: &dns::Record,
+        ) -> Result<String, dns::ProviderError> {
+            self.upserts.lock().unwrap().push(record.clone());
+            Ok(dns::ACTION_CREATED.to_owned())
+        }
+
+        fn find_records(
+            &self,
+            _client: &dyn dns::Client,
+            record: &dns::Record,
+        ) -> Result<Vec<dns::RemoteRecord>, dns::ProviderError> {
+            Ok(vec![dns::RemoteRecord {
+                id: record.fqdn(),
+                scope: record.line.clone(),
+                values: vec![record.value.clone()],
+                ttl: record.ttl,
+            }])
+        }
+
+        fn remove_record(
+            &self,
+            _client: &dyn dns::Client,
+            record: &dns::Record,
+            _remote: &dns::RemoteRecord,
+        ) -> Result<(), dns::ProviderError> {
+            if self.fail_remove {
+                return Err(dns::ProviderError::Other("fake delete failed".into()));
+            }
+            self.removed.lock().unwrap().push(record.clone());
+            Ok(())
+        }
+    }
+
+    fn init_module_with_provider(
+        dir: &Path,
+        provider: Arc<dyn dns::Provider>,
+        ip_fetcher: Arc<dyn IpFetcher>,
+    ) -> Module {
+        let module =
+            init_module_with_hooks(dir, ip_fetcher, Arc::new(FakeWebhookRunner::default()));
+        Module::lock(&module.state).provider = Some(provider);
+        module
+    }
+
+    fn runner_id(module: &Module, key: &str) -> Option<u64> {
+        Module::lock(&module.state)
+            .runners
+            .get(key)
+            .map(runtime::Runner::id)
+    }
+
+    fn wait_for(message: &str, mut predicate: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if predicate() {
+                return;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        panic!("{message}");
     }
 
     fn json_request(method: &str, path: &str, body: Value) -> HttpRequest {

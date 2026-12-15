@@ -30,6 +30,7 @@ members = [
     "crates/gately-fwopen",
     "crates/gately-cron",
     "crates/gately-ddns",
+    "crates/gately-dnsprovider",
     "crates/gately-notify",
     "crates/gately-nettools",
     "crates/gately-openapi",
