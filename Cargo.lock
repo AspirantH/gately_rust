@@ -365,6 +365,17 @@ name = "gately-crud"
 version = "0.1.0"
 
 [[package]]
+name = "gately-ddns"
+version = "0.1.0"
+dependencies = [
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gately-docker"
 version = "0.1.0"
 dependencies = [
