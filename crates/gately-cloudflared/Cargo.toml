@@ -1,0 +1,18 @@
+[package]
+name = "gately-cloudflared"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gately-config = { path = "../gately-config" }
+gately-logbuf = { path = "../gately-logbuf" }
+gately-module = { path = "../gately-module" }
+gately-proc = { path = "../gately-proc" }
+base64 = "0.22"
+flate2 = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+url = "2"

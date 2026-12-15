@@ -293,6 +293,7 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -383,6 +384,23 @@ dependencies = [
 [[package]]
 name = "gately-binstall"
 version = "0.1.0"
+
+[[package]]
+name = "gately-cloudflared"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "gately-config",
+ "gately-logbuf",
+ "gately-module",
+ "gately-proc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+]
 
 [[package]]
 name = "gately-config"
@@ -591,11 +609,18 @@ version = "0.1.0"
 [[package]]
 name = "gately-proc"
 version = "0.1.0"
+dependencies = [
+ "gately-events",
+ "gately-logbuf",
+ "libc",
+ "serde",
+]
 
 [[package]]
 name = "gately-registry"
 version = "0.1.0"
 dependencies = [
+ "gately-cloudflared",
  "gately-cron",
  "gately-ddns",
  "gately-docker",
@@ -1378,6 +1403,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

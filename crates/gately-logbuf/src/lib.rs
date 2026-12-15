@@ -1126,6 +1126,31 @@ impl Logger {
         }
     }
 
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn push(&self, level: &str, message: impl Into<String>) {
+        self.buffer
+            .push_fields(level, &self.source, message, self.fields.clone());
+    }
+
+    pub fn debug(&self, message: impl Into<String>) {
+        self.push(LEVEL_DEBUG, message);
+    }
+
+    pub fn info(&self, message: impl Into<String>) {
+        self.push(LEVEL_INFO, message);
+    }
+
+    pub fn warn(&self, message: impl Into<String>) {
+        self.push(LEVEL_WARN, message);
+    }
+
+    pub fn error(&self, message: impl Into<String>) {
+        self.push(LEVEL_ERROR, message);
+    }
+
     /// 返回附带结构化字段的写入器；空值字段被忽略。
     pub fn with(&self, fields: Fields) -> Self {
         let mut merged = self.fields.clone();

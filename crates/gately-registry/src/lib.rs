@@ -3,6 +3,8 @@
 //! `Cargo.toml` 中的 `no_<module>` feature 对应 Go 的 `//go:build !no_<module>` build tag。
 //! 默认构建包含全部 28 个模块，顺序与 `contracts/modules.json` 一致。
 
+#[cfg(not(feature = "no_cloudflared"))]
+use gately_cloudflared::Module as CloudflaredModule;
 #[cfg(not(feature = "no_cron"))]
 use gately_cron::Module as CronModule;
 #[cfg(not(feature = "no_ddns"))]
@@ -197,7 +199,7 @@ fn default_parts() -> Vec<Part> {
     #[cfg(not(feature = "no_frp"))]
     parts.push(part!("frp"));
     #[cfg(not(feature = "no_cloudflared"))]
-    parts.push(part!("cloudflared"));
+    parts.push(Part::new("cloudflared", cloudflared_module));
     parts.push(part!("ssl", "certs"));
     #[cfg(not(feature = "no_waf"))]
     parts.push(part!("waf", "waf"));
@@ -377,6 +379,11 @@ fn placeholder_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
 
 fn webservice_module(wiring: &Wiring, id: &'static str) -> Box<dyn Module> {
     Box::new(PlaceholderModule::new(id, wiring.config_dir.clone(), true))
+}
+
+#[cfg(not(feature = "no_cloudflared"))]
+fn cloudflared_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(CloudflaredModule::new())
 }
 
 #[cfg(not(feature = "no_webterminal"))]
@@ -631,6 +638,28 @@ mod tests {
                 gately_module::Route::new("PUT", "settings"),
             ]
         );
+    }
+
+    #[cfg(not(feature = "no_cloudflared"))]
+    #[test]
+    fn cloudflared_module_uses_go_route_contract() {
+        let modules = Registry::new(".").build();
+        let module = modules
+            .iter()
+            .find(|module| module.id() == "cloudflared")
+            .expect("cloudflared 应已注册");
+        assert_eq!(module.title(), "Cloudflare 隧道");
+        let routes = module.routes();
+        assert_eq!(routes.len(), 23);
+        for route in [
+            gately_module::Route::new("GET", "tunnels").scoped("cloudflared:read"),
+            gately_module::Route::new("POST", "tunnels/{key}/restart").scoped("cloudflared:write"),
+            gately_module::Route::new("PUT", "tunnels/{key}/ingress").scoped("cloudflared:write"),
+            gately_module::Route::new("POST", "install").scoped("cloudflared:write"),
+            gately_module::Route::new("DELETE", "install/backups/{id}").scoped("cloudflared:write"),
+        ] {
+            assert!(routes.contains(&route), "缺少路由 {:?}", route);
+        }
     }
 
     #[cfg(not(feature = "no_notify"))]

@@ -6,6 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 gately-module = { path = "../gately-module" }
+gately-cloudflared = { path = "../gately-cloudflared" }
 gately-cron = { path = "../gately-cron" }
 gately-ddns = { path = "../gately-ddns" }
 gately-nettools = { path = "../gately-nettools" }

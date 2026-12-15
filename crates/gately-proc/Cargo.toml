@@ -3,3 +3,11 @@ name = "gately-proc"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+
+[dependencies]
+gately-events = { path = "../gately-events" }
+gately-logbuf = { path = "../gately-logbuf" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
