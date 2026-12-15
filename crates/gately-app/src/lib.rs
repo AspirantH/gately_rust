@@ -2795,6 +2795,23 @@ impl App {
                 break;
             }
         }
+        // 模块的免登录路由（Go 的 `PublicRouter`）挂在 /api/<id>/public/ 前缀下。
+        // 认证层已按含 public 段放行，这里负责把它们映射到模块 handle。
+        if matched.is_none() {
+            if let Some(public) = entry.module.as_public_router() {
+                for route in public.public_routes() {
+                    if !route.method.eq_ignore_ascii_case(&request.method) {
+                        continue;
+                    }
+                    let tail = route.path.trim_start_matches('/');
+                    let pattern = format!("/api/{id}/public/{tail}");
+                    if let Some(found) = match_path(&pattern, path) {
+                        matched = Some(found);
+                        break;
+                    }
+                }
+            }
+        }
         matched.map(|params| (entry, path.to_owned(), params))
     }
 
@@ -4059,7 +4076,7 @@ mod tests {
     use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{
-        Identity, LogSourcer, Module, ModuleError, Request, Response, Route, Runtime,
+        Identity, LogSourcer, Module, ModuleError, PublicRouter, Request, Response, Route, Runtime,
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
@@ -4248,6 +4265,54 @@ mod tests {
 
         fn handle(&self, _: &Request) -> Option<Response> {
             Some(Response::text(200, "pong"))
+        }
+    }
+
+    struct PublicPingModule;
+
+    impl Module for PublicPingModule {
+        fn id(&self) -> &'static str {
+            "pubping"
+        }
+
+        fn title(&self) -> &'static str {
+            "pubping"
+        }
+
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn routes(&self) -> Vec<Route> {
+            vec![Route::new("GET", "ping")]
+        }
+
+        fn handle(&self, request: &Request) -> Option<Response> {
+            if request.path.starts_with("/api/pubping/public/") {
+                Some(Response::text(200, "public-pong"))
+            } else if request.path == "/api/pubping/ping" {
+                Some(Response::text(200, "pong"))
+            } else {
+                None
+            }
+        }
+
+        fn as_public_router(&self) -> Option<&dyn PublicRouter> {
+            Some(self)
+        }
+    }
+
+    impl PublicRouter for PublicPingModule {
+        fn public_routes(&self) -> Vec<Route> {
+            vec![Route::new("GET", "ping")]
         }
     }
 
@@ -5023,6 +5088,32 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
         assert_eq!(body["modules"][0]["id"], "ping");
         assert_eq!(body["build"]["modules"][0], "ping");
+    }
+
+    #[test]
+    fn public_router_routes_are_dispatched_without_login() {
+        let mut opts = Options::new("data");
+        opts.modules = vec![Box::new(PublicPingModule)];
+        let handler = AppHandler::new(App::new(opts).unwrap());
+
+        // 普通路由仍可达
+        assert_eq!(
+            handler
+                .handle(&Request::new("GET", "/api/pubping/ping"))
+                .status,
+            200
+        );
+        // 免登录路由挂在 /api/<id>/public/ 前缀下，由 PublicRouter 提供
+        let response = handler.handle(&Request::new("GET", "/api/pubping/public/ping"));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"public-pong");
+        // 未注册的 public 路径仍为 404
+        assert_eq!(
+            handler
+                .handle(&Request::new("GET", "/api/pubping/public/missing"))
+                .status,
+            404
+        );
     }
 
     #[test]

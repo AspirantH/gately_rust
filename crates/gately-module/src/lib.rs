@@ -243,6 +243,11 @@ pub trait Module: Send + Sync {
         None
     }
 
+    /// 可选接口：免登录路由（Go 的 `module.PublicRouter`）。
+    fn as_public_router(&self) -> Option<&dyn PublicRouter> {
+        None
+    }
+
     /// 访问日志模块：日志按天归档压缩，并应用独立的保留策略。
     fn is_access_logger(&self) -> bool {
         false

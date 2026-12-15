@@ -767,6 +767,10 @@ impl ModuleTrait for Module {
             _ => None,
         }
     }
+
+    fn as_public_router(&self) -> Option<&dyn PublicRouter> {
+        Some(self)
+    }
 }
 
 impl PublicRouter for Module {
