@@ -1,9 +1,12 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 一条日志。`seq` 由缓冲分配并单调递增，前端用它做增量拉取；`time` 为 Unix 毫秒时间戳。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
+    pub seq: u64,
+    pub time: i64,
     pub level: String,
     pub source: String,
     pub message: String,
@@ -11,19 +14,36 @@ pub struct LogEntry {
 }
 
 #[derive(Debug)]
-pub struct LogBuffer {
+struct LogState {
     capacity: usize,
-    entries: Mutex<VecDeque<LogEntry>>,
-    modules: Mutex<HashMap<String, VecDeque<LogEntry>>>,
+    next_seq: u64,
+    entries: VecDeque<LogEntry>,
+    modules: HashMap<String, VecDeque<LogEntry>>,
+    sources: BTreeSet<String>,
+}
+
+#[derive(Debug)]
+pub struct LogBuffer {
+    state: Mutex<LogState>,
 }
 
 impl LogBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity,
-            entries: Mutex::new(VecDeque::with_capacity(capacity)),
-            modules: Mutex::new(HashMap::new()),
+            state: Mutex::new(LogState {
+                capacity,
+                // Go 版从 1 开始编号，0 用作“没有游标”。
+                next_seq: 1,
+                entries: VecDeque::with_capacity(capacity),
+                modules: HashMap::new(),
+                sources: BTreeSet::new(),
+            }),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LogState> {
+        // 日志写入不能因为某个持有锁的线程 panic 而永久失效。
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn push(&self, level: &str, source: &str, message: impl Into<String>) {
@@ -37,60 +57,140 @@ impl LogBuffer {
         message: impl Into<String>,
         fields: Fields,
     ) {
-        let entry = LogEntry {
+        let mut entry = LogEntry {
+            seq: 0,
+            time: now_ms(),
             level: level.to_string(),
             source: source.to_string(),
             message: message.into(),
             fields,
         };
-        if let Ok(mut all) = self.entries.lock() {
-            push_bounded(&mut all, entry.clone(), self.capacity);
+        let mut state = self.lock();
+        // 序号用普通整数在锁内分配：Mutex 在 32 位 MIPS 上可用，AtomicU64 不可用。
+        entry.seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        if !entry.source.is_empty() {
+            state.sources.insert(entry.source.clone());
         }
-        if !source.is_empty() {
-            if let Ok(mut modules) = self.modules.lock() {
-                let lines = modules.entry(source.to_string()).or_default();
-                push_bounded(lines, entry, self.capacity);
-            }
+        let capacity = state.capacity;
+        push_bounded(&mut state.entries, entry.clone(), capacity);
+        if !entry.source.is_empty() {
+            let lines = state.modules.entry(entry.source.clone()).or_default();
+            push_bounded(lines, entry, capacity);
         }
     }
 
     pub fn lines(&self, limit: usize) -> Vec<LogEntry> {
-        match self.entries.lock() {
-            Ok(all) => all.iter().rev().take(limit).cloned().collect(),
-            Err(_) => Vec::new(),
-        }
+        self.lock()
+            .entries
+            .iter()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     pub fn module_lines(&self, source: &str, limit: usize) -> Vec<LogEntry> {
-        match self.modules.lock() {
-            Ok(modules) => modules
-                .get(source)
-                .map(|lines| lines.iter().rev().take(limit).cloned().collect())
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+        self.lock()
+            .modules
+            .get(source)
+            .map(|lines| lines.iter().rev().take(limit).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 按序号区间与自定义条件查询日志；`limit` 为 0 表示不限，结果按序号升序。
+    pub fn query<F>(&self, after: u64, before: u64, limit: usize, predicate: F) -> Vec<LogEntry>
+    where
+        F: Fn(&LogEntry) -> bool,
+    {
+        let snapshot: VecDeque<LogEntry> = self.lock().entries.iter().cloned().collect();
+        query_lines(&snapshot, after, before, limit, predicate)
+    }
+
+    /// 与 `query` 相同，但只查询指定来源的日志。
+    pub fn query_source<F>(
+        &self,
+        source: &str,
+        after: u64,
+        before: u64,
+        limit: usize,
+        predicate: F,
+    ) -> Vec<LogEntry>
+    where
+        F: Fn(&LogEntry) -> bool,
+    {
+        let snapshot: VecDeque<LogEntry> = self
+            .lock()
+            .modules
+            .get(source)
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default();
+        query_lines(&snapshot, after, before, limit, predicate)
+    }
+
+    /// 返回出现过的全部非空来源，按名称排序。
+    pub fn sources(&self) -> Vec<String> {
+        self.lock().sources.iter().cloned().collect()
     }
 
     pub fn clear_module(&self, source: &str) {
-        if let Ok(mut modules) = self.modules.lock() {
-            modules.remove(source);
-        }
+        self.lock().modules.remove(source);
+    }
+
+    /// 清空全部日志与来源；序号继续递增，避免增量拉取错位。
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.entries.clear();
+        state.modules.clear();
+        state.sources.clear();
     }
 
     pub fn set_capacity(&self, capacity: usize) {
-        if let Ok(mut all) = self.entries.lock() {
-            while all.len() > capacity {
-                all.pop_front();
-            }
+        let mut state = self.lock();
+        state.capacity = capacity;
+        while state.entries.len() > capacity {
+            state.entries.pop_front();
         }
-        if let Ok(mut modules) = self.modules.lock() {
-            for lines in modules.values_mut() {
-                while lines.len() > capacity {
-                    lines.pop_front();
-                }
+        for lines in state.modules.values_mut() {
+            while lines.len() > capacity {
+                lines.pop_front();
             }
         }
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn query_lines<F>(
+    lines: &VecDeque<LogEntry>,
+    after: u64,
+    before: u64,
+    limit: usize,
+    predicate: F,
+) -> Vec<LogEntry>
+where
+    F: Fn(&LogEntry) -> bool,
+{
+    let mut out = Vec::new();
+    for entry in lines.iter().rev() {
+        if before > 0 && entry.seq >= before {
+            continue;
+        }
+        if entry.seq <= after || !predicate(entry) {
+            continue;
+        }
+        out.push(entry.clone());
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    out.reverse();
+    out
 }
 
 fn push_bounded(lines: &mut VecDeque<LogEntry>, entry: LogEntry, capacity: usize) {
@@ -252,7 +352,7 @@ impl ServerErrorLog {
             return msg.len();
         }
 
-        let mut seen = self.seen.lock().unwrap();
+        let mut seen = self.seen.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         if let Some(state) = seen.get_mut(&key) {
             if now.duration_since(state.last) < self.throttle {
@@ -533,5 +633,79 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 5);
         assert_eq!(calls[0], "1.2.3.4:9|EOF");
+    }
+
+    #[test]
+    fn assigns_sequence_and_millisecond_time() {
+        let buf = LogBuffer::new(10);
+        let before = now_ms();
+        buf.push(LEVEL_INFO, "cron", "one");
+        buf.push(LEVEL_WARN, "cron", "two");
+        buf.push(LEVEL_INFO, "", "no source");
+        let entries = buf.query(0, 0, 0, |_| true);
+        assert_eq!(
+            entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(entries.windows(2).all(|pair| pair[0].time <= pair[1].time));
+        assert!(entries[0].time >= before);
+        assert!(entries[0].time <= now_ms());
+        assert_eq!(entries[2].source, "");
+    }
+
+    #[test]
+    fn tracks_sorted_sources_and_keeps_sequence_after_clear() {
+        let buf = LogBuffer::new(10);
+        buf.push(LEVEL_INFO, "beta", "one");
+        buf.push(LEVEL_INFO, "alpha", "two");
+        buf.push(LEVEL_INFO, "beta", "three");
+        buf.push(LEVEL_INFO, "", "four");
+        assert_eq!(buf.sources(), vec!["alpha", "beta"]);
+        assert_eq!(buf.module_lines("", 10).len(), 0);
+
+        buf.clear();
+        assert!(buf.sources().is_empty());
+        assert!(buf.lines(10).is_empty());
+        buf.push(LEVEL_INFO, "alpha", "five");
+        assert_eq!(buf.query(0, 0, 0, |_| true)[0].seq, 5);
+        assert_eq!(buf.sources(), vec!["alpha"]);
+    }
+
+    #[test]
+    fn query_supports_range_limit_predicate_and_source() {
+        let buf = LogBuffer::new(10);
+        for (level, source, message) in [
+            (LEVEL_INFO, "cron", "one"),
+            (LEVEL_WARN, "cron", "two"),
+            (LEVEL_ERROR, "ssl", "three"),
+            (LEVEL_INFO, "cron", "four"),
+        ] {
+            buf.push(level, source, message);
+        }
+        let seqs = |entries: Vec<LogEntry>| entries.into_iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(buf.query(0, 0, 0, |_| true)), vec![1, 2, 3, 4]);
+        assert_eq!(seqs(buf.query(1, 4, 0, |_| true)), vec![2, 3]);
+        assert_eq!(seqs(buf.query(0, 0, 2, |_| true)), vec![3, 4]);
+        assert_eq!(
+            seqs(buf.query(0, 0, 0, |e| e.level == LEVEL_INFO)),
+            vec![1, 4]
+        );
+        assert_eq!(
+            seqs(buf.query_source("cron", 0, 0, 0, |e| e.level != LEVEL_ERROR)),
+            vec![1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn set_capacity_affects_existing_and_future_entries() {
+        let buf = LogBuffer::new(10);
+        buf.push(LEVEL_INFO, "cron", "one");
+        buf.push(LEVEL_INFO, "cron", "two");
+        buf.set_capacity(1);
+        assert_eq!(buf.lines(10).len(), 1);
+        buf.push(LEVEL_INFO, "cron", "three");
+        assert_eq!(buf.lines(10).len(), 1);
+        assert_eq!(buf.lines(10)[0].message, "three");
+        assert_eq!(buf.module_lines("cron", 10)[0].message, "three");
     }
 }

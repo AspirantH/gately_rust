@@ -3,6 +3,8 @@
 //! HTTP 服务尚未接入；这里先把 `Init → enabled 解析 → Start(正序) → Stop(逆序)`、
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
+mod log_api;
+
 use gately_apitoken::{
     matches_scopes, required_scope, Manager as TokenManager, ANY, DENIED, LEVEL_READ,
 };
@@ -222,11 +224,19 @@ impl AppHandler {
         });
     }
 
+    fn auth_path(&self, request: &Request) -> String {
+        let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+        app.strip_safe_path(&request.path)
+            .unwrap_or(&request.path)
+            .to_owned()
+    }
+
     fn authenticate(&self, request: &Request) -> Result<Request, Response> {
         let Some(auth) = self.auth.as_ref() else {
             return Ok(request.clone());
         };
-        if is_public_route(&request.method, &request.path) {
+        let path = self.auth_path(request);
+        if is_public_route(&request.method, &path) {
             return Ok(request.clone());
         }
 
@@ -236,7 +246,7 @@ impl AppHandler {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             if let Ok(token) = tokens.authenticate(raw, client_ip(request)) {
-                let need = required_scope(&request.method, &request.path);
+                let need = required_scope(&request.method, &path);
                 if !matches_scopes(&token.scopes, &need) {
                     let message = if need == DENIED {
                         "该接口不允许使用 API 令牌访问，请使用登录会话"
@@ -276,8 +286,12 @@ impl AppHandler {
                 Vec::new()
             },
         });
-        if role == ROLE_READONLY && !readonly_allowed(&authenticated) {
-            return Err(json_error(403, "只读账号不能执行此操作"));
+        if role == ROLE_READONLY {
+            let mut scope_request = authenticated.clone();
+            scope_request.path = path;
+            if !readonly_allowed(&scope_request) {
+                return Err(json_error(403, "只读账号不能执行此操作"));
+            }
         }
         Ok(authenticated)
     }
@@ -1439,6 +1453,22 @@ fn json_response(value: Value) -> Response {
     Response::json(200, value.to_string())
 }
 
+fn logs_sources(buffer: &LogBuffer) -> Response {
+    json_response(json!(buffer.sources()))
+}
+
+fn logs_delete(buffer: &LogBuffer) -> Response {
+    buffer.clear();
+    json_response(json!({"ok": true}))
+}
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 const HISTORY_SKIP: &[&str] = &[
     "account",
     "tokens",
@@ -1724,6 +1754,8 @@ pub struct ModuleEntry {
     id: &'static str,
     title: &'static str,
     module: Box<dyn Module>,
+    /// 每个模块有独立日志缓冲，和 Go 版 `internal/app` 中的 `e.logs` 对应。
+    logs: Arc<LogBuffer>,
     enabled: bool,
     running: bool,
 }
@@ -1743,6 +1775,10 @@ impl ModuleEntry {
 
     pub fn running(&self) -> bool {
         self.running
+    }
+
+    pub fn logs(&self) -> &Arc<LogBuffer> {
+        &self.logs
     }
 }
 
@@ -1982,6 +2018,7 @@ impl App {
                 id,
                 title: module.title(),
                 module,
+                logs: Arc::new(LogBuffer::new(2000)),
                 enabled: false,
                 running: false,
             });
@@ -2046,9 +2083,16 @@ impl App {
         &self.entries
     }
 
+    pub fn module_logs(&self, id: &str) -> Option<&Arc<LogBuffer>> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| &entry.logs)
+    }
+
     pub fn init_all(&mut self) {
-        let env = Env::new(self.config_dir.clone(), self.logs.clone());
         for entry in &mut self.entries {
+            let env = Env::new(self.config_dir.clone(), Arc::clone(&entry.logs));
             if let Err(err) = entry.module.init(&env) {
                 self.logs.push(
                     "error",
@@ -2201,6 +2245,99 @@ impl App {
         })
     }
 
+    /// 在模块动态分发之前处理通用日志路由，避免把这些路径写进各模块 `routes()`。
+    fn handle_logs_route(&self, request: &Request, path: &str) -> Option<Response> {
+        let system_tail = path.strip_prefix("/api/logs");
+        let (buffer, tail, name) = if let Some(tail) = system_tail {
+            if !tail.is_empty() && !tail.starts_with('/') {
+                return None;
+            }
+            (&self.logs, tail, "system")
+        } else {
+            let rest = path.strip_prefix("/api/")?;
+            let (id, remaining) = rest.split_once('/')?;
+            let tail = remaining.strip_prefix("logs")?;
+            if !tail.is_empty() && !tail.starts_with('/') {
+                return None;
+            }
+            match self.route_status(id) {
+                RouteStatus::Ok => {}
+                RouteStatus::Disabled => return Some(Response::forbidden()),
+                RouteStatus::Absent => return Some(Response::not_found()),
+            }
+            let entry = self.entries.iter().find(|entry| entry.id == id)?;
+            (&entry.logs, tail, id)
+        };
+
+        let method = request.method.as_str();
+        match tail {
+            "" if method.eq_ignore_ascii_case("GET") => Some(self.logs_get(buffer, &request.query)),
+            // Go 与契约只给系统日志提供读取接口；清空仅限模块日志。
+            "" if method.eq_ignore_ascii_case("DELETE") && name != "system" => {
+                Some(logs_delete(buffer))
+            }
+            "/sources" if method.eq_ignore_ascii_case("GET") => Some(logs_sources(buffer)),
+            "/export" if method.eq_ignore_ascii_case("GET") => {
+                Some(self.logs_export(buffer, name, &request.query))
+            }
+            _ => None,
+        }
+    }
+
+    fn logs_get(&self, buffer: &LogBuffer, raw_query: &str) -> Response {
+        let query = match log_api::LogQuery::parse(raw_query) {
+            Ok(query) => query,
+            Err(message) => return json_error(400, &message),
+        };
+        let entries = buffer.query(query.since, query.before, query.limit, |entry| {
+            query.filter.matches(entry)
+        });
+        let values: Vec<Value> = entries.iter().map(log_api::log_to_json).collect();
+        json_response(json!(values))
+    }
+
+    fn logs_export(&self, buffer: &LogBuffer, name: &str, raw_query: &str) -> Response {
+        let raw_format = log_api::query_value(raw_query, "format");
+        let format = if raw_format.is_empty() {
+            "jsonl".to_owned()
+        } else {
+            raw_format.trim().to_lowercase()
+        };
+        if format != "jsonl" && format != "csv" {
+            return json_error(400, "format 参数无效，可选 jsonl 或 csv");
+        }
+        let filter = match log_api::parse_filter(raw_query) {
+            Ok(filter) => filter,
+            Err(message) => return json_error(400, &message),
+        };
+        let entries = buffer.query(0, 0, 0, |entry| filter.matches(entry));
+        let (body, content_type, extension) = if format == "csv" {
+            (
+                log_api::encode_csv(&entries),
+                "text/csv; charset=utf-8",
+                "csv",
+            )
+        } else {
+            (
+                log_api::encode_jsonl(&entries),
+                "application/x-ndjson; charset=utf-8",
+                "jsonl",
+            )
+        };
+        let filename = log_api::export_filename(name, extension, unix_millis());
+        let mut response = Response::new(200, body);
+        response.headers.extend([
+            ("content-type".to_owned(), content_type.to_owned()),
+            (
+                "content-disposition".to_owned(),
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            ("cache-control".to_owned(), "no-store".to_owned()),
+            ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+        ]);
+        response
+    }
+
     fn resolve_route<'a>(&'a self, request: &Request) -> Option<ResolvedRoute<'a>> {
         let path = self.strip_safe_path(&request.path)?;
         let rest = path.strip_prefix("/api/")?;
@@ -2243,6 +2380,9 @@ impl App {
         }
         if !path.starts_with("/api/") {
             return Response::not_found();
+        }
+        if let Some(response) = self.handle_logs_route(request, path) {
+            return response;
         }
         let id = path
             .trim_start_matches("/api/")
@@ -3488,6 +3628,18 @@ mod tests {
         LOCK.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn log_request(method: &str, path: &str, query: &str) -> Request {
+        let mut request = Request::new(method, path);
+        request.query = query.to_owned();
+        request
+    }
+
+    fn bearer_log_request(method: &str, path: &str, query: &str, token: &str) -> Request {
+        let mut request = bearer(method, path, token);
+        request.query = query.to_owned();
+        request
+    }
+
     struct PingModule;
 
     impl Module for PingModule {
@@ -3750,6 +3902,304 @@ mod tests {
 
         let missing_route = handler.handle(&Request::new("GET", "/api/ping/unknown"));
         assert_eq!(missing_route.status, 404);
+    }
+
+    #[test]
+    fn cron_log_routes_support_query_export_and_delete() {
+        let mut opts = Options::new(temp_config_dir("cron-logs"));
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        let app = App::new(opts).unwrap();
+        let logs = Arc::clone(app.module_logs("cron").unwrap());
+        let mut fields = HashMap::new();
+        fields.insert("ip".to_owned(), "10.0.0.8".to_owned());
+        fields.insert("host".to_owned(), "nas.example.com".to_owned());
+        fields.insert("site".to_owned(), "NAS".to_owned());
+        fields.insert("status".to_owned(), "200".to_owned());
+        fields.insert("listener".to_owned(), "v4".to_owned());
+        logs.push_fields("info", "daily-task", "hello world", fields);
+        logs.push("error", "another-task", "boom");
+        logs.push("info", "daily-task", "hello again");
+        logs.push("warn", "daily-task", "=SUM(A1:A2)");
+        let handler = AppHandler::new(app);
+
+        let filtered = handler.handle(&log_request(
+            "GET",
+            "/api/cron/logs",
+            "level=info&source=daily-task&q=%22hello+world%22&ip=10.0.0.0%2F8&host=example&site=nas&status=200-299&listener=v4&from=1000000000000&to=9999999999999",
+        ));
+        assert_eq!(filtered.status, 200);
+        let body: Value = serde_json::from_slice(&filtered.body).unwrap();
+        let entries = body.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["seq"], 1);
+        assert_eq!(entries[0]["source"], "daily-task");
+        assert!(entries[0]["time"].as_str().unwrap().contains('T'));
+        assert_eq!(entries[0]["fields"]["status"], "200");
+
+        let paged = handler.handle(&log_request(
+            "GET",
+            "/api/cron/logs",
+            "since=1&before=3&limit=1",
+        ));
+        let paged: Value = serde_json::from_slice(&paged.body).unwrap();
+        assert_eq!(paged.as_array().unwrap().len(), 1);
+        assert_eq!(paged[0]["seq"], 2);
+
+        for query in [
+            "level=verbose",
+            "since=abc",
+            "before=-1",
+            "limit=-2",
+            "from=2026",
+        ] {
+            let invalid = handler.handle(&log_request("GET", "/api/cron/logs", query));
+            assert_eq!(invalid.status, 400, "{query}");
+            let error: Value = serde_json::from_slice(&invalid.body).unwrap();
+            assert!(error["error"].as_str().is_some(), "{query}");
+        }
+        let invalid_range = handler.handle(&log_request(
+            "GET",
+            "/api/cron/logs",
+            "from=9999999999999&to=1",
+        ));
+        assert_eq!(invalid_range.status, 400);
+
+        let sources = handler.handle(&log_request("GET", "/api/cron/logs/sources", ""));
+        assert_eq!(sources.status, 200);
+        let sources: Value = serde_json::from_slice(&sources.body).unwrap();
+        assert_eq!(sources, json!(["another-task", "daily-task"]));
+
+        let csv = handler.handle(&log_request(
+            "GET",
+            "/api/cron/logs/export",
+            "format=csv&level=info&q=hello",
+        ));
+        assert_eq!(csv.status, 200);
+        assert_eq!(
+            csv.headers
+                .iter()
+                .find(|(name, _)| name == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("text/csv; charset=utf-8")
+        );
+        assert!(csv.headers.iter().any(|(name, value)| {
+            name == "content-disposition"
+                && value.starts_with("attachment; filename=\"gately-cron-logs-")
+        }));
+        assert!(csv.headers.iter().any(|(name, _)| name == "cache-control"));
+        assert!(csv
+            .headers
+            .iter()
+            .any(|(name, _)| name == "x-content-type-options"));
+        let csv_text = String::from_utf8_lossy(&csv.body);
+        assert!(csv_text.starts_with('\u{feff}'));
+        assert!(csv_text
+            .contains("time,level,source,message,ip,host,site,status,method,path,rule,user,deny"));
+        assert!(csv_text.contains("daily-task"));
+        assert!(!csv_text.contains("another-task"));
+
+        let all_csv = handler.handle(&log_request("GET", "/api/cron/logs/export", "format=csv"));
+        let all_csv = String::from_utf8_lossy(&all_csv.body);
+        assert!(all_csv.contains("'=SUM(A1:A2)"));
+        let invalid_format =
+            handler.handle(&log_request("GET", "/api/cron/logs/export", "format=xls"));
+        assert_eq!(invalid_format.status, 400);
+
+        let jsonl = handler.handle(&log_request("GET", "/api/cron/logs/export", "format=jsonl"));
+        assert_eq!(jsonl.status, 200);
+        let jsonl = String::from_utf8_lossy(&jsonl.body);
+        assert_eq!(jsonl.lines().count(), 4);
+        for line in jsonl.lines() {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            assert!(entry["seq"].as_u64().unwrap() > 0);
+            assert!(entry["time"].as_str().unwrap().contains('T'));
+        }
+
+        let deleted = handler.handle(&log_request("DELETE", "/api/cron/logs", ""));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(json_body(&deleted), json!({"ok": true}));
+        let empty = handler.handle(&log_request("GET", "/api/cron/logs", ""));
+        assert_eq!(json_body(&empty), json!([]));
+    }
+
+    #[test]
+    fn cron_log_routes_report_disabled_and_absent_modules() {
+        let mut opts = Options::new(temp_config_dir("cron-logs-disabled"));
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        opts.settings = Some(gately_core::Settings {
+            disabled_modules: vec!["cron".into()],
+            ..gately_core::Settings::default()
+        });
+        let disabled = AppHandler::new(App::new(opts).unwrap());
+        for (method, path) in [
+            ("GET", "/api/cron/logs"),
+            ("GET", "/api/cron/logs/sources"),
+            ("GET", "/api/cron/logs/export"),
+            ("DELETE", "/api/cron/logs"),
+        ] {
+            assert_eq!(
+                disabled.handle(&log_request(method, path, "")).status,
+                403,
+                "{method} {path}"
+            );
+        }
+
+        let mut opts = Options::new(temp_config_dir("cron-logs-absent"));
+        opts.absent.insert("cron".into());
+        let absent = AppHandler::new(App::new(opts).unwrap());
+        for (method, path) in [
+            ("GET", "/api/cron/logs"),
+            ("GET", "/api/cron/logs/sources"),
+            ("GET", "/api/cron/logs/export"),
+            ("DELETE", "/api/cron/logs"),
+        ] {
+            assert_eq!(
+                absent.handle(&log_request(method, path, "")).status,
+                404,
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_log_routes_use_independent_buffer() {
+        let app = App::new(Options::new(temp_config_dir("system-logs"))).unwrap();
+        app.logs().push("info", "app", "started");
+        let handler = AppHandler::new(app);
+
+        let entries = handler.handle(&log_request("GET", "/api/logs", "source=app&q=started"));
+        assert_eq!(entries.status, 200);
+        let body = json_body(&entries);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["level"], "info");
+
+        let sources = handler.handle(&log_request("GET", "/api/logs/sources", ""));
+        assert_eq!(json_body(&sources), json!(["app"]));
+
+        let deleted = handler.handle(&log_request("DELETE", "/api/logs", ""));
+        assert_eq!(deleted.status, 404);
+        assert_eq!(
+            json_body(&handler.handle(&log_request("GET", "/api/logs", "")))
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn system_log_routes_respect_tokens_readonly_and_safe_path() {
+        let fixtures = auth_fixtures();
+        {
+            let app = fixtures
+                .handler
+                .app
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            app.logs().push("info", "audit", "kept");
+        }
+
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "GET",
+                    "/api/logs",
+                    "",
+                    &fixtures.status_token
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "GET",
+                    "/api/logs",
+                    "",
+                    &fixtures.logs_token
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "DELETE",
+                    "/api/logs",
+                    "",
+                    &fixtures.logs_token
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "GET",
+                    "/api/logs",
+                    "",
+                    &fixtures.viewer
+                ))
+                .status,
+            200
+        );
+
+        {
+            let mut app = fixtures
+                .handler
+                .app
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut settings = app.settings().clone();
+            settings.safe_path = "/entry".into();
+            app.update_settings(settings).unwrap();
+        }
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "GET",
+                    "/entry/api/logs",
+                    "",
+                    &fixtures.logs_token
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "GET",
+                    "/entry/api/logs",
+                    "",
+                    &fixtures.viewer
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_log_request(
+                    "DELETE",
+                    "/entry/api/logs",
+                    "",
+                    &fixtures.logs_token
+                ))
+                .status,
+            403
+        );
     }
 
     #[test]
@@ -4830,6 +5280,7 @@ mod tests {
 
     #[test]
     fn confirm_header_tracks_and_rolls_back_settings() {
+        let _guard = applyhold_lock();
         let dir = temp_config_dir("confirm-rollback");
         let initial = gately_core::Settings::default();
         let bytes = serde_json::to_vec_pretty(&initial).unwrap();
@@ -4962,6 +5413,7 @@ mod tests {
 
     #[test]
     fn restart_endpoint_prepares_confirm_and_triggers_hook() {
+        let _guard = applyhold_lock();
         let dir = temp_config_dir("restart-endpoint");
         Store::open(&dir)
             .unwrap()
@@ -5000,6 +5452,7 @@ mod tests {
 
     #[test]
     fn confirm_socket_requires_upgrade_and_reports_status() {
+        let _guard = applyhold_lock();
         let dir = temp_config_dir("confirm-socket");
         let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
         assert_eq!(
@@ -5042,6 +5495,7 @@ mod tests {
 
     #[test]
     fn history_list_diff_and_restore_round_trip() {
+        let _guard = applyhold_lock();
         let dir = temp_config_dir("history");
         let store = Store::open(&dir).unwrap().with_history(30);
         store

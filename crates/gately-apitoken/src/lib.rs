@@ -182,9 +182,8 @@ pub fn required_scope(method: &str, path: &str) -> String {
         | "/api/system/update/state"
         | "/api/system/public-ip"
         | "/api/system/nettraffic" => return format!("{DOMAIN_STATUS}:{LEVEL_READ}"),
-        "/api/logs" | "/api/logs/sources" | "/api/logs/export" => {
-            return format!("{DOMAIN_LOGS}:{LEVEL_READ}")
-        }
+        "/api/logs" => return format!("{DOMAIN_LOGS}:{level}"),
+        "/api/logs/sources" | "/api/logs/export" => return format!("{DOMAIN_LOGS}:{LEVEL_READ}"),
         "/api/import/lucky" => return format!("{DOMAIN_IMPORT}:{LEVEL_WRITE}"),
         _ => {}
     }
@@ -960,6 +959,7 @@ mod tests {
             ("GET", "/api/status", "status:read"),
             ("GET", "/api/system/update/state", "status:read"),
             ("GET", "/api/logs", "logs:read"),
+            ("DELETE", "/api/logs", "logs:write"),
             ("GET", "/api/logs/sources", "logs:read"),
             ("GET", "/api/logs/export", "logs:read"),
             ("GET", "/api/webservice/logs/sources", "webservice:read"),
