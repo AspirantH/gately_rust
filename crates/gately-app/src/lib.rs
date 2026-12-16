@@ -37,9 +37,9 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 构建期从 `web/dist` 生成，字段只包含逻辑请求路径与字节数据。
 #[derive(Debug, Clone, Copy)]
@@ -178,6 +178,9 @@ pub struct AppHandler {
     passkey_challenges: Mutex<ChallengeStore>,
     passkey_reg_challenges: Mutex<ChallengeStore>,
     restart: Option<RestartHook>,
+    /// `GET/POST /api/system/public-ip` 的进程内缓存；对应 Go 的 `publicIPCache`。
+    /// 只存最近一次结果，不落盘；10 秒内的刷新直接复用。
+    public_ip_cache: Mutex<Option<(Instant, PublicIPResult)>>,
 }
 
 impl AppHandler {
@@ -189,6 +192,7 @@ impl AppHandler {
             passkey_challenges: Mutex::new(ChallengeStore::default()),
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
             restart: None,
+            public_ip_cache: Mutex::new(None),
         }
     }
 
@@ -216,6 +220,7 @@ impl AppHandler {
             passkey_challenges: Mutex::new(ChallengeStore::default()),
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
             restart: None,
+            public_ip_cache: Mutex::new(None),
         }
     }
 
@@ -397,6 +402,8 @@ impl AppHandler {
                     "/api/system/info" => {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
+                    "/api/system/public-ip" => Some(self.handle_public_ip()),
+                    "/api/system/onboarding" => Some(self.handle_onboarding(&app)),
                     "/api/system/security" => {
                         let snapshot = self.account_snapshot();
                         Some(Response::json(
@@ -991,6 +998,10 @@ impl AppHandler {
             "/api/account/users" => Some(self.handle_user_create(request)),
             "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
             "/api/system/selfcheck" => Some(self.handle_self_check(app)),
+            "/api/system/public-ip" => Some(self.handle_public_ip_refresh(app)),
+            "/api/system/onboarding/dismiss" => Some(self.handle_onboarding_dismiss(app)),
+            "/api/system/onboarding/done" => Some(self.handle_onboarding_done(app, request)),
+            "/api/system/onboarding/scenes" => Some(self.handle_onboarding_scenes(app, request)),
             "/api/system/restart" => Some(self.handle_restart(app, request)),
             "/api/system/changeset/begin" => Some(self.handle_changeset_begin(app)),
             "/api/system/changeset/check" => Some(self.handle_changeset_check(app)),
@@ -4683,14 +4694,346 @@ fn run_self_check(app: &App) -> Vec<CheckResult> {
     out
 }
 
+// ---------- 公网 IP 与首次启动引导（Go internal/app/publicip.go / onboarding.go） ----------
+//
+// 公网 IP 查询只在管理员主动刷新（POST）时访问外部服务，结果保存在进程内存中；
+// GET 仅读缓存，从未查询过时返回空对象。引导进度存 onboarding.json，序列化形态与 Go 一致。
+
+/// 与 Go `publicIPMinInterval` 一致：短时间内重复刷新直接复用上次结果。
+const PUBLIC_IP_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// 与 Go `handlePublicIPRefresh` 的 `context.WithTimeout(..., 30*time.Second)` 一致。
+const PUBLIC_IP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Go `publicIPResult`：omitempty + camelCase；`checkedAt` 为零值时不出现。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicIPResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv6: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_at: Option<String>,
+}
+
+/// 汇总一次查询结果；失败的地址族按 `ipv4` / `ipv6` 记录原因（Go `newPublicIPResult`）。
+fn public_ip_result(v4: Result<String, String>, v6: Result<String, String>) -> PublicIPResult {
+    let mut result = PublicIPResult {
+        ipv4: v4.as_ref().ok().filter(|ip| !ip.is_empty()).cloned(),
+        ipv6: v6.as_ref().ok().filter(|ip| !ip.is_empty()).cloned(),
+        errors: None,
+        checked_at: Some(now_rfc3339_millis()),
+    };
+    let mut errors = HashMap::new();
+    if let Err(error) = v4 {
+        errors.insert("ipv4".to_owned(), error);
+    }
+    if let Err(error) = v6 {
+        errors.insert("ipv6".to_owned(), error);
+    }
+    if !errors.is_empty() {
+        result.errors = Some(errors);
+    }
+    result
+}
+
+/// 毫秒精度的 UTC RFC3339，形态对齐 Go `time.Time` 的 JSON 编码（尾随零省略）。
+fn now_rfc3339_millis() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = now.as_secs() as i64;
+    let millis = now.subsec_millis();
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let stamp = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        second_of_day / 3600,
+        second_of_day / 60 % 60,
+        second_of_day % 60
+    );
+    if millis == 0 {
+        format!("{stamp}Z")
+    } else {
+        let fraction = format!("{millis:03}").trim_end_matches('0').to_owned();
+        format!("{stamp}.{fraction}Z")
+    }
+}
+
+/// 并发查询两个地址族并共用 30 秒截止时间；与 Go 的两条 goroutine 语义一致。
+/// 请求取消不会中断查询：闭包运行在独立线程上，结果仍会写入缓存。
+fn lookup_public_ips(
+    lookup: &Arc<PublicIpLookup>,
+) -> (Result<String, String>, Result<String, String>) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for family in [IpFamily::V4, IpFamily::V6] {
+        let sender = sender.clone();
+        let lookup = Arc::clone(lookup);
+        thread::spawn(move || {
+            let result = lookup(family).map(|ip| ip.to_string());
+            let _ = sender.send((family, result));
+        });
+    }
+    drop(sender);
+
+    let deadline = Instant::now() + PUBLIC_IP_LOOKUP_TIMEOUT;
+    let mut v4 = None;
+    let mut v6 = None;
+    for _ in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok((IpFamily::V4, result)) => v4 = Some(result),
+            Ok((IpFamily::V6, result)) => v6 = Some(result),
+            Err(_) => break,
+        }
+    }
+    let timeout = || Err("公网 IP 查询超时".to_owned());
+    (v4.unwrap_or_else(timeout), v6.unwrap_or_else(timeout))
+}
+
+const ONBOARDING_NAME: &str = "onboarding";
+/// Go `onboardingScenes` 白名单。
+const ONBOARDING_SCENES: &[&str] = &["web", "forward", "ddns", "mesh", "files", "vps", "all"];
+/// Go `maxOnboardingDone`。
+const MAX_ONBOARDING_DONE: usize = 32;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Go `onboardingState`：omitempty；视图侧另行保证 `[]` 而不是 `null`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct OnboardingState {
+    #[serde(skip_serializing_if = "is_false")]
+    scene_pending: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scenes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    done: Vec<String>,
+}
+
+/// Go `onboardingView`：所有字段都出现，空切片归一为 `[]`。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct OnboardingView {
+    pending: bool,
+    scene_pending: bool,
+    scenes: Vec<String>,
+    done: Vec<String>,
+}
+
+impl AppHandler {
+    /// `GET /api/system/public-ip`：认证层允许 `status:read` 令牌；只读内存缓存。
+    fn handle_public_ip(&self) -> Response {
+        let cache = self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = cache
+            .as_ref()
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        json_response(serde_json::to_value(result).expect("PublicIPResult 序列化不会失败"))
+    }
+
+    /// `POST /api/system/public-ip`：认证层已按仅会话（`!denied`）限制。
+    fn handle_public_ip_refresh(&self, app: &App) -> Response {
+        {
+            let cache = self
+                .public_ip_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((checked_at, result)) = cache.as_ref() {
+                if checked_at.elapsed() < PUBLIC_IP_MIN_INTERVAL {
+                    return json_response(
+                        serde_json::to_value(result.clone())
+                            .expect("PublicIPResult 序列化不会失败"),
+                    );
+                }
+            }
+        }
+
+        let (v4, v6) = lookup_public_ips(&app.selfcheck_deps.lookup_ip);
+        let result = public_ip_result(v4, v6);
+        *self
+            .public_ip_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((Instant::now(), result.clone()));
+        json_response(serde_json::to_value(result).expect("PublicIPResult 序列化不会失败"))
+    }
+
+    fn onboarding_pending(&self) -> bool {
+        self.auth
+            .as_ref()
+            .map(|auth| {
+                auth.accounts
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .onboarding_pending()
+            })
+            .unwrap_or(false)
+    }
+
+    fn dismiss_onboarding(&self) -> Result<(), AppError> {
+        match self.auth.as_ref() {
+            Some(auth) => auth
+                .accounts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .dismiss_onboarding()
+                .map_err(|error| AppError(error.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    fn load_onboarding(app: &App) -> Result<OnboardingState, AppError> {
+        let store = Store::open(app.config_dir()).map_err(|error| AppError(error.0))?;
+        let raw = store
+            .load_raw(ONBOARDING_NAME)
+            .map_err(|error| AppError(error.0))?;
+        match raw {
+            Some(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|error| AppError(error.to_string()))
+            }
+            None => Ok(OnboardingState::default()),
+        }
+    }
+
+    fn save_onboarding(app: &App, state: &OnboardingState) -> Result<(), AppError> {
+        let store = Store::open(app.config_dir()).map_err(|error| AppError(error.0))?;
+        let bytes =
+            serde_json::to_vec_pretty(state).map_err(|error| AppError(error.to_string()))?;
+        store
+            .save_raw(ONBOARDING_NAME, &bytes)
+            .map_err(|error| AppError(error.0))
+    }
+
+    /// Go `onboardingSnapshot`：`ScenePending` 还要求账号上的首次引导标记仍在。
+    fn onboarding_snapshot(&self, app: &App) -> Result<OnboardingView, AppError> {
+        let state = Self::load_onboarding(app)?;
+        let pending = self.onboarding_pending();
+        Ok(OnboardingView {
+            pending,
+            scene_pending: pending && state.scene_pending,
+            scenes: state.scenes,
+            done: state.done,
+        })
+    }
+
+    fn onboarding_response(&self, app: &App) -> Response {
+        match self.onboarding_snapshot(app) {
+            Ok(view) => {
+                json_response(serde_json::to_value(view).expect("OnboardingView 序列化不会失败"))
+            }
+            Err(error) => json_error(500, &error.0),
+        }
+    }
+
+    /// `GET /api/system/onboarding`：认证层已按 `!denied` 拒绝令牌与只读账号。
+    fn handle_onboarding(&self, app: &App) -> Response {
+        self.onboarding_response(app)
+    }
+
+    /// `POST /api/system/onboarding/dismiss`：只返回 `{"pending": false}`（Go 的行为）。
+    fn handle_onboarding_dismiss(&self, app: &App) -> Response {
+        let mut state = match Self::load_onboarding(app) {
+            Ok(state) => state,
+            Err(error) => return json_error(500, &error.0),
+        };
+        if state.scene_pending {
+            state.scene_pending = false;
+            if let Err(error) = Self::save_onboarding(app, &state) {
+                return json_error(500, &error.0);
+            }
+        }
+        if let Err(error) = self.dismiss_onboarding() {
+            return json_error(500, &error.0);
+        }
+        json_response(json!({"pending": false}))
+    }
+
+    /// `POST /api/system/onboarding/scenes`：白名单校验、去重，写场景并结束场景选择。
+    fn handle_onboarding_scenes(&self, app: &App, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let mut scenes = Vec::new();
+        if let Some(items) = body.get("scenes").filter(|value| !value.is_null()) {
+            let Some(items) = items.as_array() else {
+                return json_error(400, "scenes 无效");
+            };
+            for item in items {
+                let Some(scene) = item.as_str() else {
+                    return json_error(400, "scenes 无效");
+                };
+                if !ONBOARDING_SCENES.contains(&scene) {
+                    return json_error(400, &format!("未知的使用场景: {scene}"));
+                }
+                if !scenes.iter().any(|value| value == scene) {
+                    scenes.push(scene.to_owned());
+                }
+            }
+        }
+
+        let mut state = match Self::load_onboarding(app) {
+            Ok(state) => state,
+            Err(error) => return json_error(500, &error.0),
+        };
+        state.scene_pending = false;
+        state.scenes = scenes;
+        if let Err(error) = Self::save_onboarding(app, &state) {
+            return json_error(500, &error.0);
+        }
+        self.onboarding_response(app)
+    }
+
+    /// `POST /api/system/onboarding/done`：正则校验、去重、最多 32 项。
+    fn handle_onboarding_done(&self, app: &App, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let Some(item) = body.get("item").and_then(Value::as_str) else {
+            return json_error(400, "清单项编号无效");
+        };
+        static ITEM_RE: OnceLock<regex::Regex> = OnceLock::new();
+        let item_re = ITEM_RE.get_or_init(|| {
+            regex::Regex::new(r"^[a-z][a-z0-9-]{0,31}$").expect("内置正则不会失败")
+        });
+        if !item_re.is_match(item) {
+            return json_error(400, "清单项编号无效");
+        }
+
+        let mut state = match Self::load_onboarding(app) {
+            Ok(state) => state,
+            Err(error) => return json_error(500, &error.0),
+        };
+        if !state.done.iter().any(|value| value == item) {
+            if state.done.len() >= MAX_ONBOARDING_DONE {
+                return json_error(400, "清单项过多");
+            }
+            state.done.push(item.to_owned());
+            if let Err(error) = Self::save_onboarding(app, &state) {
+                return json_error(500, &error.0);
+            }
+        }
+        self.onboarding_response(app)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         check_result_json, clock_result, compute_security, extract_public_ip, is_overlay_iface,
-        listen_exposed, nat_checks, parse_http_date, port_result, request_from_public,
-        resolve_enabled, run_self_check, summary_has_issue, unix_now, validate_disabled, App,
-        AppHandler, IfaceAddr, IpFamily, Options, PortBindState, RouteStatus, SelfCheckDeps,
-        Snapshot,
+        listen_exposed, nat_checks, parse_http_date, port_result, public_ip_result,
+        request_from_public, resolve_enabled, run_self_check, summary_has_issue, unix_now,
+        validate_disabled, App, AppHandler, IfaceAddr, IpFamily, OnboardingState, Options,
+        PortBindState, PublicIPResult, RouteStatus, SelfCheckDeps, Snapshot, ONBOARDING_NAME,
     };
     use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
@@ -4708,8 +5051,9 @@ mod tests {
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
     use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn lifecycle_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
@@ -7863,5 +8207,417 @@ mod tests {
                 .unwrap()["state"],
             "inuse"
         );
+    }
+
+    // ---------- public-ip / onboarding 端点测试：查询一律走注入的假 lookup_ip ----------
+
+    fn counting_deps(
+        v4: Result<IpAddr, String>,
+        v6: Result<IpAddr, String>,
+        calls: Arc<AtomicUsize>,
+    ) -> SelfCheckDeps {
+        SelfCheckDeps {
+            lookup_ip: Arc::new(move |family| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                match family {
+                    IpFamily::V4 => v4.clone(),
+                    IpFamily::V6 => v6.clone(),
+                }
+            }),
+            clock_skew: Arc::new(|| Some(0)),
+            port_bind: Arc::new(|_| PortBindState::Ok),
+            interfaces: Arc::new(Vec::new),
+        }
+    }
+
+    #[test]
+    fn public_ip_get_empty_cache_returns_empty_object() {
+        let fixtures = auth_fixtures();
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response), json!({}));
+    }
+
+    #[test]
+    fn public_ip_refresh_records_ok_and_per_family_errors() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.set_selfcheck_deps(fake_deps());
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["ipv4"], "203.0.113.7");
+        assert!(body.get("ipv6").is_none());
+        assert_eq!(body["errors"]["ipv6"], "ipv6 查询失败");
+        assert!(body["checkedAt"].as_str().unwrap().ends_with('Z'));
+
+        // GET 纯读缓存，结果相同且不再查询。
+        let cached =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(cached.status, 200);
+        assert_eq!(json_body(&cached), body);
+    }
+
+    #[test]
+    fn public_ip_result_serialization_matches_go_omitempty() {
+        let result = public_ip_result(Err("v4 失败".to_owned()), Err("v6 失败".to_owned()));
+        let body = serde_json::to_value(&result).unwrap();
+        assert!(body.get("ipv4").is_none());
+        assert!(body.get("ipv6").is_none());
+        assert_eq!(body["errors"]["ipv4"], "v4 失败");
+        assert_eq!(body["errors"]["ipv6"], "v6 失败");
+        assert_eq!(
+            serde_json::to_value(PublicIPResult::default()).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn public_ip_refresh_dedups_within_ten_seconds() {
+        let fixtures = auth_fixtures();
+        let calls = Arc::new(AtomicUsize::new(0));
+        fixtures.handler.set_selfcheck_deps(counting_deps(
+            Ok("198.51.100.8".parse().unwrap()),
+            Ok("2001:db8::1".parse().unwrap()),
+            Arc::clone(&calls),
+        ));
+        let first =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(first.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let second =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "10 秒内不能重新查询");
+        assert_eq!(json_body(&second), json_body(&first));
+
+        // 把缓存时间推到 11 秒前，验证过期后重新查询。
+        {
+            let mut cache = fixtures
+                .handler
+                .public_ip_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (_, result) = cache.take().unwrap();
+            *cache = Some((Instant::now() - Duration::from_secs(11), result));
+        }
+        let third =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/public-ip", &fixtures.session));
+        assert_eq!(third.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(json_body(&third)["ipv4"], "198.51.100.8");
+    }
+
+    #[test]
+    fn public_ip_auth_matrix() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.set_selfcheck_deps(fake_deps());
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/system/public-ip"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "GET",
+                    "/api/system/public-ip",
+                    &fixtures.logs_token
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "GET",
+                    "/api/system/public-ip",
+                    &fixtures.status_token
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/public-ip", &fixtures.viewer))
+                .status,
+            200
+        );
+        for token in [
+            &fixtures.status_token,
+            &fixtures.logs_token,
+            &fixtures.viewer,
+        ] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("POST", "/api/system/public-ip", token))
+                    .status,
+                403
+            );
+        }
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/public-ip", &fixtures.session))
+                .status,
+            200
+        );
+    }
+
+    fn fixture_config_dir(fixtures: &AuthFixtures) -> std::path::PathBuf {
+        fixtures
+            .handler
+            .app()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_dir()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn onboarding_get_initial_view() {
+        let fixtures = auth_fixtures();
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/onboarding", &fixtures.session));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            json_body(&response),
+            json!({"pending": true, "scenePending": false, "scenes": [], "done": []})
+        );
+    }
+
+    #[test]
+    fn onboarding_get_reflects_scene_pending_and_normalizes_slices() {
+        let fixtures = auth_fixtures();
+        Store::open(fixture_config_dir(&fixtures))
+            .unwrap()
+            .save_raw(ONBOARDING_NAME, br#"{"scenePending":true}"#)
+            .unwrap();
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/onboarding", &fixtures.session));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["pending"], true);
+        assert_eq!(body["scenePending"], true);
+        assert_eq!(body["scenes"], json!([]));
+        assert_eq!(body["done"], json!([]));
+    }
+
+    #[test]
+    fn onboarding_dismiss_returns_only_pending_and_clears_state() {
+        let fixtures = auth_fixtures();
+        let store = Store::open(fixture_config_dir(&fixtures)).unwrap();
+        store
+            .save_raw(
+                ONBOARDING_NAME,
+                br#"{"scenePending":true,"scenes":["web"]}"#,
+            )
+            .unwrap();
+        let response = fixtures.handler.handle(&bearer(
+            "POST",
+            "/api/system/onboarding/dismiss",
+            &fixtures.session,
+        ));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response), json!({"pending": false}));
+        assert_eq!(json_body(&response).as_object().unwrap().len(), 1);
+
+        let view =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/onboarding", &fixtures.session));
+        assert_eq!(
+            json_body(&view),
+            json!({"pending": false, "scenePending": false, "scenes": ["web"], "done": []})
+        );
+        let raw = store.load_raw(ONBOARDING_NAME).unwrap().unwrap();
+        let state: OnboardingState = serde_json::from_slice(&raw).unwrap();
+        assert!(!state.scene_pending);
+    }
+
+    #[test]
+    fn onboarding_scenes_whitelist_and_dedup() {
+        let fixtures = auth_fixtures();
+        let response = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/onboarding/scenes",
+            &fixtures.session,
+            json!({"scenes": ["web", "ddns", "web"]}),
+        ));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["scenes"], json!(["web", "ddns"]));
+        assert_eq!(body["scenePending"], false);
+        assert_eq!(body["pending"], true, "scenes 不会自动 dismiss");
+
+        let rejected = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/onboarding/scenes",
+            &fixtures.session,
+            json!({"scenes": ["bogus"]}),
+        ));
+        assert_eq!(rejected.status, 400);
+
+        let skipped = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/onboarding/scenes",
+            &fixtures.session,
+            json!({"scenes": []}),
+        ));
+        assert_eq!(json_body(&skipped)["scenes"], json!([]));
+    }
+
+    #[test]
+    fn onboarding_done_regex_and_dedup() {
+        let fixtures = auth_fixtures();
+        let add = |item: &str| {
+            fixtures.handler.handle(&bearer_json(
+                "POST",
+                "/api/system/onboarding/done",
+                &fixtures.session,
+                json!({"item": item}),
+            ))
+        };
+        assert_eq!(add("self-check").status, 200);
+        let duplicate = add("self-check");
+        assert_eq!(duplicate.status, 200);
+        assert_eq!(json_body(&duplicate)["done"], json!(["self-check"]));
+        assert_eq!(add("a".repeat(32).as_str()).status, 200);
+        for invalid in ["", "Upper", "a b", "1abc", "a".repeat(33).as_str()] {
+            assert_eq!(add(invalid).status, 400, "item={invalid:?}");
+        }
+    }
+
+    #[test]
+    fn onboarding_done_enforces_max_32_items() {
+        let fixtures = auth_fixtures();
+        let mut last = None;
+        for index in 0..32 {
+            last = Some(fixtures.handler.handle(&bearer_json(
+                "POST",
+                "/api/system/onboarding/done",
+                &fixtures.session,
+                json!({"item": format!("item-{index:02}")}),
+            )));
+        }
+        let last = last.unwrap();
+        assert_eq!(last.status, 200);
+        assert_eq!(json_body(&last)["done"].as_array().unwrap().len(), 32);
+        let overflow = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/onboarding/done",
+            &fixtures.session,
+            json!({"item": "item-32"}),
+        ));
+        assert_eq!(overflow.status, 400);
+    }
+
+    #[test]
+    fn onboarding_state_persists_and_reloads() {
+        let fixtures = auth_fixtures();
+        let dir = fixture_config_dir(&fixtures);
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_json(
+                    "POST",
+                    "/api/system/onboarding/scenes",
+                    &fixtures.session,
+                    json!({"scenes": ["mesh", "files"]}),
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer_json(
+                    "POST",
+                    "/api/system/onboarding/done",
+                    &fixtures.session,
+                    json!({"item": "net-check"}),
+                ))
+                .status,
+            200
+        );
+        let raw = Store::open(&dir)
+            .unwrap()
+            .load_raw(ONBOARDING_NAME)
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.contains("mesh"), "{text}");
+        assert!(text.contains("net-check"), "{text}");
+
+        let reloaded = AppHandler::load_onboarding(&App::new(Options::new(dir)).unwrap()).unwrap();
+        assert_eq!(reloaded.scenes, vec!["mesh".to_owned(), "files".to_owned()]);
+        assert_eq!(reloaded.done, vec!["net-check".to_owned()]);
+        assert!(!reloaded.scene_pending);
+    }
+
+    #[test]
+    fn onboarding_endpoints_auth_matrix() {
+        let fixtures = auth_fixtures();
+        let paths = [
+            "/api/system/onboarding",
+            "/api/system/onboarding/dismiss",
+            "/api/system/onboarding/done",
+            "/api/system/onboarding/scenes",
+        ];
+        for path in paths {
+            let method = if path == "/api/system/onboarding" {
+                "GET"
+            } else {
+                "POST"
+            };
+            let admin = match path {
+                "/api/system/onboarding/done" => {
+                    bearer_json(method, path, &fixtures.session, json!({"item": "check"}))
+                }
+                "/api/system/onboarding/scenes" => {
+                    bearer_json(method, path, &fixtures.session, json!({"scenes": []}))
+                }
+                _ => bearer(method, path, &fixtures.session),
+            };
+            assert_eq!(
+                fixtures.handler.handle(&Request::new(method, path)).status,
+                401,
+                "{path}"
+            );
+            for token in [
+                &fixtures.status_token,
+                &fixtures.logs_token,
+                &fixtures.viewer,
+            ] {
+                assert_eq!(
+                    fixtures.handler.handle(&bearer(method, path, token)).status,
+                    403,
+                    "{path}"
+                );
+            }
+            assert_eq!(fixtures.handler.handle(&admin).status, 200, "{path}");
+        }
     }
 }
