@@ -1,8 +1,10 @@
 //! Go `internal/modules/perf` 的 Rust 实现：采样、环形历史、告警规则 CRUD 与状态输出。
 //!
-//! 采样源通过 [`HostSource`] 抽象注入；默认实现返回占位数据，不读取 `/proc` 或执行命令。
+//! 采样源通过 [`HostSource`] 抽象注入；默认实现返回占位数据，不读取 `/proc` 或执行命令，
+//! 生产装配改用读取 `/proc` 的 [`SystemSource`]，并按 Go 的 5 秒周期持续采样。
 
 mod config;
+mod proc_source;
 mod runtime;
 
 pub use config::{
@@ -10,6 +12,7 @@ pub use config::{
     HostSnapshot, MetricDef, ProcessSample, Rule, SiteSample, MAX_RULES, METRICS, METRIC_HOST_CPU,
     METRIC_HOST_MEM, METRIC_PROC_CPU, METRIC_SITE_5XX, OP_GE, OP_GT, OP_LE, OP_LT, UNKNOWN,
 };
+pub use proc_source::SystemSource;
 pub use runtime::{
     metric_value, overview, prometheus_samples, AlertState, Engine, Overview, Point, Ring, Sample,
 };
@@ -22,12 +25,16 @@ use gately_module::{
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ID: &str = "perf";
 pub const TITLE: &str = "性能监控";
 const HISTORY_CAPACITY: usize = 12_000;
+/// Go perf `sampleInterval`：每 5 秒采样一次。
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 主机采样源；真实实现可读取 /proc 或执行系统命令。
 pub trait HostSource: Send + Sync {
@@ -59,6 +66,8 @@ struct State {
     sites: Vec<SiteSample>,
     procs: Vec<ProcessSample>,
     started: bool,
+    stop: Arc<AtomicBool>,
+    sampler: Option<JoinHandle<()>>,
 }
 
 impl Default for State {
@@ -74,6 +83,8 @@ impl Default for State {
             sites: Vec::new(),
             procs: Vec::new(),
             started: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            sampler: None,
         }
     }
 }
@@ -419,13 +430,43 @@ impl ModuleTrait for Module {
 
     fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
         let _ = runtime;
-        Self::lock(&self.state).started = true;
+        let stop = {
+            let mut state = Self::lock(&self.state);
+            if state.started {
+                return Ok(());
+            }
+            state.started = true;
+            state.stop.store(false, Ordering::Relaxed);
+            Arc::clone(&state.stop)
+        };
+        // 首屏立即有一条采样，之后按 Go 的 5 秒周期持续更新差值与告警。
         self.sample_once();
+        let worker = Module {
+            state: Arc::clone(&self.state),
+        };
+        let handle = thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(SAMPLE_INTERVAL);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                worker.sample_once();
+            }
+        });
+        Self::lock(&self.state).sampler = Some(handle);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), ModuleError> {
-        Self::lock(&self.state).started = false;
+        let handle = {
+            let mut state = Self::lock(&self.state);
+            state.started = false;
+            state.stop.store(true, Ordering::Relaxed);
+            state.sampler.take()
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
         Ok(())
     }
 
@@ -661,6 +702,19 @@ mod tests {
         assert!(samples
             .iter()
             .any(|sample| sample.name == "gately_host_cpu_usage_percent"));
+    }
+
+    #[test]
+    fn start_spawns_sampler_and_stop_joins_it() {
+        let mut module = Module::new();
+        let runtime = Runtime::new();
+        module.start(&runtime).unwrap();
+        assert!(Module::lock(&module.state).started);
+        assert!(Module::lock(&module.state).sampler.is_some());
+        module.stop().unwrap();
+        let state = Module::lock(&module.state);
+        assert!(!state.started);
+        assert!(state.sampler.is_none());
     }
 
     #[test]

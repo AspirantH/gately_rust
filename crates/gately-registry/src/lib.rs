@@ -35,7 +35,7 @@ use gately_notify::Module as NotifyModule;
 #[cfg(not(feature = "no_ntfy"))]
 use gately_ntfy::Module as NtfyModule;
 #[cfg(not(feature = "no_perf"))]
-use gately_perf::Module as PerfModule;
+use gately_perf::{Module as PerfModule, SystemSource};
 use gately_portforward::Module as PortForwardModule;
 #[cfg(not(feature = "no_protoroute"))]
 use gately_protoroute::Module as ProtoRouteModule;
@@ -59,6 +59,8 @@ use gately_webterminal::Module as WebTerminalModule;
 use gately_wol::Module as WolModule;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(not(feature = "no_perf"))]
+use std::sync::Arc;
 
 #[cfg(all(feature = "no_storage", not(feature = "no_backup")))]
 compile_error!("backup 依赖 storage：请同时启用 no_backup，或保留 storage 模块");
@@ -431,8 +433,10 @@ fn wol_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
 }
 
 #[cfg(not(feature = "no_perf"))]
-fn perf_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
-    Box::new(PerfModule::new())
+fn perf_module(wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    Box::new(PerfModule::with_source(Arc::new(SystemSource::new(
+        wiring.config_dir.clone(),
+    ))))
 }
 
 #[cfg(not(feature = "no_ntfy"))]
