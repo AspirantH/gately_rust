@@ -185,6 +185,13 @@ pub struct AppHandler {
     probe_inflight: Mutex<usize>,
     /// probe 的外部依赖；生产使用真实 TCP/curl，测试注入假实现。
     probe_deps: Mutex<ProbeDeps>,
+    /// `GET /api/system/update` 与 `GET /api/system/update/state` 的检查结果缓存；
+    /// 首次使用时从配置目录的 `update-check.json` 读取。
+    update_cache: Mutex<Option<UpdateCache>>,
+    /// 更新检查的外部依赖；生产使用 curl 匿名 GET，测试注入假实现。
+    update_deps: Mutex<UpdateDeps>,
+    /// 更新检查互斥锁；对应 Go 的 `updCheckMu`，并发请求只访问一次 GitHub。
+    update_check_lock: Mutex<()>,
 }
 
 impl AppHandler {
@@ -199,6 +206,9 @@ impl AppHandler {
             public_ip_cache: Mutex::new(None),
             probe_inflight: Mutex::new(0),
             probe_deps: Mutex::new(ProbeDeps::default()),
+            update_cache: Mutex::new(None),
+            update_deps: Mutex::new(UpdateDeps::default()),
+            update_check_lock: Mutex::new(()),
         }
     }
 
@@ -229,6 +239,9 @@ impl AppHandler {
             public_ip_cache: Mutex::new(None),
             probe_inflight: Mutex::new(0),
             probe_deps: Mutex::new(ProbeDeps::default()),
+            update_cache: Mutex::new(None),
+            update_deps: Mutex::new(UpdateDeps::default()),
+            update_check_lock: Mutex::new(()),
         }
     }
 
@@ -416,6 +429,8 @@ impl AppHandler {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
                     "/api/system/public-ip" => Some(self.handle_public_ip()),
+                    "/api/system/update" => Some(self.handle_check_update(&app, request)),
+                    "/api/system/update/state" => Some(self.handle_update_state(&app)),
                     "/api/system/onboarding" => Some(self.handle_onboarding(&app)),
                     "/api/system/security" => {
                         let snapshot = self.account_snapshot();
@@ -1141,6 +1156,19 @@ impl AppHandler {
             .probe_deps
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = deps;
+    }
+
+    /// 测试注入点：整组替换更新检查依赖，测试期间不会访问公网。
+    #[cfg(test)]
+    fn set_update_deps(&self, deps: UpdateDeps) {
+        *self
+            .update_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = deps;
+        *self
+            .update_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     fn handle_restart(&self, app: &mut App, request: &Request) -> Response {
@@ -5516,15 +5544,907 @@ impl AppHandler {
     }
 }
 
+// ---- 检查新版本与安全公告 ----
+//
+// 对应 Go `internal/app/updatecheck.go`。缓存只保存 GitHub 上的原始信息，
+// 是否有更新、是否受安全问题影响在读取时按当前版本计算，升级后无需重新检查。
+
+const UPDATE_CHECK_NAME: &str = "update-check";
+const RELEASES_API: &str = "https://api.github.com/repos/wangwanjie/gately/releases?per_page=100";
+const ADVISORIES_API: &str =
+    "https://api.github.com/repos/wangwanjie/gately/security-advisories?state=published&per_page=100";
+const MAX_RELEASES_BODY: usize = 8 << 20;
+const MAX_ADVISORIES_BODY: usize = 4 << 20;
+const MAX_NOTES_BYTES: usize = 64 << 10;
+const MAX_ADVISORY_SUMMARY: usize = 300;
+const SELF_PACKAGE: &str = "github.com/wangwanjie/gately";
+const REPO_URL: &str = "https://github.com/wangwanjie/gately";
+const GO_ZERO_TIME: &str = "0001-01-01T00:00:00Z";
+const MANUAL_CHECK_MIN_GAP: Duration = Duration::from_secs(30);
+const UPDATE_CHECK_TIMEOUT_SECS: u64 = 60;
+
+/// 一个发布版本的摘要；时间以 RFC3339 字符串保存，空串表示 Go 的零值时间。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ReleaseBrief {
+    version: String,
+    url: String,
+    #[serde(
+        serialize_with = "serialize_go_time",
+        deserialize_with = "deserialize_update_time"
+    )]
+    published_at: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AdvisoryRange {
+    vulnerable: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    patched: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SecurityAdvisory {
+    id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    cve: String,
+    summary: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    severity: String,
+    url: String,
+    #[serde(
+        serialize_with = "serialize_go_time",
+        deserialize_with = "deserialize_update_time"
+    )]
+    published_at: String,
+    ranges: Vec<AdvisoryRange>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UpdateNotified {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    version: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    security: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    programs: HashMap<String, String>,
+}
+
+/// 对应 Go `updateCache`，保存在配置目录的 `update-check.json`。
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct UpdateCache {
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_update_time"
+    )]
+    checked_at: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_update_time"
+    )]
+    failed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest: Option<ReleaseBrief>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    notes: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    security_releases: Vec<ReleaseBrief>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    advisories: Vec<SecurityAdvisory>,
+    notified: UpdateNotified,
+}
+
+type UpdateFetch = dyn Fn(&str, &str) -> Result<(u16, Vec<u8>), String> + Send + Sync;
+type UpdateClock = dyn Fn() -> SystemTime + Send + Sync;
+
+/// 更新检查依赖：HTTP fetch 与时钟都可注入，测试不访问公网。
+#[derive(Clone)]
+struct UpdateDeps {
+    fetch: Arc<UpdateFetch>,
+    now: Arc<UpdateClock>,
+}
+
+impl Default for UpdateDeps {
+    fn default() -> Self {
+        Self {
+            fetch: Arc::new(real_update_fetch),
+            now: Arc::new(SystemTime::now),
+        }
+    }
+}
+
+/// 生产 fetch：系统 curl 匿名 GET，只设置 Accept，不附加 Authorization/Cookie。
+/// `-q` 忽略用户 .curlrc，避免其中配置的请求头泄漏到 GitHub。
+fn real_update_fetch(url: &str, proxy: &str) -> Result<(u16, Vec<u8>), String> {
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut command = Command::new(program);
+    command.arg("-q").args([
+        "-sS",
+        "-L",
+        "--max-time",
+        &UPDATE_CHECK_TIMEOUT_SECS.to_string(),
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-w",
+        "\n%{http_code}",
+    ]);
+    let proxy = proxy.trim();
+    if !proxy.is_empty() {
+        command.arg("--proxy").arg(proxy);
+    }
+    let output = command
+        .arg(url)
+        .output()
+        .map_err(|error| format!("无法访问 GitHub: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "无法访问 GitHub: {}",
+            if stderr.is_empty() {
+                "curl 执行失败"
+            } else {
+                &stderr
+            }
+        ));
+    }
+    let mut bytes = output.stdout;
+    let split = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or_else(|| "无法访问 GitHub: 响应缺少状态码".to_owned())?;
+    let code = String::from_utf8_lossy(&bytes[split + 1..])
+        .trim()
+        .to_owned();
+    bytes.truncate(split);
+    let status: u16 = code
+        .parse()
+        .map_err(|_| "无法访问 GitHub: 无效状态码".to_owned())?;
+    Ok((status, bytes))
+}
+
+fn get_github_json<T: serde::de::DeserializeOwned>(
+    deps: &UpdateDeps,
+    url: &str,
+    limit: usize,
+    proxy: &str,
+) -> Result<T, String> {
+    let (status, data) = (deps.fetch)(url, proxy)?;
+    if status != 200 {
+        return Err(format!("GitHub 返回 {status}"));
+    }
+    if data.len() > limit {
+        return Err("GitHub 返回的数据过大，已忽略".to_owned());
+    }
+    serde_json::from_slice(&data).map_err(|error| format!("解析版本信息失败: {error}"))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GhRelease {
+    tag_name: String,
+    html_url: String,
+    body: String,
+    draft: bool,
+    prerelease: bool,
+    published_at: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GhAdvisory {
+    ghsa_id: String,
+    cve_id: Option<String>,
+    summary: String,
+    severity: String,
+    state: String,
+    published_at: String,
+    withdrawn_at: Option<String>,
+    vulnerabilities: Vec<GhVuln>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GhVuln {
+    package: GhPackage,
+    vulnerable_version_range: String,
+    patched_versions: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GhPackage {
+    name: String,
+}
+
+fn update_split_time(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
+        Err(error) => {
+            let duration = error.duration();
+            let secs = duration.as_secs() as i64;
+            let nanos = duration.subsec_nanos();
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (-(secs + 1), 1_000_000_000 - nanos)
+            }
+        }
+    }
+}
+
+fn update_time_from_parts(secs: i64, nanos: u32) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, nanos)
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(nanos as u64)
+    }
+}
+
+fn update_civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (
+        year + if month <= 2 { 1 } else { 0 },
+        month as u32,
+        day as u32,
+    )
+}
+
+fn update_days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn update_format_rfc3339(time: SystemTime) -> String {
+    let (secs, nanos) = update_split_time(time);
+    let days = secs.div_euclid(86_400);
+    let seconds_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = update_civil_from_days(days);
+    if !(1..=9999).contains(&year) {
+        return String::new();
+    }
+    let hour = seconds_of_day / 3600;
+    let minute = seconds_of_day % 3600 / 60;
+    let second = seconds_of_day % 60;
+    let mut out = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    if nanos != 0 {
+        let fraction = format!("{nanos:09}");
+        out.push('.');
+        out.push_str(fraction.trim_end_matches('0'));
+    }
+    out.push('Z');
+    out
+}
+
+fn update_parse_rfc3339(value: &str) -> Option<SystemTime> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        value
+            .get(range)
+            .filter(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|part| part.parse().ok())
+    };
+    let year = i64::from(digits(0..4)?);
+    let month = digits(5..7)?;
+    let day = digits(8..10)?;
+    let hour = digits(11..13)?;
+    let minute = digits(14..16)?;
+    let second = digits(17..19)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    // Go 的零值时间不参与比较。
+    if year == 1 && month == 1 && day == 1 && hour == 0 && minute == 0 && second == 0 {
+        return None;
+    }
+    let mut index = 19;
+    let mut nanos = 0u32;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while bytes.get(index).is_some_and(|byte| byte.is_ascii_digit()) {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+        let fraction = &value[start..index];
+        let taken = fraction.len().min(9);
+        nanos = fraction[..taken].parse::<u32>().ok()?;
+        for _ in taken..9 {
+            nanos *= 10;
+        }
+    }
+    let offset = match bytes.get(index) {
+        Some(b'Z') => {
+            index += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            if index + 6 > bytes.len() || bytes[index + 3] != b':' {
+                return None;
+            }
+            let hours = i64::from(digits(index + 1..index + 3)?);
+            let minutes = i64::from(digits(index + 4..index + 6)?);
+            index += 6;
+            let offset = hours * 3600 + minutes * 60;
+            if *sign == b'-' {
+                -offset
+            } else {
+                offset
+            }
+        }
+        _ => return None,
+    };
+    if index != bytes.len() {
+        return None;
+    }
+    let local = update_days_from_civil(year, month, day) * 86_400
+        + i64::from(hour) * 3600
+        + i64::from(minute) * 60
+        + i64::from(second);
+    Some(update_time_from_parts(local - offset, nanos))
+}
+
+fn normalize_update_time(value: &str) -> String {
+    update_parse_rfc3339(value)
+        .map(update_format_rfc3339)
+        .unwrap_or_default()
+}
+
+fn serialize_go_time<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(if value.is_empty() {
+        GO_ZERO_TIME
+    } else {
+        value
+    })
+}
+
+fn deserialize_update_time<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    Ok(normalize_update_time(&value))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    nums: [u32; 4],
+    pre: String,
+}
+
+/// 版本号解析：去空格、去前导 v、截 `+` 元数据、拆 `-` 预发布，1~4 段补零。
+fn parse_version(input: &str) -> Option<ParsedVersion> {
+    let trimmed = input.trim();
+    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_meta = stripped.split_once('+').map_or(stripped, |(core, _)| core);
+    let (core, pre) = match without_meta.split_once('-') {
+        Some((core, pre)) => (core, pre),
+        None => (without_meta, ""),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = [0u32; 4];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        nums[index] = part.parse().ok()?;
+    }
+    Some(ParsedVersion {
+        nums,
+        pre: pre.to_owned(),
+    })
+}
+
+fn compare_versions(a: &ParsedVersion, b: &ParsedVersion) -> std::cmp::Ordering {
+    for index in 0..4 {
+        match a.nums[index].cmp(&b.nums[index]) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.pre.cmp(&b.pre),
+    }
+}
+
+fn parse_loose_version(value: &str) -> Option<ParsedVersion> {
+    parse_version(value)
+}
+
+fn version_parsed_in_range(version: &ParsedVersion, range: &str) -> Option<bool> {
+    let range = range.trim();
+    if range.is_empty() {
+        return None;
+    }
+    for condition in range.split(',') {
+        let condition = condition.trim();
+        let mut op = "=";
+        let mut rest = condition;
+        for candidate in [">=", "<=", "==", ">", "<", "="] {
+            if let Some(tail) = rest.strip_prefix(candidate) {
+                op = candidate;
+                rest = tail.trim();
+                break;
+            }
+        }
+        let bound = parse_loose_version(rest)?;
+        let ordering = compare_versions(version, &bound);
+        use std::cmp::Ordering;
+        let hit = match op {
+            ">=" => ordering != Ordering::Less,
+            ">" => ordering == Ordering::Greater,
+            "<=" => ordering != Ordering::Greater,
+            "<" => ordering == Ordering::Less,
+            _ => ordering == Ordering::Equal,
+        };
+        if !hit {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn advisory_affects(advisory: &SecurityAdvisory, parsed: &ParsedVersion) -> bool {
+    for range in &advisory.ranges {
+        match version_parsed_in_range(parsed, &range.vulnerable) {
+            Some(true) => return true,
+            Some(false) => continue,
+            None => {
+                let patched = range.patched.split(',').next().unwrap_or("").trim();
+                if let Some(fixed) = parse_loose_version(patched) {
+                    if compare_versions(parsed, &fixed) == std::cmp::Ordering::Less {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn version_newer(a: &str, b: &str) -> bool {
+    let (Some(va), Some(vb)) = (parse_version(a), parse_version(b)) else {
+        return false;
+    };
+    compare_versions(&va, &vb) == std::cmp::Ordering::Greater
+}
+
+fn version_comparable(a: &str, b: &str) -> bool {
+    parse_version(a).is_some() && parse_version(b).is_some()
+}
+
+/// git describe 生成的版本号按标签本身比较，否则会被当成标签的预发布版。
+fn release_base(current: &str) -> String {
+    static DESCRIBE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = DESCRIBE_RE.get_or_init(|| {
+        regex::Regex::new(r"^(v?\d+(?:\.\d+){2,3})(?:-\d+-g[0-9a-f]{4,40})?(?:-dirty)?$")
+            .expect("内置正则不会失败")
+    });
+    let trimmed = current.trim();
+    re.captures(trimmed)
+        .and_then(|captures| captures.get(1))
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_else(|| current.to_owned())
+}
+
+fn truncate_utf8(value: &str, limit: usize) -> String {
+    if value.len() <= limit {
+        return value.to_owned();
+    }
+    let mut end = limit;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+fn truncate_chars(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_owned();
+    }
+    let mut out: String = value.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+fn release_url(tag: &str, raw: &str) -> String {
+    if raw.starts_with(&format!("{REPO_URL}/releases/"))
+        && !raw
+            .chars()
+            .any(|ch| matches!(ch, ' ' | '"' | '\'' | '<' | '>'))
+    {
+        return raw.to_owned();
+    }
+    format!("{REPO_URL}/releases/tag/{tag}")
+}
+
+/// 1~4 级标题中的安全章节；跳过代码块，兼容 CRLF。
+fn has_security_section(body: &str) -> bool {
+    static HEADING_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = HEADING_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^#{1,4}[ \t]+(?:security(?:[ \t]+(?:fix|update|harden|advisor|patch|issue|vulnerab)|[ \t]*(?:$|[/:|（：-]))|安全修复|安全加固|安全更新|安全问题)",
+        )
+        .expect("内置正则不会失败")
+    });
+    let mut fence: Option<String> = None;
+    for line in body.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if let Some(active) = &fence {
+            if trimmed.starts_with(active.as_str()) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(trimmed[..3].to_owned());
+            continue;
+        }
+        if re.is_match(line) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct FetchedUpdate {
+    latest: ReleaseBrief,
+    notes: String,
+    security_releases: Vec<ReleaseBrief>,
+    advisories: Vec<SecurityAdvisory>,
+    advisories_error: Option<String>,
+}
+
+fn parse_releases(list: Vec<GhRelease>) -> (Option<ReleaseBrief>, String, Vec<ReleaseBrief>) {
+    let mut latest: Option<ReleaseBrief> = None;
+    let mut notes = String::new();
+    let mut security = Vec::new();
+    for release in list {
+        if release.draft || release.prerelease || parse_version(&release.tag_name).is_none() {
+            continue;
+        }
+        let brief = ReleaseBrief {
+            version: release.tag_name.clone(),
+            url: release_url(&release.tag_name, &release.html_url),
+            published_at: normalize_update_time(&release.published_at),
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|current| version_newer(&release.tag_name, &current.version))
+        {
+            latest = Some(brief.clone());
+            notes = truncate_utf8(&release.body, MAX_NOTES_BYTES);
+        }
+        if has_security_section(&release.body) {
+            security.push(brief);
+        }
+    }
+    (latest, notes, security)
+}
+
+fn parse_advisories(list: Vec<GhAdvisory>) -> Vec<SecurityAdvisory> {
+    static GHSA_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static CVE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let ghsa_re = GHSA_RE.get_or_init(|| {
+        regex::Regex::new(r"^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$").expect("内置正则不会失败")
+    });
+    let cve_re =
+        CVE_RE.get_or_init(|| regex::Regex::new(r"^CVE-\d{4}-\d{4,}$").expect("内置正则不会失败"));
+    let mut out = Vec::new();
+    for advisory in list {
+        if advisory.withdrawn_at.is_some()
+            || (!advisory.state.is_empty() && advisory.state != "published")
+            || !ghsa_re.is_match(&advisory.ghsa_id)
+        {
+            continue;
+        }
+        let mut item = SecurityAdvisory {
+            id: advisory.ghsa_id.clone(),
+            summary: truncate_chars(advisory.summary.trim(), MAX_ADVISORY_SUMMARY),
+            url: format!("{REPO_URL}/security/advisories/{}", advisory.ghsa_id),
+            published_at: normalize_update_time(&advisory.published_at),
+            ..SecurityAdvisory::default()
+        };
+        if let Some(cve) = advisory.cve_id.as_deref() {
+            if cve.len() <= 32 && cve_re.is_match(cve) {
+                item.cve = cve.to_owned();
+            }
+        }
+        match advisory.severity.to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" | "critical" => {
+                item.severity = advisory.severity.to_ascii_lowercase()
+            }
+            _ => {}
+        }
+        for vuln in advisory.vulnerabilities {
+            let name = vuln.package.name.trim();
+            if !name.is_empty() && !name.eq_ignore_ascii_case(SELF_PACKAGE) {
+                continue;
+            }
+            item.ranges.push(AdvisoryRange {
+                vulnerable: vuln.vulnerable_version_range.trim().to_owned(),
+                patched: vuln.patched_versions.trim().to_owned(),
+            });
+        }
+        if !item.ranges.is_empty() {
+            out.push(item);
+        }
+        if out.len() >= 100 {
+            break;
+        }
+    }
+    out
+}
+
+fn fetch_update_info(deps: &UpdateDeps, proxy: &str) -> Result<FetchedUpdate, String> {
+    let releases: Vec<GhRelease> = get_github_json(deps, RELEASES_API, MAX_RELEASES_BODY, proxy)?;
+    let (latest, notes, security_releases) = parse_releases(releases);
+    let latest = latest.ok_or_else(|| "GitHub 上没有找到正式版本".to_owned())?;
+    let advisories: Result<Vec<GhAdvisory>, String> =
+        get_github_json(deps, ADVISORIES_API, MAX_ADVISORIES_BODY, proxy);
+    // 公告失败只忽略公告、保留旧公告，不使整个检查失败。
+    let (advisories, advisories_error) = match advisories {
+        Ok(list) => (parse_advisories(list), None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    Ok(FetchedUpdate {
+        latest,
+        notes,
+        security_releases,
+        advisories,
+        advisories_error,
+    })
+}
+
+fn load_update_cache(app: &App) -> UpdateCache {
+    let Ok(store) = Store::open(app.config_dir()) else {
+        return UpdateCache::default();
+    };
+    let Ok(Some(bytes)) = store.load_raw(UPDATE_CHECK_NAME) else {
+        return UpdateCache::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// 按当前版本计算结果；字段与 Go `updateView` 一致，未检查过的版本字段为空。
+fn update_view(cache: &UpdateCache, current: &str, auto_check: bool) -> Value {
+    let base = release_base(current);
+    let current_parsed = parse_version(&base);
+    let mut view = json!({
+        "autoCheck": auto_check,
+        "current": current,
+        "latest": "",
+        "url": "",
+        "notes": "",
+        "hasUpdate": false,
+        "comparable": false,
+        "security": false,
+        "advisories": [],
+        "securityReleases": [],
+        "selfUpgrade": {"supported": false},
+    });
+    if !cache.checked_at.is_empty() {
+        view["checkedAt"] = json!(cache.checked_at);
+    }
+    if !cache.error.is_empty() {
+        view["error"] = json!(cache.error);
+    }
+    if !cache.failed_at.is_empty() {
+        view["failedAt"] = json!(cache.failed_at);
+    }
+    let Some(latest) = cache.latest.as_ref() else {
+        return view;
+    };
+    view["latest"] = json!(latest.version);
+    view["url"] = json!(latest.url);
+    view["notes"] = json!(cache.notes);
+    if !latest.published_at.is_empty() {
+        view["publishedAt"] = json!(latest.published_at);
+    }
+    view["comparable"] = json!(version_comparable(&latest.version, &base));
+    view["hasUpdate"] = json!(version_newer(&latest.version, &base));
+    let Some(parsed) = current_parsed else {
+        return view;
+    };
+    let advisories: Vec<&SecurityAdvisory> = cache
+        .advisories
+        .iter()
+        .filter(|advisory| advisory_affects(advisory, &parsed))
+        .collect();
+    let releases: Vec<&ReleaseBrief> = cache
+        .security_releases
+        .iter()
+        .filter(|release| version_newer(&release.version, &base))
+        .collect();
+    view["security"] = json!(!advisories.is_empty() || !releases.is_empty());
+    view["advisories"] = json!(advisories);
+    view["securityReleases"] = json!(releases);
+    view
+}
+
+/// 距上次成功或失败不足 gap 时返回 `Some(上次错误)`；时间回拨视为已过期。
+/// 外层 `None` 表示未命中（应重新检查），内层 `None` 表示命中但上次成功。
+fn recent_update_result(
+    cache: &UpdateCache,
+    gap: Duration,
+    now: SystemTime,
+) -> Option<Option<String>> {
+    let checked = update_parse_rfc3339(&cache.checked_at);
+    let failed = update_parse_rfc3339(&cache.failed_at);
+    let last = match (checked, failed) {
+        (Some(checked), Some(failed)) => checked.max(failed),
+        (Some(checked), None) => checked,
+        (None, Some(failed)) => failed,
+        (None, None) => return None,
+    };
+    let since = now.duration_since(last).ok()?;
+    if since >= gap {
+        return None;
+    }
+    if !cache.error.is_empty()
+        && failed.is_some_and(|failed| checked.is_none_or(|checked| failed > checked))
+    {
+        return Some(Some(cache.error.clone()));
+    }
+    Some(None)
+}
+
+fn has_status_write(request: &Request) -> bool {
+    match request.identity.as_ref() {
+        // 未启用认证时与 Go 的无身份上下文一致，按管理员处理。
+        None => true,
+        Some(identity) if identity.role == ROLE_READONLY => false,
+        Some(identity) => matches_scopes(&identity.scopes, "status:write"),
+    }
+}
+
+impl AppHandler {
+    fn update_snapshot(&self, app: &App) -> UpdateCache {
+        let mut cached = self
+            .update_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cached.get_or_insert_with(|| load_update_cache(app)).clone()
+    }
+
+    fn save_update_cache(&self, app: &App, cache: UpdateCache) {
+        {
+            let mut cached = self
+                .update_cache
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *cached = Some(cache.clone());
+        }
+        let Ok(bytes) = serde_json::to_vec(&cache) else {
+            return;
+        };
+        if let Ok(store) = Store::open(app.config_dir()) {
+            let _ = store.save_raw(UPDATE_CHECK_NAME, &bytes);
+        }
+    }
+
+    /// `GET /api/system/update/state`：不访问网络，返回上次检查结果。
+    fn handle_update_state(&self, app: &App) -> Response {
+        let cache = self.update_snapshot(app);
+        json_response(update_view(
+            &cache,
+            env!("CARGO_PKG_VERSION"),
+            !app.settings().disable_update_check,
+        ))
+    }
+
+    /// `GET /api/system/update`：只读身份直接返回 state，不访问网络。
+    fn handle_check_update(&self, app: &App, request: &Request) -> Response {
+        if !has_status_write(request) {
+            return self.handle_update_state(app);
+        }
+        let (cache, error) = self.check_self(app, MANUAL_CHECK_MIN_GAP);
+        match error {
+            Some(error) => json_error(502, &error),
+            None => json_response(update_view(
+                &cache,
+                env!("CARGO_PKG_VERSION"),
+                !app.settings().disable_update_check,
+            )),
+        }
+    }
+
+    /// 对应 Go `checkSelf`：互斥检查，30 秒内重复请求直接返回缓存。
+    fn check_self(&self, app: &App, min_gap: Duration) -> (UpdateCache, Option<String>) {
+        let _guard = self
+            .update_check_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = self.update_snapshot(app);
+        let deps = self
+            .update_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let now = (deps.now)();
+        if let Some(error) = recent_update_result(&previous, min_gap, now) {
+            return (previous, error);
+        }
+        let (next, error) = match fetch_update_info(&deps, &app.settings().update_proxy) {
+            Ok(fetched) => {
+                let mut next = previous.clone();
+                next.checked_at = update_format_rfc3339(now);
+                next.error.clear();
+                next.failed_at.clear();
+                next.latest = Some(fetched.latest);
+                next.notes = fetched.notes;
+                next.security_releases = fetched.security_releases;
+                if fetched.advisories_error.is_none() {
+                    next.advisories = fetched.advisories;
+                }
+                (next, None)
+            }
+            Err(error) => {
+                let mut next = previous;
+                next.error = error.clone();
+                next.failed_at = update_format_rfc3339(now);
+                (next, Some(error))
+            }
+        };
+        self.save_update_cache(app, next.clone());
+        (next, error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        check_result_json, clock_result, compute_security, extract_public_ip, is_overlay_iface,
-        listen_exposed, nat_checks, parse_http_date, parse_probe_target, port_result,
-        public_ip_result, request_from_public, resolve_enabled, run_probe, run_self_check,
-        summary_has_issue, unix_now, validate_disabled, App, AppHandler, IfaceAddr, IpFamily,
+        advisory_affects, check_result_json, clock_result, compute_security, extract_public_ip,
+        has_security_section, is_overlay_iface, listen_exposed, nat_checks, parse_advisories,
+        parse_http_date, parse_probe_target, parse_releases, parse_version, port_result,
+        public_ip_result, release_base, request_from_public, resolve_enabled, run_probe,
+        run_self_check, summary_has_issue, unix_now, validate_disabled, version_parsed_in_range,
+        AdvisoryRange, App, AppHandler, GhAdvisory, GhRelease, IfaceAddr, IpFamily,
         OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
-        PublicIPResult, RouteStatus, SelfCheckDeps, Snapshot, ONBOARDING_NAME, PROBE_MAX_INFLIGHT,
+        PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory, SelfCheckDeps, Snapshot,
+        UpdateCache, UpdateDeps, ADVISORIES_API, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
+        UPDATE_CHECK_NAME,
     };
     use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
@@ -9322,5 +10242,543 @@ mod tests {
         for thread in threads {
             assert_eq!(thread.join().unwrap(), 200);
         }
+    }
+
+    // ---------- /api/system/update 与 /api/system/update/state ----------
+
+    fn update_deps_with(
+        releases: Result<(u16, Vec<u8>), String>,
+        advisories: Result<(u16, Vec<u8>), String>,
+        calls: Arc<AtomicUsize>,
+        now: Arc<Mutex<SystemTime>>,
+    ) -> UpdateDeps {
+        UpdateDeps {
+            fetch: Arc::new(move |url, _proxy| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if url == RELEASES_API {
+                    releases.clone()
+                } else if url == ADVISORIES_API {
+                    advisories.clone()
+                } else {
+                    Err(format!("unexpected url: {url}"))
+                }
+            }),
+            now: Arc::new(move || *now.lock().unwrap()),
+        }
+    }
+
+    fn update_releases_body() -> Vec<u8> {
+        serde_json::to_vec(&json!([{
+            "tag_name": "v0.6.3",
+            "html_url": "https://github.com/wangwanjie/gately/releases/tag/v0.6.3",
+            "published_at": "2026-01-02T03:04:05Z",
+            "body": "## Security / 安全修复\n- fix",
+        }]))
+        .unwrap()
+    }
+
+    #[test]
+    fn update_endpoints_auth_matrix_and_readonly_never_fetch() {
+        let fixtures = auth_fixtures();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let deps = update_deps_with(
+            Ok((200, update_releases_body())),
+            Ok((200, b"[]".to_vec())),
+            Arc::clone(&calls),
+            Arc::new(Mutex::new(SystemTime::now())),
+        );
+        fixtures.handler.set_update_deps(deps);
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/system/update"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/update", "invalid"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/update", &fixtures.logs_token))
+                .status,
+            403
+        );
+        for token in [&fixtures.status_token, &fixtures.viewer] {
+            let response = fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/update", token));
+            assert_eq!(response.status, 200);
+            assert_eq!(json_body(&response)["latest"], "");
+        }
+        let state =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/update/state", &fixtures.viewer));
+        assert_eq!(state.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let admin =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/update", &fixtures.session));
+        assert_eq!(admin.status, 200);
+        assert_eq!(json_body(&admin)["latest"], "v0.6.3");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let state = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/system/update/state",
+            &fixtures.status_token,
+        ));
+        assert_eq!(state.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn update_manual_check_throttles_30_seconds_and_state_is_offline() {
+        let fixtures = auth_fixtures();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let now = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
+        let deps = update_deps_with(
+            Ok((200, update_releases_body())),
+            Ok((200, b"[]".to_vec())),
+            Arc::clone(&calls),
+            Arc::clone(&now),
+        );
+        fixtures.handler.set_update_deps(deps);
+        let admin = || bearer("GET", "/api/system/update", &fixtures.session);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        *now.lock().unwrap() += Duration::from_secs(10);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        *now.lock().unwrap() += Duration::from_secs(21);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let state = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/system/update/state",
+            &fixtures.session,
+        ));
+        assert_eq!(state.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // 系统时间回拨视为过期，必须重新检查。
+        *now.lock().unwrap() -= Duration::from_secs(3600);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn update_failure_returns_502_and_keeps_previous_cache() {
+        let fixtures = auth_fixtures();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let now = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
+        // 0=正常，1=公告失败（忽略），2=发布列表失败。
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_for_fetch = Arc::clone(&mode);
+        let calls_for_fetch = Arc::clone(&calls);
+        let now_for_clock = Arc::clone(&now);
+        fixtures.handler.set_update_deps(UpdateDeps {
+            fetch: Arc::new(move |url, _proxy| {
+                calls_for_fetch.fetch_add(1, Ordering::SeqCst);
+                match mode_for_fetch.load(Ordering::SeqCst) {
+                    0 if url == RELEASES_API => Ok((200, update_releases_body())),
+                    0 if url == ADVISORIES_API => Ok((200, b"[]".to_vec())),
+                    1 if url == RELEASES_API => Ok((200, update_releases_body())),
+                    1 if url == ADVISORIES_API => Err("GitHub 返回 500".to_owned()),
+                    2 => Err("GitHub 返回 403".to_owned()),
+                    _ => Err("unexpected url".to_owned()),
+                }
+            }),
+            now: Arc::new(move || *now_for_clock.lock().unwrap()),
+        });
+        let admin = || bearer("GET", "/api/system/update", &fixtures.session);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+
+        mode.store(1, Ordering::SeqCst);
+        *now.lock().unwrap() += Duration::from_secs(60);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 200);
+        let state = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/system/update/state",
+            &fixtures.session,
+        ));
+        assert_eq!(
+            json_body(&state)
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            ""
+        );
+
+        mode.store(2, Ordering::SeqCst);
+        *now.lock().unwrap() += Duration::from_secs(60);
+        let failed = fixtures.handler.handle(&admin());
+        assert_eq!(failed.status, 502);
+        let body = json_body(&failed);
+        assert!(body["error"].as_str().unwrap().contains("403"));
+
+        let state = fixtures.handler.handle(&bearer(
+            "GET",
+            "/api/system/update/state",
+            &fixtures.session,
+        ));
+        let body = json_body(&state);
+        assert_eq!(body["latest"], "v0.6.3");
+        assert!(body["notes"].as_str().unwrap().contains("安全修复"));
+        assert!(body["error"].as_str().unwrap().contains("403"));
+        assert!(body["failedAt"].is_string());
+        assert!(body["advisories"].is_array());
+        assert!(body["securityReleases"].is_array());
+
+        // 失败结果同样有 30 秒节流，重复点击不再访问 GitHub。
+        let before = calls.load(Ordering::SeqCst);
+        assert_eq!(fixtures.handler.handle(&admin()).status, 502);
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn update_release_parsing_and_security_sections() {
+        let (latest, notes, security) = parse_releases(vec![
+            GhRelease {
+                tag_name: "v0.7.0".into(),
+                draft: true,
+                body: "## Security / 安全修复".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.6.4-rc1".into(),
+                prerelease: true,
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "nightly".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.6.2.1".into(),
+                html_url: "https://evil.example/x".into(),
+                body: "## 中文\n### 安全入口改进\n说明".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.6.3".into(),
+                html_url: "https://github.com/wangwanjie/gately/releases/tag/v0.6.3".into(),
+                published_at: "2026-01-02T03:04:05.123456700Z".into(),
+                body: "中".repeat(64 * 1024),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.6.2".into(),
+                body: "## New / 新功能\n\n## Security / 安全加固\n- x".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.6.1".into(),
+                body: "## Security / 安全修复\n- y".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.5.5.2".into(),
+                body: "intro\n## Security fix / 安全修复".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.5.0".into(),
+                body: "### 安全修复\n- z".into(),
+                ..GhRelease::default()
+            },
+            GhRelease {
+                tag_name: "v0.4.0".into(),
+                body: "提到 security 但不是标题\n#### Securityfix".into(),
+                ..GhRelease::default()
+            },
+        ]);
+        let latest = latest.unwrap();
+        assert_eq!(latest.version, "v0.6.3");
+        assert_eq!(
+            latest.url,
+            "https://github.com/wangwanjie/gately/releases/tag/v0.6.3"
+        );
+        assert_eq!(latest.published_at, "2026-01-02T03:04:05.1234567Z");
+        assert!(notes.ends_with('…'));
+        assert!(notes.len() <= 64 * 1024 + "…".len());
+        assert!(notes.starts_with('中'));
+        let versions: Vec<&str> = security
+            .iter()
+            .map(|brief| brief.version.as_str())
+            .collect();
+        assert_eq!(versions, ["v0.6.2", "v0.6.1", "v0.5.5.2", "v0.5.0"]);
+        assert_eq!(
+            security[0].url,
+            "https://github.com/wangwanjie/gately/releases/tag/v0.6.2"
+        );
+
+        let (_, _, external) = parse_releases(vec![GhRelease {
+            tag_name: "v0.6.2.1".into(),
+            html_url: "https://evil.example/x".into(),
+            body: "## Security".into(),
+            ..GhRelease::default()
+        }]);
+        assert_eq!(
+            external[0].url,
+            "https://github.com/wangwanjie/gately/releases/tag/v0.6.2.1"
+        );
+
+        for (body, want) in [
+            ("## Security", true),
+            ("## Security / 安全修复\r\n- x", true),
+            ("### Security updates and fixes", true),
+            ("## Security: CVE-2026-1", true),
+            ("#### SECURITY", true),
+            ("intro\n\n### 安全问题修复\n- x", true),
+            ("## 安全更新", true),
+            ("## Security entrance / 安全入口", false),
+            ("### 安全入口改进", false),
+            ("## Securityfix", false),
+            ("##Security", false),
+            ("##### Security", false),
+            ("  text mentions ## Security inline", false),
+            ("```bash\n# security settings\n```", false),
+            ("~~~\n## Security\n~~~", false),
+            ("```\ncode\n```\n## Security / 安全修复", true),
+            ("", false),
+        ] {
+            assert_eq!(has_security_section(body), want, "body={body}");
+        }
+    }
+
+    #[test]
+    fn update_version_ranges_and_release_base() {
+        for (version, range, inside) in [
+            ("0.6.0.4", "<= 0.6.0.4", Some(true)),
+            ("v0.6.0.3", "<= 0.6.0.4", Some(true)),
+            ("0.6.1", "<= 0.6.0.4", Some(false)),
+            ("0.5.9", ">= 0.5.0, < 0.6.1", Some(true)),
+            ("0.6.0", "<0.6.1,>=0.5.0", Some(true)),
+            ("0.6.0.2", ">= v0.6.0.1, <= v0.6.0.4", Some(true)),
+            ("0.6.0", ">= 0.6.0.1, <= 0.6.0.4", Some(false)),
+            ("0.6.0", "= 0.6", Some(true)),
+            ("0.6.1", "0.6.1", Some(true)),
+            ("0.6.0.1", "== 0.6.0", Some(false)),
+            ("0.6.1-rc1", "< 0.6.1", Some(true)),
+            ("0.6.1", "< 0.6.1-rc1", Some(false)),
+            ("0.6.1", "", None),
+            ("0.6.1", "<= latest", None),
+            ("0.6.1", ">= 0.5.0, <", None),
+            ("0.6.0", "!= 0.6.0", None),
+            ("0.6.0", ", < 0.6.1", None),
+        ] {
+            let parsed = parse_version(version).unwrap();
+            assert_eq!(
+                version_parsed_in_range(&parsed, range),
+                inside,
+                "{version} in {range}"
+            );
+        }
+
+        let advisory = SecurityAdvisory {
+            ranges: vec![
+                AdvisoryRange {
+                    vulnerable: ">= 0.3.0, < 0.4.0".into(),
+                    patched: "0.4.0".into(),
+                },
+                AdvisoryRange {
+                    vulnerable: ">= 0.5.0, <= 0.6.0.4".into(),
+                    patched: "0.6.1".into(),
+                },
+            ],
+            ..SecurityAdvisory::default()
+        };
+        for (version, want) in [
+            ("0.3.5", true),
+            ("0.4.2", false),
+            ("0.6.0.4", true),
+            ("0.6.1", false),
+            ("0.2.0", false),
+        ] {
+            assert_eq!(
+                advisory_affects(&advisory, &parse_version(version).unwrap()),
+                want,
+                "{version}"
+            );
+        }
+        let fallback = SecurityAdvisory {
+            ranges: vec![AdvisoryRange {
+                vulnerable: "all versions".into(),
+                patched: "0.6.1, 0.5.9.3".into(),
+            }],
+            ..SecurityAdvisory::default()
+        };
+        assert!(advisory_affects(
+            &fallback,
+            &parse_version("0.6.0").unwrap()
+        ));
+        assert!(!advisory_affects(
+            &SecurityAdvisory::default(),
+            &parse_version("0.1.0").unwrap()
+        ));
+
+        for (input, want) in [
+            (" v0.6.3-5-g3cefa6e7 ", "v0.6.3"),
+            ("v0.6.3-dirty", "v0.6.3"),
+            ("v0.6.3-12-g3cefa6e-dirty", "v0.6.3"),
+            ("v0.6.2.1-1-gabcd", "v0.6.2.1"),
+            ("v0.6.3-5-gXYZ", "v0.6.3-5-gXYZ"),
+            ("v0.6.3-rc1", "v0.6.3-rc1"),
+        ] {
+            assert_eq!(release_base(input), want, "input={input}");
+        }
+        assert!(parse_version("dev").is_none());
+        assert!(parse_version("v1.2.3.4.5").is_none());
+        assert_eq!(parse_version("  v0.6.3-rc1+meta ").unwrap().pre, "rc1");
+        assert_eq!(parse_version("  v0.6.3+meta-rc1 ").unwrap().pre, "");
+    }
+
+    #[test]
+    fn update_advisory_filtering_matches_go_rules() {
+        let raw = r#"[
+          {"ghsa_id":"GHSA-m6h7-mm5r-r53q","cve_id":null,"html_url":"https://evil.example","summary":"  Docker read-only leak  ","severity":"medium","state":"published","published_at":"2026-01-01T00:00:00Z","vulnerabilities":[{"package":{"ecosystem":"go","name":"github.com/wangwanjie/gately"},"vulnerable_version_range":"<= 0.6.0.4","patched_versions":"0.6.1"}]},
+          {"ghsa_id":"GHSA-aaaa-bbbb-cccc","cve_id":"CVE-2026-1","summary":"withdrawn","withdrawn_at":"2026-10-01T00:00:00Z","vulnerabilities":[{"package":{"name":""},"vulnerable_version_range":"< 1.0.0"}]},
+          {"ghsa_id":"<script>","summary":"bad id","vulnerabilities":[{"vulnerable_version_range":"< 1.0.0"}]},
+          {"ghsa_id":"GHSA-2345-6789-cfgh","summary":"other package","vulnerabilities":[{"package":{"name":"github.com/other/x"},"vulnerable_version_range":"< 1.0.0"}]},
+          {"ghsa_id":"GHSA-wxwx-wxwx-wxwx","cve_id":"CVE-2026-12345","summary":"不再使用","severity":"<b>","state":"published","vulnerabilities":[{"package":{"name":"GITHUB.COM/WANGWANJIE/GATELY"},"vulnerable_version_range":"< 0.6.1","patched_versions":"0.6.1"}]}
+        ]"#;
+        let list: Vec<GhAdvisory> = serde_json::from_str(raw).unwrap();
+        let advisories = parse_advisories(list);
+        assert_eq!(advisories.len(), 2);
+        let first = &advisories[0];
+        assert_eq!(first.id, "GHSA-m6h7-mm5r-r53q");
+        assert_eq!(first.summary, "Docker read-only leak");
+        assert_eq!(first.severity, "medium");
+        assert_eq!(first.cve, "");
+        assert_eq!(
+            first.url,
+            "https://github.com/wangwanjie/gately/security/advisories/GHSA-m6h7-mm5r-r53q"
+        );
+        assert_eq!(first.ranges.len(), 1);
+        assert_eq!(first.ranges[0].patched, "0.6.1");
+        let second = &advisories[1];
+        assert_eq!(second.severity, "");
+        assert_eq!(second.cve, "CVE-2026-12345");
+        assert_eq!(second.summary, "不再使用");
+        assert_eq!(second.ranges.len(), 1);
+
+        // 通过 JSON 复用解析器构造超长标题，验证按字符截断。
+        let long_json = format!(
+            r#"[{{"ghsa_id":"GHSA-wxwx-wxwx-wxwx","state":"published","summary":"{}","vulnerabilities":[{{"vulnerable_version_range":"< 0.1.0"}}]}}]"#,
+            "x".repeat(400)
+        );
+        let parsed = parse_advisories(serde_json::from_str(&long_json).unwrap());
+        assert_eq!(parsed[0].summary.chars().count(), 301);
+        assert!(parsed[0].summary.ends_with('…'));
+    }
+
+    #[test]
+    fn update_cache_persists_and_recovers_from_corruption() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-app-update-cache-{nanos}"));
+        let store = Store::open(&dir).unwrap();
+        store.write_raw(UPDATE_CHECK_NAME, b"not json").unwrap();
+        let handler = AppHandler::new(App::new(Options::new(dir.clone())).unwrap());
+        let response = handler.handle(&Request::new("GET", "/api/system/update/state"));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["latest"], "");
+
+        let cache = UpdateCache {
+            checked_at: "2026-01-02T03:04:05Z".into(),
+            error: "boom".into(),
+            failed_at: "2026-01-02T03:04:35Z".into(),
+            latest: Some(ReleaseBrief {
+                version: "v0.6.3".into(),
+                url: "https://github.com/wangwanjie/gately/releases/tag/v0.6.3".into(),
+                published_at: "2026-01-01T00:00:00Z".into(),
+            }),
+            notes: "notes".into(),
+            advisories: vec![SecurityAdvisory {
+                id: "GHSA-m6h7-mm5r-r53q".into(),
+                url: "https://github.com/wangwanjie/gately/security/advisories/GHSA-m6h7-mm5r-r53q"
+                    .into(),
+                ranges: vec![AdvisoryRange {
+                    vulnerable: "< 1.0.0".into(),
+                    patched: "1.0.0".into(),
+                }],
+                ..SecurityAdvisory::default()
+            }],
+            ..UpdateCache::default()
+        };
+        let bytes = serde_json::to_vec(&cache).unwrap();
+        store.save_raw(UPDATE_CHECK_NAME, &bytes).unwrap();
+        let handler = AppHandler::new(App::new(Options::new(dir)).unwrap());
+        let response = handler.handle(&Request::new("GET", "/api/system/update/state"));
+        let body = json_body(&response);
+        assert_eq!(body["autoCheck"], true);
+        assert_eq!(body["checkedAt"], "2026-01-02T03:04:05Z");
+        assert_eq!(body["error"], "boom");
+        assert_eq!(body["failedAt"], "2026-01-02T03:04:35Z");
+        assert_eq!(body["latest"], "v0.6.3");
+        assert_eq!(body["publishedAt"], "2026-01-01T00:00:00Z");
+        assert_eq!(body["notes"], "notes");
+        assert_eq!(
+            body["advisories"][0]["url"],
+            "https://github.com/wangwanjie/gately/security/advisories/GHSA-m6h7-mm5r-r53q"
+        );
+        assert_eq!(body["selfUpgrade"], json!({"supported": false}));
+
+        let saved = store.load_raw(UPDATE_CHECK_NAME).unwrap().unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved["latest"]["publishedAt"], "2026-01-01T00:00:00Z");
+        assert!(saved["notified"].is_object());
+    }
+
+    #[test]
+    fn update_view_disables_auto_check_from_settings() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-app-update-autocheck-{nanos}"));
+        let mut opts = Options::new(dir);
+        opts.settings = Some(gately_core::Settings {
+            disable_update_check: true,
+            ..gately_core::Settings::default()
+        });
+        let handler = AppHandler::new(App::new(opts).unwrap());
+        let response = handler.handle(&Request::new("GET", "/api/system/update/state"));
+        assert_eq!(json_body(&response)["autoCheck"], false);
+        assert_eq!(json_body(&response)["current"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn update_check_passes_configured_update_proxy_to_fetch() {
+        let mut opts = Options::new(temp_config_dir("update-proxy"));
+        opts.settings = Some(gately_core::Settings {
+            update_proxy: "http://proxy.example:8080".into(),
+            ..gately_core::Settings::default()
+        });
+        let handler = AppHandler::new(App::new(opts).unwrap());
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_for_fetch = Arc::clone(&seen);
+        handler.set_update_deps(UpdateDeps {
+            fetch: Arc::new(move |url, proxy| {
+                *seen_for_fetch.lock().unwrap() = proxy.to_owned();
+                if url == RELEASES_API {
+                    Ok((200, update_releases_body()))
+                } else {
+                    Ok((200, b"[]".to_vec()))
+                }
+            }),
+            now: Arc::new(SystemTime::now),
+        });
+        let response = handler.handle(&Request::new("GET", "/api/system/update"));
+        assert_eq!(response.status, 200);
+        assert_eq!(*seen.lock().unwrap(), "http://proxy.example:8080");
     }
 }
