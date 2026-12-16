@@ -33,11 +33,11 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -181,6 +181,10 @@ pub struct AppHandler {
     /// `GET/POST /api/system/public-ip` 的进程内缓存；对应 Go 的 `publicIPCache`。
     /// 只存最近一次结果，不落盘；10 秒内的刷新直接复用。
     public_ip_cache: Mutex<Option<(Instant, PublicIPResult)>>,
+    /// `POST /api/system/probe` 的并发闸门，对应 Go 的 `probeSlots`（容量 4）。
+    probe_inflight: Mutex<usize>,
+    /// probe 的外部依赖；生产使用真实 TCP/curl，测试注入假实现。
+    probe_deps: Mutex<ProbeDeps>,
 }
 
 impl AppHandler {
@@ -193,6 +197,8 @@ impl AppHandler {
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
             restart: None,
             public_ip_cache: Mutex::new(None),
+            probe_inflight: Mutex::new(0),
+            probe_deps: Mutex::new(ProbeDeps::default()),
         }
     }
 
@@ -221,6 +227,8 @@ impl AppHandler {
             passkey_reg_challenges: Mutex::new(ChallengeStore::default()),
             restart: None,
             public_ip_cache: Mutex::new(None),
+            probe_inflight: Mutex::new(0),
+            probe_deps: Mutex::new(ProbeDeps::default()),
         }
     }
 
@@ -389,6 +397,11 @@ impl AppHandler {
     /// 管理端核心接口；认证已在 `handle` 中完成，这里负责路由与视图。
     fn handle_admin(&self, request: &Request) -> Option<Response> {
         let method = request.method.to_ascii_uppercase();
+        // probe 最长可等待 5 秒，先在短锁内识别并直接处理，避免占住全局 App 锁。
+        let path = self.auth_path(request);
+        if method == "POST" && path == "/api/system/probe" {
+            return Some(self.handle_probe(request));
+        }
         let mut app = self.app.lock().unwrap_or_else(|error| error.into_inner());
         let path = app.strip_safe_path(&request.path)?.to_owned();
         match method.as_str() {
@@ -1085,6 +1098,49 @@ impl AppHandler {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .selfcheck_deps = deps;
+    }
+
+    /// `POST /api/system/probe`：认证层已按 `!denied` 拒绝 API 令牌与只读账号。
+    fn handle_probe(&self, request: &Request) -> Response {
+        let body = match parse_json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let probe: ProbeRequest = match serde_json::from_value(body) {
+            Ok(probe) => probe,
+            Err(error) => return json_error(400, &error.to_string()),
+        };
+        let target = match parse_probe_target(&probe.target) {
+            Ok(target) => target,
+            Err(error) => return json_error(400, &error),
+        };
+        {
+            let mut inflight = self
+                .probe_inflight
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *inflight >= PROBE_MAX_INFLIGHT {
+                return json_error(429, "测试请求过多，请稍后再试");
+            }
+            *inflight += 1;
+        }
+        let _slot = ProbeSlot(&self.probe_inflight);
+        let deps = self
+            .probe_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let result = run_probe(deps, target);
+        json_response(serde_json::to_value(result).expect("ProbeResult 序列化不会失败"))
+    }
+
+    /// 测试注入点：整组替换 probe 依赖，测试期间不会访问公网。
+    #[cfg(test)]
+    fn set_probe_deps(&self, deps: ProbeDeps) {
+        *self
+            .probe_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = deps;
     }
 
     fn handle_restart(&self, app: &mut App, request: &Request) -> Response {
@@ -4617,6 +4673,440 @@ fn check_result_json(result: &CheckResult) -> Value {
     Value::Object(object)
 }
 
+// ---------- 后端连通性测试（Go internal/app/probe.go） ----------
+//
+// 只向目标根路径发一次不跟随跳转的 HEAD（或仅建 TCP 连接），不返回响应头/响应体。
+// HTTPS 证书校验失败后再用 insecure 模式重试一次；所有外部操作都可注入，测试不联网。
+
+const PROBE_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_MAX_INFLIGHT: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeReason {
+    Dns,
+    Refused,
+    Unreachable,
+    Tls,
+    Protocol,
+    Timeout,
+    Error,
+}
+
+impl ProbeReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Refused => "refused",
+            Self::Unreachable => "unreachable",
+            Self::Tls => "tls",
+            Self::Protocol => "protocol",
+            Self::Timeout => "timeout",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeFailure {
+    reason: ProbeReason,
+    /// 证书校验失败：Go 的 `isCertError`，可以再用 insecure 重试。
+    cert_error: bool,
+}
+
+impl ProbeFailure {
+    fn new(reason: ProbeReason) -> Self {
+        Self {
+            reason,
+            cert_error: false,
+        }
+    }
+
+    fn cert(reason: ProbeReason) -> Self {
+        Self {
+            reason,
+            cert_error: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeScheme {
+    Tcp,
+    Http,
+    Https,
+}
+
+impl ProbeScheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeTarget {
+    scheme: ProbeScheme,
+    hostport: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeRequest {
+    target: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ProbeResult {
+    reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insecure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    elapsed_ms: u64,
+}
+
+impl ProbeResult {
+    fn failed(reason: ProbeReason) -> Self {
+        Self {
+            reachable: false,
+            status: None,
+            insecure: None,
+            reason: Some(reason.as_str()),
+            elapsed_ms: 0,
+        }
+    }
+}
+
+type TcpProbe = dyn Fn(&str, Duration) -> Result<(), ProbeFailure> + Send + Sync;
+type HttpHeadProbe = dyn Fn(&str, &str, bool, Duration) -> Result<u16, ProbeFailure> + Send + Sync;
+
+#[derive(Clone)]
+struct ProbeDeps {
+    tcp_connect: Arc<TcpProbe>,
+    http_head: Arc<HttpHeadProbe>,
+}
+
+impl Default for ProbeDeps {
+    fn default() -> Self {
+        Self {
+            tcp_connect: Arc::new(real_tcp_probe),
+            http_head: Arc::new(real_http_head_probe),
+        }
+    }
+}
+
+fn probe_split_authority(authority: &str) -> Result<(String, Option<String>), String> {
+    let format_error = || "地址格式应为 http(s)://主机:端口 或 主机:端口".to_owned();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(format_error)?;
+        let host = &rest[..end];
+        let tail = &rest[end + 1..];
+        if host.is_empty() {
+            return Err(format_error());
+        }
+        let port = tail.strip_prefix(':').ok_or_else(format_error)?;
+        return Ok((host.to_owned(), Some(port.to_owned())));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            if host.is_empty() {
+                return Err(format_error());
+            }
+            Ok((host.to_owned(), Some(port.to_owned())))
+        }
+        Some(_) => Err(format_error()),
+        None if authority.is_empty() => Err(format_error()),
+        None => Ok((authority.to_owned(), None)),
+    }
+}
+
+fn probe_join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn probe_checked_port(port: Option<String>, default_port: u16) -> Result<u16, String> {
+    let raw = port.unwrap_or_else(|| default_port.to_string());
+    match raw.parse::<u16>() {
+        Ok(port @ 1..=65535) => Ok(port),
+        _ => Err("端口应为 1-65535".to_owned()),
+    }
+}
+
+/// 对应 Go `parseProbeTarget`：路径、查询串与 userinfo 一律忽略或拒绝，HEAD 只发根路径。
+fn parse_probe_target(input: &str) -> Result<ProbeTarget, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("请填写后端地址".to_owned());
+    }
+    if !raw.contains("://") {
+        let (host, port) = probe_split_authority(raw)?;
+        let port = probe_checked_port(port, 0)?;
+        return Ok(ProbeTarget {
+            scheme: ProbeScheme::Tcp,
+            hostport: probe_join_host_port(&host, port),
+        });
+    }
+    let (scheme, rest) = raw.split_once("://").unwrap();
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("只支持 http 与 https 地址".to_owned());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("地址格式应为 http(s)://主机:端口 或 主机:端口".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("地址中不能包含用户名或密码".to_owned());
+    }
+    let (host, port) = probe_split_authority(authority)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    Ok(ProbeTarget {
+        scheme: if scheme == "https" {
+            ProbeScheme::Https
+        } else {
+            ProbeScheme::Http
+        },
+        hostport: probe_join_host_port(&host, probe_checked_port(port, default_port)?),
+    })
+}
+
+fn probe_failure_from_io(error: std::io::Error) -> ProbeFailure {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+            return ProbeFailure::new(ProbeReason::Timeout)
+        }
+        ErrorKind::ConnectionRefused => return ProbeFailure::new(ProbeReason::Refused),
+        _ => {}
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    if text.contains("unreachable") || text.contains("no route to host") {
+        ProbeFailure::new(ProbeReason::Unreachable)
+    } else if text.contains("timed out") || text.contains("timeout") {
+        ProbeFailure::new(ProbeReason::Timeout)
+    } else if text.contains("refused") {
+        ProbeFailure::new(ProbeReason::Refused)
+    } else {
+        ProbeFailure::new(ProbeReason::Error)
+    }
+}
+
+fn real_tcp_probe(hostport: &str, timeout: Duration) -> Result<(), ProbeFailure> {
+    let addresses = hostport
+        .to_socket_addrs()
+        .map_err(|_| ProbeFailure::new(ProbeReason::Dns))?;
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(_) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .map(probe_failure_from_io)
+        .unwrap_or_else(|| ProbeFailure::new(ProbeReason::Error)))
+}
+
+fn real_http_head_plain(hostport: &str, timeout: Duration) -> Result<u16, ProbeFailure> {
+    let addresses = hostport
+        .to_socket_addrs()
+        .map_err(|_| ProbeFailure::new(ProbeReason::Dns))?;
+    let request = format!(
+        "HEAD / HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: Gately-Probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    let mut last_error = None;
+    for address in addresses {
+        let mut stream = match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => stream,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        if let Err(error) = stream.write_all(request.as_bytes()) {
+            last_error = Some(error);
+            continue;
+        }
+        let mut status_line = String::new();
+        if let Err(error) = BufReader::new(&stream).read_line(&mut status_line) {
+            last_error = Some(error);
+            continue;
+        }
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .filter(|code| *code > 0);
+        return status.ok_or_else(|| ProbeFailure::new(ProbeReason::Protocol));
+    }
+    Err(last_error
+        .map(probe_failure_from_io)
+        .unwrap_or_else(|| ProbeFailure::new(ProbeReason::Error)))
+}
+
+fn probe_failure_from_curl(stderr: &[u8], code: Option<i32>) -> ProbeFailure {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if matches!(code, Some(6)) || text.contains("could not resolve host") {
+        return ProbeFailure::new(ProbeReason::Dns);
+    }
+    if matches!(code, Some(7)) || text.contains("connection refused") {
+        return ProbeFailure::new(ProbeReason::Refused);
+    }
+    if matches!(code, Some(28)) || text.contains("timed out") || text.contains("timeout") {
+        return ProbeFailure::new(ProbeReason::Timeout);
+    }
+    if matches!(code, Some(51) | Some(60))
+        || text.contains("ssl certificate problem")
+        || text.contains("certificate verify failed")
+        || (text.contains("certificate") && text.contains("verif"))
+    {
+        return ProbeFailure::cert(ProbeReason::Tls);
+    }
+    if matches!(code, Some(35))
+        || text.contains("empty reply")
+        || text.contains("malformed http")
+        || text.contains("http/0.9")
+        || text.contains("record header")
+    {
+        return ProbeFailure::new(ProbeReason::Protocol);
+    }
+    if text.contains("unreachable") || text.contains("no route to host") {
+        return ProbeFailure::new(ProbeReason::Unreachable);
+    }
+    ProbeFailure::new(ProbeReason::Error)
+}
+
+/// HTTPS 借助系统 curl：当前工具链没有可用的 TLS crate；注入依赖保证测试不依赖它。
+fn real_http_head_https(
+    hostport: &str,
+    insecure: bool,
+    timeout: Duration,
+) -> Result<u16, ProbeFailure> {
+    let seconds = timeout.as_secs_f64().ceil().to_string();
+    let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = Command::new("curl");
+    command
+        .arg("--head")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--connect-timeout")
+        .arg(&seconds)
+        .arg("--max-time")
+        .arg(&seconds)
+        .arg("--output")
+        .arg(null_device)
+        .arg("--write-out")
+        .arg("%{http_code}");
+    if insecure {
+        command.arg("--insecure");
+    }
+    command.arg(format!("https://{hostport}/"));
+    let output = command
+        .output()
+        .map_err(|_| ProbeFailure::new(ProbeReason::Error))?;
+    if !output.status.success() {
+        return Err(probe_failure_from_curl(
+            &output.stderr,
+            output.status.code(),
+        ));
+    }
+    let code = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u16>();
+    match code {
+        Ok(status @ 1..=65535) => Ok(status),
+        _ => Err(ProbeFailure::new(ProbeReason::Protocol)),
+    }
+}
+
+fn real_http_head_probe(
+    scheme: &str,
+    hostport: &str,
+    insecure: bool,
+    timeout: Duration,
+) -> Result<u16, ProbeFailure> {
+    match scheme {
+        "http" => real_http_head_plain(hostport, timeout),
+        "https" => real_http_head_https(hostport, insecure, timeout),
+        _ => Err(ProbeFailure::new(ProbeReason::Error)),
+    }
+}
+
+fn run_probe_once(deps: &ProbeDeps, target: ProbeTarget) -> ProbeResult {
+    if target.scheme == ProbeScheme::Tcp {
+        return match (deps.tcp_connect)(&target.hostport, PROBE_DIAL_TIMEOUT) {
+            Ok(()) => ProbeResult {
+                reachable: true,
+                status: None,
+                insecure: None,
+                reason: None,
+                elapsed_ms: 0,
+            },
+            Err(failure) => ProbeResult::failed(failure.reason),
+        };
+    }
+    let scheme = target.scheme.as_str();
+    let first = (deps.http_head)(scheme, &target.hostport, false, PROBE_DIAL_TIMEOUT);
+    let (status, insecure) = match first {
+        Ok(status) => (status, false),
+        Err(failure) if target.scheme == ProbeScheme::Https && failure.cert_error => {
+            match (deps.http_head)(scheme, &target.hostport, true, PROBE_DIAL_TIMEOUT) {
+                Ok(status) => (status, true),
+                Err(failure) => return ProbeResult::failed(failure.reason),
+            }
+        }
+        Err(failure) => return ProbeResult::failed(failure.reason),
+    };
+    ProbeResult {
+        reachable: true,
+        status: Some(status),
+        insecure: Some(insecure).filter(|value| *value),
+        reason: None,
+        elapsed_ms: 0,
+    }
+}
+
+fn run_probe(deps: ProbeDeps, target: ProbeTarget) -> ProbeResult {
+    let started = Instant::now();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = run_probe_once(&deps, target);
+        let _ = sender.send(result);
+    });
+    let mut result = match receiver.recv_timeout(PROBE_TOTAL_TIMEOUT) {
+        Ok(result) => result,
+        Err(_) => ProbeResult::failed(ProbeReason::Timeout),
+    };
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    result
+}
+
+/// 并发槽位的 RAII 归还，异常路径也不会泄漏名额。
+struct ProbeSlot<'a>(&'a Mutex<usize>);
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if *inflight > 0 {
+            *inflight -= 1;
+        }
+    }
+}
+
 /// 执行完整自检；框架检查先行，随后是启用模块的专项检查与摘要提示。
 fn run_self_check(app: &App) -> Vec<CheckResult> {
     let deps = &app.selfcheck_deps;
@@ -5030,10 +5520,11 @@ impl AppHandler {
 mod tests {
     use super::{
         check_result_json, clock_result, compute_security, extract_public_ip, is_overlay_iface,
-        listen_exposed, nat_checks, parse_http_date, port_result, public_ip_result,
-        request_from_public, resolve_enabled, run_self_check, summary_has_issue, unix_now,
-        validate_disabled, App, AppHandler, IfaceAddr, IpFamily, OnboardingState, Options,
-        PortBindState, PublicIPResult, RouteStatus, SelfCheckDeps, Snapshot, ONBOARDING_NAME,
+        listen_exposed, nat_checks, parse_http_date, parse_probe_target, port_result,
+        public_ip_result, request_from_public, resolve_enabled, run_probe, run_self_check,
+        summary_has_issue, unix_now, validate_disabled, App, AppHandler, IfaceAddr, IpFamily,
+        OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
+        PublicIPResult, RouteStatus, SelfCheckDeps, Snapshot, ONBOARDING_NAME, PROBE_MAX_INFLIGHT,
     };
     use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
@@ -8618,6 +9109,218 @@ mod tests {
                 );
             }
             assert_eq!(fixtures.handler.handle(&admin).status, 200, "{path}");
+        }
+    }
+
+    // ---------- probe 端点测试：全部通过注入依赖完成，不发公网请求 ----------
+
+    fn probe_deps_for(
+        tcp: Result<(), ProbeFailure>,
+        http: impl Fn(&str, bool) -> Result<u16, ProbeFailure> + Send + Sync + 'static,
+    ) -> ProbeDeps {
+        ProbeDeps {
+            tcp_connect: Arc::new(move |_, _| tcp),
+            http_head: Arc::new(move |scheme, _, insecure, _| http(scheme, insecure)),
+        }
+    }
+
+    #[test]
+    fn probe_target_parser_matches_go_forms() {
+        let tcp = parse_probe_target(" 127.0.0.1:8080 ").unwrap();
+        assert_eq!(
+            tcp,
+            ProbeTarget {
+                scheme: super::ProbeScheme::Tcp,
+                hostport: "127.0.0.1:8080".to_owned(),
+            }
+        );
+        let http = parse_probe_target("http://192.168.1.10:8123/path?q=1").unwrap();
+        assert_eq!(http.hostport, "192.168.1.10:8123");
+        assert_eq!(http.scheme, super::ProbeScheme::Http);
+        let https = parse_probe_target("HTTPS://example.com/path").unwrap();
+        assert_eq!(https.hostport, "example.com:443");
+        assert_eq!(https.scheme, super::ProbeScheme::Https);
+        assert_eq!(
+            parse_probe_target("http://[::1]:9000").unwrap().hostport,
+            "[::1]:9000"
+        );
+        assert!(parse_probe_target("ftp://example.com").is_err());
+        assert!(parse_probe_target("http://user:pass@example.com").is_err());
+        assert!(parse_probe_target("127.0.0.1:0").is_err());
+        assert!(parse_probe_target("127.0.0.1").is_err());
+        assert!(parse_probe_target("   ").is_err());
+    }
+
+    #[test]
+    fn probe_tcp_result_and_failure_reasons() {
+        let deps = probe_deps_for(Ok(()), |_, _| Ok(200));
+        let result = run_probe(deps, parse_probe_target("127.0.0.1:9000").unwrap());
+        assert!(result.reachable);
+        assert!(result.status.is_none());
+        assert!(result.reason.is_none());
+        assert!(result.elapsed_ms < 5_000);
+
+        for (failure, expected) in [
+            (ProbeFailure::new(ProbeReason::Refused), "refused"),
+            (ProbeFailure::new(ProbeReason::Unreachable), "unreachable"),
+            (ProbeFailure::new(ProbeReason::Dns), "dns"),
+            (ProbeFailure::new(ProbeReason::Timeout), "timeout"),
+            (ProbeFailure::new(ProbeReason::Error), "error"),
+        ] {
+            let deps = probe_deps_for(Err(failure), |_, _| Ok(200));
+            let result = run_probe(deps, parse_probe_target("127.0.0.1:9000").unwrap());
+            assert!(!result.reachable);
+            assert_eq!(result.reason, Some(expected));
+        }
+    }
+
+    #[test]
+    fn probe_http_status_and_cert_retry() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&attempts);
+        let deps = probe_deps_for(Ok(()), move |scheme, insecure| {
+            assert_eq!(scheme, "https");
+            seen.lock().unwrap().push(insecure);
+            if insecure {
+                Ok(204)
+            } else {
+                Err(ProbeFailure::cert(ProbeReason::Tls))
+            }
+        });
+        let result = run_probe(deps, parse_probe_target("https://backend.example").unwrap());
+        assert!(result.reachable);
+        assert_eq!(result.status, Some(204));
+        assert_eq!(result.insecure, Some(true));
+        assert_eq!(*attempts.lock().unwrap(), vec![false, true]);
+    }
+
+    #[test]
+    fn probe_non_cert_tls_failure_is_not_retried() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&attempts);
+        let deps = probe_deps_for(Ok(()), move |_, insecure| {
+            seen.lock().unwrap().push(insecure);
+            Err(ProbeFailure::new(ProbeReason::Protocol))
+        });
+        let result = run_probe(deps, parse_probe_target("https://backend.example").unwrap());
+        assert!(!result.reachable);
+        assert_eq!(result.reason, Some("protocol"));
+        assert_eq!(*attempts.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn probe_endpoint_requires_admin_session_and_valid_target() {
+        let fixtures = auth_fixtures();
+        fixtures
+            .handler
+            .set_probe_deps(probe_deps_for(Ok(()), |_, _| Ok(200)));
+        let body = json!({"target": "127.0.0.1:9000"});
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("POST", "/api/system/probe"))
+                .status,
+            401
+        );
+        for token in [
+            &fixtures.status_token,
+            &fixtures.logs_token,
+            &fixtures.viewer,
+        ] {
+            let response = fixtures.handler.handle(&bearer_json(
+                "POST",
+                "/api/system/probe",
+                token,
+                body.clone(),
+            ));
+            assert_eq!(response.status, 403);
+        }
+        let ok = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/probe",
+            &fixtures.session,
+            body,
+        ));
+        assert_eq!(ok.status, 200);
+        let value = json_body(&ok);
+        assert_eq!(value["reachable"], true);
+        assert!(value.get("status").is_none());
+        assert!(value.get("insecure").is_none());
+        assert!(value.get("reason").is_none());
+        assert!(value["elapsedMs"].as_u64().is_some());
+
+        let bad_target = fixtures.handler.handle(&bearer_json(
+            "POST",
+            "/api/system/probe",
+            &fixtures.session,
+            json!({"target": "ftp://example.com"}),
+        ));
+        assert_eq!(bad_target.status, 400);
+        let empty =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/probe", &fixtures.session));
+        assert_eq!(empty.status, 400);
+    }
+
+    #[test]
+    fn probe_endpoint_caps_concurrent_requests() {
+        let fixtures = auth_fixtures();
+        let entered: Arc<(Mutex<usize>, std::sync::Condvar)> =
+            Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release = Arc::new(Mutex::new(release_rx));
+        let entered_for_deps = Arc::clone(&entered);
+        let release_for_deps = Arc::clone(&release);
+        fixtures.handler.set_probe_deps(ProbeDeps {
+            tcp_connect: Arc::new(move |_, _| {
+                let (lock, cvar) = &*entered_for_deps;
+                let mut count = lock.lock().unwrap();
+                *count += 1;
+                cvar.notify_all();
+                drop(count);
+                let receiver = release_for_deps.lock().unwrap();
+                let _ = receiver.recv();
+                Ok(())
+            }),
+            http_head: Arc::new(|_, _, _, _| Ok(200)),
+        });
+        let handler = Arc::new(fixtures.handler);
+        let session = fixtures.session.clone();
+        let mut threads = Vec::new();
+        for _ in 0..PROBE_MAX_INFLIGHT {
+            let handler = Arc::clone(&handler);
+            let token = session.clone();
+            threads.push(std::thread::spawn(move || {
+                handler
+                    .handle(&bearer_json(
+                        "POST",
+                        "/api/system/probe",
+                        &token,
+                        json!({"target": "127.0.0.1:9000"}),
+                    ))
+                    .status
+            }));
+        }
+        {
+            let (lock, cvar) = &*entered;
+            let mut count = lock.lock().unwrap();
+            while *count < PROBE_MAX_INFLIGHT {
+                count = cvar.wait(count).unwrap();
+            }
+        }
+        let limited = handler.handle(&bearer_json(
+            "POST",
+            "/api/system/probe",
+            &session,
+            json!({"target": "127.0.0.1:9000"}),
+        ));
+        assert_eq!(limited.status, 429);
+        for _ in 0..PROBE_MAX_INFLIGHT {
+            release_tx.send(()).unwrap();
+        }
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), 200);
         }
     }
 }
