@@ -1,16 +1,40 @@
 //! `GET /api/system/storage` 的配置目录占用统计。
 //!
 //! 对应 Go `internal/app/storage_usage.go`。只统计大小与文件数，不读取文件内容，
-//! 符号链接按链接本身计、不跟随。大目录/超时截断为后续缺口，本版 `truncated` 恒为 false。
+//! 符号链接按链接本身计、不跟随。文件数超过 500000 或统计耗时超过 10 秒时提前结束，
+//! 并把 `truncated` 置为 true，各项保留已统计到的部分。
 
 use super::{
-    absolute_path, demo_enabled, disk_total_bytes, format_rfc3339_utc, log_dir_path, unix_now, App,
-    AppHandler, Response,
+    absolute_path, demo_enabled, disk_usage, format_rfc3339_utc, log_dir_path, unix_now, App,
+    AppHandler, DiskUsage, Response,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Go `storageMaxFiles` / `storageTimeout`。
+const STORAGE_MAX_FILES: u64 = 500_000;
+const STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Go `storageMu`：同一时间只允许一次目录遍历。
+static STORAGE_MU: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StorageLimits {
+    pub(crate) max_files: u64,
+    pub(crate) timeout: Duration,
+}
+
+impl Default for StorageLimits {
+    fn default() -> Self {
+        Self {
+            max_files: STORAGE_MAX_FILES,
+            timeout: STORAGE_TIMEOUT,
+        }
+    }
+}
 
 /// 界面按此顺序展示分类；未出现的分类不输出，`other` 始终排最后。
 const STORAGE_CATEGORIES: [&str; 16] = [
@@ -95,13 +119,27 @@ fn classify(name: &str, dir: bool) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+struct WalkContext {
+    files: u64,
+    truncated: bool,
+    max_files: u64,
+    deadline: Instant,
+}
+
 /// 累加一棵目录树；`skip` 为需要排除的目录（例如已单独统计的嵌套日志目录）。
-fn walk(path: &Path, skip: Option<&Path>, stats: &mut WalkStats) {
+/// 与 Go `storageWalker.walk` 一致：只在计入文件前检查上限与截止时间，目录本身不计数。
+fn walk(path: &Path, skip: Option<&Path>, ctx: &mut WalkContext, stats: &mut WalkStats) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
     };
     if !metadata.file_type().is_dir() {
         // 符号链接走这里：按链接本身的长度计，不跟随目标。
+        if ctx.files >= ctx.max_files || Instant::now() >= ctx.deadline {
+            ctx.truncated = true;
+            return;
+        }
+        ctx.files += 1;
         stats.files += 1;
         stats.bytes += metadata.len();
         return;
@@ -113,7 +151,7 @@ fn walk(path: &Path, skip: Option<&Path>, stats: &mut WalkStats) {
         return;
     };
     for entry in entries.flatten() {
-        walk(&entry.path(), skip, stats);
+        walk(&entry.path(), skip, ctx, stats);
     }
 }
 
@@ -121,16 +159,33 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// 组装响应体。`disk_total` 由 `disk_total_bytes` 提供，测试可直接注入 simplify 分支。
+/// 组装响应体；`disk` 由 `disk_usage` 提供，测试可直接注入容量值。
 pub(crate) fn storage_usage(
     config_dir: &Path,
     log_dir: &Path,
-    disk_total: Option<u64>,
+    disk: Option<DiskUsage>,
     demo: bool,
+) -> Value {
+    storage_usage_with_limits(config_dir, log_dir, disk, demo, StorageLimits::default())
+}
+
+/// 带可注入上限的统计入口，便于测试文件数与超时截断。
+pub(crate) fn storage_usage_with_limits(
+    config_dir: &Path,
+    log_dir: &Path,
+    disk: Option<DiskUsage>,
+    demo: bool,
+    limits: StorageLimits,
 ) -> Value {
     let config_dir = absolute_path(config_dir);
     let log_dir = absolute_path(log_dir);
     let log_inside = log_dir.starts_with(&config_dir) && log_dir != config_dir;
+    let mut ctx = WalkContext {
+        files: 0,
+        truncated: false,
+        max_files: limits.max_files,
+        deadline: Instant::now() + limits.timeout,
+    };
 
     let mut items: HashMap<String, StorageItem> = HashMap::new();
     let mut add = |key: &str, path: String, stats: WalkStats| {
@@ -158,7 +213,7 @@ pub(crate) fn storage_usage(
                 }
             }
             let mut stats = WalkStats::default();
-            walk(&path, skip, &mut stats);
+            walk(&path, skip, &mut ctx, &mut stats);
             add(key, name, stats);
         }
     }
@@ -168,7 +223,7 @@ pub(crate) fn storage_usage(
         if relative.components().count() > 1 {
             // 嵌套日志目录不对应顶层条目，单独计入 logs。
             let mut stats = WalkStats::default();
-            walk(&log_dir, None, &mut stats);
+            walk(&log_dir, None, &mut ctx, &mut stats);
             add("logs", display_path(relative), stats);
         }
     } else if log_dir != config_dir {
@@ -190,9 +245,14 @@ pub(crate) fn storage_usage(
         .collect();
 
     let mut config_dir_text = display_path(&config_dir);
-    let mut disk = disk_total.map(
-        |total| json!({"path": config_dir_text.clone(), "total": total, "used": 0, "free": 0}),
-    );
+    let mut disk = disk.map(|disk| {
+        json!({
+            "path": config_dir_text.clone(),
+            "total": disk.total,
+            "used": disk.used,
+            "free": disk.free,
+        })
+    });
     if demo {
         // 演示实例对公众开放：不暴露部署目录（Go storage_usage.go:207-220）。
         config_dir_text = "/data".to_owned();
@@ -217,12 +277,11 @@ pub(crate) fn storage_usage(
 
     json!({
         "configDir": config_dir_text,
-        // used/free 待补：尚未读取 statvfs 的 f_bavail 等字段。
         "disk": disk,
         "total": total,
         "files": files,
         "items": ordered,
-        "truncated": false,
+        "truncated": ctx.truncated,
         "time": format_rfc3339_utc(unix_now()),
     })
 }
@@ -230,9 +289,11 @@ pub(crate) fn storage_usage(
 impl AppHandler {
     /// 返回配置目录与日志目录的占用视图。
     pub(crate) fn handle_storage(&self, app: &App) -> Response {
+        // Go 用 storageMu 串行化遍历，避免刷新按钮触发并发扫描大目录。
+        let _guard = STORAGE_MU.lock().unwrap_or_else(|error| error.into_inner());
         let config_dir = app.config_dir().to_path_buf();
         let log_dir: PathBuf = log_dir_path(app.settings(), &config_dir);
-        let disk = disk_total_bytes(&config_dir);
+        let disk = disk_usage(&config_dir);
         Response::json(
             200,
             storage_usage(&config_dir, &log_dir, disk, demo_enabled()).to_string(),

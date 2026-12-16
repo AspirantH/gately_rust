@@ -2910,20 +2910,42 @@ fn log_dir_path(settings: &Settings, config_dir: &Path) -> PathBuf {
     }
 }
 
+/// 配置目录所在分区的容量，字段与 Go `sysstat.Disk` 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskUsage {
+    pub(crate) total: u64,
+    pub(crate) used: u64,
+    pub(crate) free: u64,
+}
+
 #[cfg(unix)]
-fn disk_total_bytes(path: &Path) -> Option<u64> {
+fn disk_usage(path: &Path) -> Option<DiskUsage> {
     let raw = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(raw.as_ptr(), &mut stat) } != 0 {
         return None;
     }
     let total = u128::from(stat.f_blocks) * u128::from(stat.f_frsize);
-    u64::try_from(total).ok()
+    if total == 0 {
+        return None;
+    }
+    // Go disk_unix.go：free 取普通用户可用空间，used 按整卷空闲反推，与 df 口径一致。
+    let free = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+    let used = u128::from(stat.f_bfree) * u128::from(stat.f_frsize);
+    Some(DiskUsage {
+        total: u64::try_from(total).ok()?,
+        used: total.saturating_sub(used).try_into().unwrap_or(u64::MAX),
+        free: u64::try_from(free).unwrap_or(u64::MAX),
+    })
 }
 
 #[cfg(not(unix))]
-fn disk_total_bytes(_path: &Path) -> Option<u64> {
+fn disk_usage(_path: &Path) -> Option<DiskUsage> {
     None
+}
+
+fn disk_total_bytes(path: &Path) -> Option<u64> {
+    disk_usage(path).map(|disk| disk.total)
 }
 
 fn access_log_keep_bytes(settings: &Settings, dir: &Path) -> u64 {
@@ -11195,7 +11217,7 @@ mod tests {
         port_result, public_ip_result, release_base, request_from_public, resolve_enabled,
         run_probe, run_self_check, summary_has_issue, unix_calendar_parts, unix_now,
         upgrade_goarch, upgrade_goos, validate_disabled, version_parsed_in_range, AdvisoryRange,
-        App, AppHandler, GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock,
+        App, AppHandler, DiskUsage, GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock,
         NetTrafficCounter, NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder,
         NetTrafficSource, OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure,
         ProbeReason, ProbeTarget, PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory,
@@ -11206,7 +11228,7 @@ mod tests {
     use crate::geoip_api::{parse_lookup_addr, query_values};
     use crate::log_api;
     use crate::metrics_api::{write_samples, Sample};
-    use crate::storage_api::storage_usage;
+    use crate::storage_api::{storage_usage, storage_usage_with_limits, StorageLimits};
     use gately_apitoken::{Input, Manager as TokenManager};
     use gately_auth::{
         webauthn::test_support::SoftKey, AccountManager, COOKIE_NAME, DEFAULT_PASSWORD,
@@ -18566,11 +18588,20 @@ mod tests {
             .sum();
         assert_eq!(value["total"].as_u64().unwrap(), sum);
 
-        let with_disk = storage_usage(&dir, &log_dir, Some(4096), false);
+        let with_disk = storage_usage(
+            &dir,
+            &log_dir,
+            Some(DiskUsage {
+                total: 4096,
+                used: 1500,
+                free: 2596,
+            }),
+            false,
+        );
         assert_eq!(with_disk["disk"]["path"], dir.to_string_lossy().as_ref());
         assert_eq!(with_disk["disk"]["total"], 4096);
-        assert_eq!(with_disk["disk"]["used"], 0);
-        assert_eq!(with_disk["disk"]["free"], 0);
+        assert_eq!(with_disk["disk"]["used"], 1500);
+        assert_eq!(with_disk["disk"]["free"], 2596);
     }
 
     #[cfg(unix)]
@@ -18613,7 +18644,16 @@ mod tests {
         assert_eq!(value["total"], 5);
         assert_eq!(value["files"], 1);
 
-        let demo = storage_usage(&dir, &outside, Some(4096), true);
+        let demo = storage_usage(
+            &dir,
+            &outside,
+            Some(DiskUsage {
+                total: 4096,
+                used: 1500,
+                free: 2596,
+            }),
+            true,
+        );
         assert_eq!(demo["configDir"], "/data");
         assert_eq!(demo["disk"]["path"], "/data");
         let name = outside.file_name().unwrap().to_string_lossy();
@@ -18628,6 +18668,64 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|path| path == &masked)));
+    }
+
+    #[test]
+    fn storage_usage_marks_truncated_when_file_limit_reached() {
+        let dir = temp_config_dir("storage-truncate-files");
+        for index in 0..3 {
+            fs::write(dir.join(format!("f{index}.json")), b"x").unwrap();
+        }
+        let value = storage_usage_with_limits(
+            &dir,
+            &dir.join("logs"),
+            None,
+            false,
+            StorageLimits {
+                max_files: 2,
+                timeout: Duration::from_secs(10),
+            },
+        );
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["files"], 2);
+        assert_eq!(value["total"], 2);
+        let sum: u64 = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum, 2);
+    }
+
+    #[test]
+    fn storage_usage_marks_truncated_on_timeout() {
+        let dir = temp_config_dir("storage-truncate-timeout");
+        fs::write(dir.join("gately.json"), b"12345").unwrap();
+        let value = storage_usage_with_limits(
+            &dir,
+            &dir.join("logs"),
+            None,
+            false,
+            StorageLimits {
+                max_files: 500_000,
+                timeout: Duration::ZERO,
+            },
+        );
+        assert_eq!(value["truncated"], true);
+        assert_eq!(value["files"], 0);
+        assert_eq!(value["total"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_reports_statvfs_fields() {
+        use super::disk_usage;
+        let dir = temp_config_dir("storage-disk-usage");
+        let usage = disk_usage(&dir).expect("statvfs should succeed for a temp dir");
+        assert!(usage.total > 0);
+        assert!(usage.used <= usage.total);
+        assert!(usage.free <= usage.total);
     }
 
     #[test]
