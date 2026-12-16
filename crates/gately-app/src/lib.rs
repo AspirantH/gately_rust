@@ -3,6 +3,7 @@
 //! HTTP 服务尚未接入；这里先把 `Init → enabled 解析 → Start(正序) → Stop(逆序)`、
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
+mod fileusers;
 mod log_api;
 
 use gately_apitoken::{
@@ -206,11 +207,14 @@ pub struct AppHandler {
     upgrade_allow_default_password: Mutex<bool>,
     /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；后台采样写入，GET 只查询。
     net_traffic: Mutex<NetTrafficRecorder>,
+    /// WebDAV/FTP/SMB 共用的文件服务共享用户注册表。
+    fileusers: fileusers::FileUsersRegistry,
 }
 
 impl AppHandler {
     pub fn new(app: App) -> Self {
         let net_traffic = Self::new_net_traffic(&app);
+        let fileusers = fileusers::FileUsersRegistry::new(app.config_dir());
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: None,
@@ -231,6 +235,7 @@ impl AppHandler {
             #[cfg(test)]
             upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
+            fileusers,
         }
     }
 
@@ -251,6 +256,7 @@ impl AppHandler {
 
     pub fn with_managers(app: App, accounts: AccountManager, tokens: TokenManager) -> Self {
         let net_traffic = Self::new_net_traffic(&app);
+        let fileusers = fileusers::FileUsersRegistry::new(app.config_dir());
         let mut tokens = tokens;
         tokens.set_domains(&scope_domain_ids(&app));
         Self {
@@ -276,6 +282,7 @@ impl AppHandler {
             #[cfg(test)]
             upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
+            fileusers,
         }
     }
 
@@ -530,6 +537,8 @@ impl AppHandler {
                     "/api/status" => Some(Response::json(200, app.status_view().to_string())),
                     "/api/tokens" => Some(self.handle_token_list()),
                     "/api/tokens/scopes" => Some(json_response(json!(scope_domains(&app)))),
+                    "/api/fileusers" => Some(self.fileusers.view(&app)),
+                    "/api/fileusers/secrets" => Some(self.fileusers.secrets()),
                     "/api/system/info" => {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
@@ -592,6 +601,7 @@ impl AppHandler {
             _ => return None,
         }
         match path.as_str() {
+            "/api/fileusers" => Some(self.fileusers.put(&app, request)),
             "/api/system/settings" => {
                 let confirm_requested = request
                     .header("x-gately-confirm")

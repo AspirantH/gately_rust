@@ -11,6 +11,7 @@ gately-auth = { path = "../gately-auth" }
 gately-banlist = { path = "../gately-banlist" }
 gately-config = { path = "../gately-config" }
 gately-core = { path = "../gately-core" }
+gately-ftp = { path = "../gately-ftp" }
 gately-http = { path = "../gately-http" }
 gately-i18n = { path = "../gately-i18n" }
 gately-logbuf = { path = "../gately-logbuf" }
@@ -18,6 +19,8 @@ gately-module = { path = "../gately-module" }
 gately-openapi = { path = "../gately-openapi" }
 gately-openports = { path = "../gately-openports" }
 gately-servername = { path = "../gately-servername" }
+gately-smb = { path = "../gately-smb" }
+gately-webdav = { path = "../gately-webdav" }
 flate2 = "1"
 getrandom = "0.2"
 regex = "1"

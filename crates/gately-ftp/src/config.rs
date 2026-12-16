@@ -86,6 +86,7 @@ impl Default for Settings {
 #[serde(default)]
 pub struct SharedFile {
     pub users: Vec<User>,
+    #[serde(rename = "selfService", alias = "self_service")]
     #[serde(skip_serializing_if = "is_false")]
     pub self_service: bool,
 }
