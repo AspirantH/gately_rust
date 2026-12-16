@@ -35,7 +35,8 @@ pub use runtime::{
     access_decision, apply_header_lines, apply_response_policy, match_domain, match_location,
     match_path_rule, match_user_route, parse_error_codes, parse_nginx_conf, parse_upstream,
     path_matches, pool_key, resolve_client, select_site, site_access, AccessDecision, ClientInfo,
-    HealthState, ReplayRing, TrafficStats, UpstreamPool, UpstreamSpec, UpstreamStatus,
+    HealthState, ReplayRing, ReplaySummary, TrafficStats, UpstreamPool, UpstreamSpec,
+    UpstreamStatus, REPLAY_STEP,
 };
 
 use gately_config::Store;
@@ -49,9 +50,10 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ID: &str = "webservice";
 const TITLE: &str = "Web 服务";
@@ -105,6 +107,8 @@ pub struct Module {
     /// 运行中的明文监听器；与 `State` 分开持有，避免 handler 引用 State 造成环。
     runners: Arc<Mutex<data_plane::RunnerMap>>,
     key_counter: Arc<AtomicU64>,
+    replay_stop: Arc<AtomicBool>,
+    replay_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Default for Module {
@@ -113,6 +117,8 @@ impl Default for Module {
             state: Arc::new(Mutex::new(State::default())),
             runners: Arc::new(Mutex::new(HashMap::new())),
             key_counter: Arc::new(AtomicU64::new(0)),
+            replay_stop: Arc::new(AtomicBool::new(false)),
+            replay_thread: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -613,7 +619,7 @@ impl Module {
             state.cfg.settings = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        state.replay = ReplayRing::new(state.cfg.replay.size_mb);
+        state.replay = ReplayRing::new(state.cfg.replay.effective().size_mb);
         json_response(serde_json::to_value(submitted.view()).unwrap_or(Value::Null))
     }
 
@@ -902,21 +908,43 @@ impl Module {
         Response::text(200, lines.join("\n"))
     }
 
-    fn handle_topology(&self) -> Response {
-        let state = Self::lock(&self.state);
+    fn topology_snapshot_locked(state: &State, qps: f64, bps: f64) -> Value {
+        let mut requests = 0u64;
+        let mut active = 0u64;
+        for stats in state.traffic.values() {
+            let snapshot = stats.snapshot();
+            requests = requests.saturating_add(snapshot["requests"].as_u64().unwrap_or(0));
+            active = active.saturating_add(snapshot["active"].as_u64().unwrap_or(0));
+        }
         let listeners: Vec<Value> = state
             .cfg
             .listeners
             .iter()
             .map(|listener| {
+                let error = state.errors.get(&listener.key).cloned().unwrap_or_default();
                 json!({
+                    "id": format!("l:{}", listener.key),
                     "key": listener.key,
                     "name": listener.name,
                     "enable": listener.enable,
+                    "running": state.started && listener.enable && error.is_empty(),
+                    "error": error,
                     "port": listener.port,
+                    "requests": 0,
+                    "active": 0,
+                    "rate": {"qps": 0.0, "bps": 0.0},
                     "sites": listener.sites.iter().map(|site| json!({
-                        "key": site.key, "name": site.label(), "enable": site.enable, "type": site.type_
+                        "id": format!("s:{}/{}", listener.key, site.key),
+                        "key": site.key,
+                        "name": site.label(),
+                        "enable": site.enable,
+                        "type": site.type_,
+                        "requests": 0,
+                        "active": 0,
+                        "rate": {"qps": 0.0, "bps": 0.0},
+                        "upstreams": [],
                     })).collect::<Vec<_>>(),
+                    "actions": [],
                 })
             })
             .collect();
@@ -924,43 +952,208 @@ impl Module {
         for pool in state.pools.values() {
             upstreams.extend(pool.status());
         }
-        json_response(json!({"listeners": listeners, "upstreams": upstreams, "actions": []}))
+        json!({
+            "time": 0,
+            "window": 10,
+            "enabled": state.started && state.cfg.settings.enable,
+            "requests": requests,
+            "active": active,
+            "rate": {"qps": qps, "bps": bps, "upBps": 0.0, "qps60": qps},
+            "listeners": listeners,
+            "upstreams": upstreams,
+            "actions": [],
+            "ips": [],
+            "ipTotal": state.traffic.len(),
+            "ipTruncated": false,
+        })
+    }
+
+    fn stop_replay_sampler(&self) {
+        self.replay_stop.store(true, Ordering::Relaxed);
+        let handle = self
+            .replay_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    fn sync_replay_sampler(&self) {
+        self.stop_replay_sampler();
+        let (enabled, size_mb) = {
+            let state = Self::lock(&self.state);
+            let settings = state.cfg.replay.effective();
+            (
+                state.started && state.cfg.settings.enable && settings.enable,
+                settings.size_mb,
+            )
+        };
+        if !enabled {
+            Self::lock(&self.state).replay.clear();
+            return;
+        }
+        Self::lock(&self.state).replay.set_limit(size_mb);
+        self.replay_stop.store(false, Ordering::Relaxed);
+        let module = self.clone();
+        let stop = Arc::clone(&self.replay_stop);
+        let handle = std::thread::spawn(move || {
+            let mut last_requests = 0u64;
+            let mut last_bytes = 0u64;
+            let mut primed = false;
+            loop {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as i64)
+                    .unwrap_or(0);
+                let mut remaining = (now_ms / 1000 / REPLAY_STEP + 1) * REPLAY_STEP * 1000 - now_ms;
+                while remaining > 0 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let chunk = remaining.min(100);
+                    std::thread::sleep(Duration::from_millis(chunk as u64));
+                    remaining -= chunk;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let sample = {
+                    let state = Module::lock(&module.state);
+                    if !state.started
+                        || !state.cfg.settings.enable
+                        || !state.cfg.replay.enable
+                        || !state.cfg.listeners.iter().any(|listener| listener.enable)
+                    {
+                        None
+                    } else {
+                        let mut requests = 0u64;
+                        let mut bytes_out = 0u64;
+                        let mut active = 0u64;
+                        for stats in state.traffic.values() {
+                            let snapshot = stats.snapshot();
+                            requests =
+                                requests.saturating_add(snapshot["requests"].as_u64().unwrap_or(0));
+                            bytes_out = bytes_out
+                                .saturating_add(snapshot["bytesOut"].as_u64().unwrap_or(0));
+                            active =
+                                active.saturating_add(snapshot["active"].as_u64().unwrap_or(0));
+                        }
+                        let qps = if primed {
+                            requests.saturating_sub(last_requests) as f64 / REPLAY_STEP as f64
+                        } else {
+                            0.0
+                        };
+                        let bps = if primed {
+                            bytes_out.saturating_sub(last_bytes) as f64 / REPLAY_STEP as f64
+                        } else {
+                            0.0
+                        };
+                        let summary = ReplaySummary {
+                            qps,
+                            bps,
+                            active: active.min(i32::MAX as u64) as i32,
+                            ips: state.traffic.len().min(i32::MAX as usize) as i32,
+                            issue: state.errors.values().any(|message| !message.is_empty()),
+                        };
+                        let seconds = runtime::now_ns() / 1_000_000_000;
+                        let stamp = (seconds + REPLAY_STEP / 2) / REPLAY_STEP * REPLAY_STEP;
+                        Some((
+                            Module::topology_snapshot_locked(&state, qps, bps),
+                            summary,
+                            stamp,
+                            requests,
+                            bytes_out,
+                        ))
+                    }
+                };
+                if let Some((snapshot, summary, stamp, requests, bytes_out)) = sample {
+                    last_requests = requests;
+                    last_bytes = bytes_out;
+                    primed = true;
+                    Module::lock(&module.state)
+                        .replay
+                        .push_summary(stamp, snapshot, summary);
+                }
+            }
+        });
+        *self
+            .replay_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+    }
+
+    fn handle_topology(&self) -> Response {
+        let state = Self::lock(&self.state);
+        json_response(Self::topology_snapshot_locked(&state, 0.0, 0.0))
     }
 
     fn handle_replay(&self, request: &Request, action: &str) -> Response {
-        let state = Self::lock(&self.state);
         match action {
-            "index" => json_response(json!({
-                "step": 1,
-                "buckets": state.replay.since(0, 0, 60),
-                "settings": state.cfg.replay,
-                "limit": state.cfg.replay.size_mb,
-            })),
-            "frame" => {
-                let timestamp = query_param(request, "t")
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or(runtime::now_ns() / 1_000_000_000);
-                json_response(
-                    state
-                        .replay
-                        .frame(timestamp)
-                        .unwrap_or_else(|| json!({"listeners": []})),
-                )
-            }
-            "settings" => {
-                let submitted: ReplaySettings = match parse_body(request) {
+            "index" => {
+                let from = match query_nonneg_i64(request, "from") {
                     Ok(value) => value,
                     Err(response) => return response,
                 };
-                let mut state = state;
-                state.cfg.replay = submitted.clone();
-                state.replay = ReplayRing::new(submitted.size_mb);
-                if let Err(error) = Self::save_locked(&state) {
-                    return json_error(500, format!("保存失败: {error}"));
+                let to = match query_nonneg_i64(request, "to") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let last = match query_nonneg_i64(request, "last") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let points = match query_nonneg_i64(request, "points") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let state = Self::lock(&self.state);
+                let settings = state.cfg.replay.effective();
+                let mut view = state
+                    .replay
+                    .index(from, to, last, points.min(1000) as usize);
+                view["settings"] = serde_json::to_value(&settings).unwrap_or(Value::Null);
+                json_response(view)
+            }
+            "frame" => {
+                let timestamp = match query_nonneg_i64(request, "t") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let focus = query_param_decoded(request, "focus").unwrap_or_default();
+                if !replay_focus_ok(&focus) {
+                    return json_error(400, "参数无效");
                 }
-                json_response(
-                    json!({"step": 1, "buckets": [], "settings": submitted, "limit": submitted.size_mb}),
-                )
+                let Some(value) = Self::lock(&self.state).replay.frame(timestamp, &focus) else {
+                    return json_error(404, "暂无回放数据");
+                };
+                json_response(value)
+            }
+            "settings" => {
+                let mut submitted: ReplaySettings = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                if let Err(error) = submitted.normalize() {
+                    return json_error(400, error);
+                }
+                {
+                    let mut state = Self::lock(&self.state);
+                    let old = state.cfg.replay.clone();
+                    state.cfg.replay = submitted.clone();
+                    state.replay.set_limit(submitted.size_mb);
+                    if let Err(error) = Self::save_locked(&state) {
+                        state.cfg.replay = old.clone();
+                        state.replay.set_limit(old.size_mb);
+                        return json_error(500, format!("保存失败: {error}"));
+                    }
+                }
+                self.sync_replay_sampler();
+                let state = Self::lock(&self.state);
+                let mut view = state.replay.index(0, 0, 0, 0);
+                view["settings"] = serde_json::to_value(&submitted).unwrap_or(Value::Null);
+                json_response(view)
             }
             _ => placeholder("topology/replay"),
         }
@@ -2187,6 +2380,74 @@ fn query_param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
     })
 }
 
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    out.push((high * 16 + low) as u8);
+                    index += 3;
+                } else {
+                    out.push(b'%');
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param_decoded(request: &Request, name: &str) -> Option<String> {
+    request.query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(key) == name {
+            Some(percent_decode(value))
+        } else {
+            None
+        }
+    })
+}
+
+fn query_nonneg_i64(request: &Request, name: &str) -> Result<i64, Response> {
+    let raw = query_param_decoded(request, name).unwrap_or_default();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    match raw.parse::<i64>() {
+        Ok(value) if value >= 0 => Ok(value),
+        _ => Err(json_error(400, "参数无效")),
+    }
+}
+
+fn replay_focus_ok(value: &str) -> bool {
+    let clipped = if value.len() <= 512 {
+        value
+    } else {
+        let mut cut = 512;
+        while cut > 0 && !value.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &value[..cut]
+    };
+    !clipped
+        .chars()
+        .any(|character| character < '\u{20}' || character == '\u{7f}')
+}
+
 fn escape_label(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -2244,7 +2505,7 @@ impl ModuleTrait for Module {
         state.store = Some(store);
         state.logs = Some(Arc::clone(&env.logs));
         state.cfg = cfg;
-        state.replay = ReplayRing::new(state.cfg.replay.size_mb);
+        state.replay = ReplayRing::new(state.cfg.replay.effective().size_mb);
         Self::publish_locked(&state);
         drop(state);
         let state = Self::lock(&self.state);
@@ -2257,16 +2518,21 @@ impl ModuleTrait for Module {
             return Ok(());
         }
         // 首次 start 按快照绑定；后续配置变更由 handle 末尾的 sync_runners 按 sameSocket 决定热重绑。
-        let listeners = {
+        let (listeners, disabled) = {
             let mut state = Self::lock(&self.state);
             state.started = true;
             if !state.cfg.settings.enable {
                 Self::log_locked(&state, ID, "Web 服务模块已禁用");
-                return Ok(());
+                (Vec::new(), true)
+            } else {
+                Self::rebuild_runtime_locked(&mut state);
+                (state.cfg.listeners.clone(), false)
             }
-            Self::rebuild_runtime_locked(&mut state);
-            state.cfg.listeners.clone()
         };
+        if disabled {
+            self.sync_replay_sampler();
+            return Ok(());
+        }
         Self::stop_runners(&self.runners);
 
         let enabled = listeners.iter().filter(|item| item.enable).count();
@@ -2321,6 +2587,7 @@ impl ModuleTrait for Module {
             let state = Self::lock(&self.state);
             Self::log_locked(&state, ID, format!("已加载 {enabled} 个监听器的配置与状态"));
         }
+        self.sync_replay_sampler();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -2330,6 +2597,7 @@ impl ModuleTrait for Module {
 
     fn stop(&mut self) -> Result<(), ModuleError> {
         Self::stop_runners(&self.runners);
+        self.stop_replay_sampler();
         let mut state = Self::lock(&self.state);
         state.started = false;
         state.pools.clear();
@@ -3484,5 +3752,177 @@ mod tests {
         );
         assert_eq!(report.imported, 1);
         assert_eq!(listeners[0].sites.len(), 1);
+    }
+
+    fn query_request(method: &str, path: &str, query: &str, body: Value) -> Request {
+        let mut request = request(method, path, body);
+        request.query = query.to_owned();
+        request
+    }
+
+    fn replay_value(requests: i64, qps: f64) -> Value {
+        let rate = json!({"qps": qps, "bps": qps * 100.0, "upBps": 0.0, "qps60": qps});
+        json!({
+            "enabled": true,
+            "requests": requests,
+            "active": 1,
+            "rate": rate,
+            "listeners": [{
+                "id": "l:l1", "key": "l1", "enable": true, "running": true,
+                "requests": requests, "rate": rate, "actions": [],
+                "sites": [{
+                    "id": "s:l1/a", "key": "a", "enable": true, "running": true,
+                    "requests": requests, "rate": rate, "upstreams": [],
+                }],
+            }],
+            "ips": [{"ip": "192.0.2.1", "nodes": ["s:l1/a"]}],
+            "ipTotal": 1,
+        })
+    }
+
+    fn push_replay_frame(module: &Module, at: i64, requests: i64, qps: f64) {
+        let summary = ReplaySummary {
+            qps,
+            bps: qps * 100.0,
+            active: 1,
+            ips: 1,
+            issue: false,
+        };
+        Module::lock(&module.state)
+            .replay
+            .push_summary(at, replay_value(requests, qps), summary);
+    }
+
+    #[test]
+    fn replay_settings_and_query_validation() {
+        let module = setup();
+        let index = "/api/webservice/topology/replay";
+        for query in ["from=x", "to=-5", "points=1.5", "last=abc"] {
+            let response = module
+                .handle(&query_request("GET", index, query, json!({})))
+                .unwrap();
+            assert_eq!(response.status, 400, "{query}");
+        }
+        let frame_path = "/api/webservice/topology/replay/frame";
+        for query in ["t=-1", "t=abc", "t=1&focus=a%00b"] {
+            let response = module
+                .handle(&query_request("GET", frame_path, query, json!({})))
+                .unwrap();
+            assert_eq!(response.status, 400, "{query}");
+        }
+        let missing = module
+            .handle(&query_request("GET", frame_path, "t=1", json!({})))
+            .unwrap();
+        assert_eq!(missing.status, 404);
+        let error: Value = serde_json::from_slice(&missing.body).unwrap();
+        assert_eq!(error["error"], "暂无回放数据");
+
+        for body in [json!({"sizeMB": 257}), json!({"sizeMB": -1})] {
+            let response = module
+                .handle(&request(
+                    "PUT",
+                    "/api/webservice/topology/replay/settings",
+                    body,
+                ))
+                .unwrap();
+            assert_eq!(response.status, 400);
+        }
+        push_replay_frame(&module, 100, 1, 0.0);
+        let disabled = json_body(module.handle(&request(
+            "PUT",
+            "/api/webservice/topology/replay/settings",
+            json!({"enable": false, "sizeMB": 0}),
+        )));
+        assert_eq!(disabled["settings"]["sizeMB"], 8);
+        assert_eq!(disabled["settings"]["enable"], false);
+        assert_eq!(disabled["limit"], 8_i64 * 1024 * 1024);
+        assert_eq!(disabled["step"], REPLAY_STEP);
+        assert_eq!(disabled["frames"], 0);
+        assert!(disabled["buckets"].as_array().unwrap().is_empty());
+        assert!(module.replay_thread.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn replay_frame_index_and_series() {
+        let module = setup();
+        let base = 1_700_000_000;
+        for (index, requests) in [100, 110, 130, 130, 5, 25].into_iter().enumerate() {
+            push_replay_frame(
+                &module,
+                base + index as i64 * REPLAY_STEP,
+                requests,
+                index as f64,
+            );
+        }
+        let at = base + 25;
+        let frame = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology/replay/frame",
+            &format!("t={at}&focus=s%3Al1%2Fa"),
+            json!({}),
+        )));
+        assert_eq!(frame["time"].as_i64().unwrap(), at);
+        assert_eq!(frame["requests"], 25);
+        assert_eq!(frame["focus"], "s:l1/a");
+        assert_eq!(frame["seriesStep"], REPLAY_STEP);
+        assert_eq!(frame["replay"]["start"], base);
+        assert_eq!(frame["replay"]["end"], at);
+        assert_eq!(frame["replay"]["step"], REPLAY_STEP);
+        let series = frame["series"].as_array().unwrap();
+        assert_eq!(series.len(), 12);
+        let last: Vec<i64> = series[series.len() - 6..]
+            .iter()
+            .map(|point| point["requests"].as_i64().unwrap())
+            .collect();
+        assert_eq!(last, [0, 10, 20, 0, 20, 20]);
+        assert_eq!(series[series.len() - 4]["bytes"], 1000);
+
+        // 相同内容相邻采样合并为一段，样本数仍按采样间隔累计。
+        push_replay_frame(&module, at + REPLAY_STEP, 25, 5.0);
+        let index = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology/replay",
+            "last=20&points=100000",
+            json!({}),
+        )));
+        assert_eq!(index["frames"], 6);
+        assert_eq!(index["samples"], 7);
+        assert_eq!(index["start"], base);
+        assert_eq!(index["end"], at + REPLAY_STEP);
+        assert_eq!(index["from"], at - 15);
+        assert_eq!(index["to"], at + REPLAY_STEP);
+        assert_eq!(index["bucket"].as_i64().unwrap() % REPLAY_STEP, 0);
+        assert_eq!(index["buckets"].as_array().unwrap().len(), 5);
+
+        let merged = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology/replay/frame",
+            &format!("t={}", at + REPLAY_STEP),
+            json!({}),
+        )));
+        assert_eq!(merged["time"], at + REPLAY_STEP);
+        assert_eq!(merged["replay"]["frameStart"], at);
+        assert_eq!(merged["replay"]["frameEnd"], at + REPLAY_STEP);
+        assert_eq!(merged["replay"]["prev"], at);
+        assert_eq!(merged["replay"]["next"], 0);
+    }
+
+    #[test]
+    fn replay_sampler_follows_module_lifecycle() {
+        let mut module = setup();
+        create_listener(
+            &module,
+            "web",
+            8080,
+            json!([{"name": "app", "enable": true, "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        module.state.lock().unwrap().cfg.listeners[0].port = 0;
+        module.state.lock().unwrap().cfg.replay.enable = true;
+        module.start(&Runtime::new()).unwrap();
+        assert!(module.replay_thread.lock().unwrap().is_some());
+        module.stop().unwrap();
+        assert!(module.replay_thread.lock().unwrap().is_none());
+        assert!(!module.state.lock().unwrap().started);
     }
 }

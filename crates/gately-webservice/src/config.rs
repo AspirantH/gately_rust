@@ -1088,8 +1088,27 @@ pub struct VisitorSettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct ReplaySettings {
     pub enable: bool,
-    #[serde(alias = "sizeMB")]
+    #[serde(rename = "sizeMB", alias = "sizeMb")]
     pub size_mb: i64,
+}
+
+impl ReplaySettings {
+    /// 与 Go `ReplaySettings.Normalize` 一致：0 取默认 8 MiB，范围为 1..=256。
+    pub fn normalize(&mut self) -> Result<(), String> {
+        if self.size_mb == 0 {
+            self.size_mb = 8;
+        }
+        if !(1..=256).contains(&self.size_mb) {
+            return Err("回放容量应在 1 到 256 MiB 之间".into());
+        }
+        Ok(())
+    }
+
+    pub fn effective(&self) -> Self {
+        let mut normalized = self.clone();
+        let _ = normalized.normalize();
+        normalized
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

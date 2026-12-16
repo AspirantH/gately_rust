@@ -630,29 +630,219 @@ impl TrafficStats {
     }
 }
 
-/// 拓扑回放的简易环形缓冲。
+/// 回放采样间隔（秒），与 Go `replayStep` 一致。
+pub const REPLAY_STEP: i64 = 5;
+/// 回放默认容量（MiB）与最大容量，与 Go `replayDefaultMB` / `replayMaxMB` 一致。
+pub const REPLAY_DEFAULT_MB: i64 = 8;
+pub const REPLAY_MAX_MB: i64 = 256;
+const REPLAY_FRAME_OVERHEAD: i64 = 128;
+const REPLAY_DEFAULT_POINTS: usize = 400;
+const REPLAY_MAX_POINTS: usize = 1000;
+const REPLAY_SERIES_SECONDS: i64 = 60;
+const REPLAY_SERIES_POINTS: usize = (REPLAY_SERIES_SECONDS / REPLAY_STEP) as usize;
+
+/// 一帧回放摘要，用于时间轴概览。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplaySummary {
+    pub qps: f64,
+    pub bps: f64,
+    pub active: i32,
+    pub ips: i32,
+    pub issue: bool,
+}
+
+fn topology_number(value: &Value, key: &str) -> f64 {
+    value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn upstream_unhealthy(node: &Value) -> bool {
+    node.get("upstreams")
+        .and_then(Value::as_array)
+        .is_some_and(|upstreams| {
+            upstreams
+                .iter()
+                .any(|upstream| upstream.get("healthy").and_then(Value::as_bool) == Some(false))
+        })
+}
+
+impl ReplaySummary {
+    fn from_topology(value: &Value) -> Self {
+        let rate = value.get("rate").unwrap_or(&Value::Null);
+        let issue = value
+            .get("listeners")
+            .and_then(Value::as_array)
+            .is_some_and(|listeners| {
+                listeners.iter().any(|listener| {
+                    let enabled = listener
+                        .get("enable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let error = listener["error"].as_str().unwrap_or_default();
+                    (enabled && !error.is_empty()) || upstream_unhealthy(listener)
+                })
+            });
+        Self {
+            qps: topology_number(rate, "qps"),
+            bps: topology_number(rate, "bps"),
+            active: topology_number(value, "active") as i32,
+            ips: topology_number(value, "ipTotal") as i32,
+            issue,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReplayFrame {
+    start: i64,
+    end: i64,
+    value: Value,
+    summary: ReplaySummary,
+    cost: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ReplayNodeStat {
+    ok: bool,
+    requests: i64,
+    qps: f64,
+    bps: f64,
+}
+
+fn node_stat(node: &Value, focus: &str) -> Option<ReplayNodeStat> {
+    let node_matches = node["id"].as_str() == Some(focus) || node["key"].as_str() == Some(focus);
+    if !node_matches {
+        return None;
+    }
+    Some(ReplayNodeStat {
+        ok: true,
+        requests: node["requests"].as_i64().unwrap_or(0),
+        qps: topology_number(&node["rate"], "qps"),
+        bps: topology_number(&node["rate"], "bps"),
+    })
+}
+
+fn topology_node_stat(value: &Value, focus: &str) -> ReplayNodeStat {
+    if focus == "internet" || focus == "gately" {
+        return ReplayNodeStat {
+            ok: true,
+            requests: value["requests"].as_i64().unwrap_or(0),
+            qps: topology_number(&value["rate"], "qps"),
+            bps: topology_number(&value["rate"], "bps"),
+        };
+    }
+    let empty = Vec::new();
+    let listeners = value["listeners"].as_array().unwrap_or(&empty);
+    for listener in listeners {
+        if let Some(stat) = node_stat(listener, focus) {
+            return stat;
+        }
+        let actions = listener["actions"].as_array().unwrap_or(&empty);
+        for action in actions {
+            if let Some(stat) = node_stat(action, focus) {
+                return stat;
+            }
+        }
+        let sites = listener["sites"].as_array().unwrap_or(&empty);
+        for site in sites {
+            if let Some(stat) = node_stat(site, focus) {
+                return stat;
+            }
+            let upstreams = site["upstreams"].as_array().unwrap_or(&empty);
+            for upstream in upstreams {
+                if let Some(stat) = node_stat(upstream, focus) {
+                    return stat;
+                }
+            }
+        }
+    }
+    ReplayNodeStat::default()
+}
+
+/// 拓扑回放的进程内存储：相同内容的相邻采样合并为一段，按序列化字节数淘汰最旧段。
 #[derive(Debug)]
 pub struct ReplayRing {
-    capacity: usize,
-    frames: VecDeque<(i64, Value)>,
+    limit_bytes: i64,
+    used: i64,
+    frames: VecDeque<ReplayFrame>,
+}
+
+/// 无效容量（手工编辑配置）按 Go `effectiveReplaySettings` 回退到默认值。
+fn effective_replay_size(size_mb: i64) -> i64 {
+    if (1..=REPLAY_MAX_MB).contains(&size_mb) {
+        size_mb
+    } else {
+        REPLAY_DEFAULT_MB
+    }
 }
 
 impl ReplayRing {
-    pub fn new(capacity_mb: i64) -> Self {
-        let capacity = (capacity_mb.max(1) as usize)
-            .saturating_mul(1024)
-            .min(100_000);
+    pub fn new(size_mb: i64) -> Self {
         Self {
-            capacity,
-            frames: VecDeque::with_capacity(capacity.min(1024)),
+            limit_bytes: effective_replay_size(size_mb).saturating_mul(1024 * 1024),
+            used: 0,
+            frames: VecDeque::new(),
         }
     }
 
+    pub fn set_limit(&mut self, size_mb: i64) {
+        self.limit_bytes = effective_replay_size(size_mb).saturating_mul(1024 * 1024);
+        self.evict();
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.used = 0;
+    }
+
     pub fn push(&mut self, timestamp: i64, frame: Value) {
-        if self.frames.len() == self.capacity {
-            self.frames.pop_front();
+        let summary = ReplaySummary::from_topology(&frame);
+        self.push_summary(timestamp, frame, summary);
+    }
+
+    pub fn push_summary(&mut self, timestamp: i64, frame: Value, summary: ReplaySummary) {
+        let mut reset = false;
+        let mut merged = false;
+        if let Some(last) = self.frames.back() {
+            if timestamp <= last.end {
+                if timestamp > last.end.saturating_sub(REPLAY_STEP) {
+                    return;
+                }
+                reset = true;
+            } else if timestamp.saturating_sub(last.end) <= 2 * REPLAY_STEP && last.value == frame {
+                merged = true;
+            }
         }
-        self.frames.push_back((timestamp, frame));
+        if reset {
+            self.clear();
+        } else if merged {
+            if let Some(last) = self.frames.back_mut() {
+                last.end = timestamp;
+            }
+            return;
+        }
+        let cost = serde_json::to_vec(&frame)
+            .map(|bytes| bytes.len() as i64)
+            .unwrap_or(0)
+            .saturating_add(REPLAY_FRAME_OVERHEAD);
+        self.frames.push_back(ReplayFrame {
+            start: timestamp,
+            end: timestamp,
+            value: frame,
+            summary,
+            cost,
+        });
+        self.used = self.used.saturating_add(cost);
+        self.evict();
+    }
+
+    fn evict(&mut self) {
+        while self.used > self.limit_bytes && self.frames.len() > 1 {
+            if let Some(oldest) = self.frames.pop_front() {
+                self.used = self.used.saturating_sub(oldest.cost);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -663,21 +853,241 @@ impl ReplayRing {
         self.frames.is_empty()
     }
 
+    pub fn used(&self) -> i64 {
+        self.used
+    }
+
+    pub fn limit_bytes(&self) -> i64 {
+        self.limit_bytes
+    }
+
     pub fn since(&self, from: i64, to: i64, limit: usize) -> Vec<Value> {
         self.frames
             .iter()
-            .filter(|(timestamp, _)| *timestamp >= from && (to == 0 || *timestamp <= to))
+            .filter(|frame| frame.end >= from && (to == 0 || frame.start <= to))
             .rev()
             .take(limit.max(1))
-            .map(|(_, frame)| frame.clone())
+            .map(|frame| frame.value.clone())
             .collect()
     }
 
-    pub fn frame(&self, timestamp: i64) -> Option<Value> {
-        self.frames
+    fn find_index(&self, timestamp: i64) -> Option<usize> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mut index = 0usize;
+        while index + 1 < self.frames.len() && self.frames[index + 1].start <= timestamp {
+            index += 1;
+        }
+        Some(index)
+    }
+
+    fn covering(&self, timestamp: i64) -> Option<&ReplayFrame> {
+        let index = self.find_index(timestamp)?;
+        let frame = &self.frames[index];
+        if frame.start > timestamp || timestamp >= frame.end.saturating_add(REPLAY_STEP) {
+            return None;
+        }
+        Some(frame)
+    }
+
+    fn series(&self, at: i64, focus: &str) -> Vec<Value> {
+        let get = |timestamp: i64| -> ReplayNodeStat {
+            self.covering(timestamp)
+                .map(|frame| topology_node_stat(&frame.value, focus))
+                .unwrap_or_default()
+        };
+        let mut previous = get(at.saturating_sub(REPLAY_SERIES_SECONDS));
+        let mut out = Vec::with_capacity(REPLAY_SERIES_POINTS);
+        for remaining in (0..REPLAY_SERIES_POINTS).rev() {
+            let timestamp = at.saturating_sub(remaining as i64 * REPLAY_STEP);
+            let current = get(timestamp);
+            let requests = if !current.ok {
+                0
+            } else if previous.ok && current.requests >= previous.requests {
+                current.requests.saturating_sub(previous.requests)
+            } else {
+                (current.qps * REPLAY_STEP as f64).round() as i64
+            };
+            let bytes = if current.ok {
+                (current.bps * REPLAY_STEP as f64).round() as i64
+            } else {
+                0
+            };
+            out.push(serde_json::json!({
+                "time": timestamp,
+                "requests": requests,
+                "bytes": bytes,
+            }));
+            previous = current;
+        }
+        out
+    }
+
+    /// 返回 t 时刻的回放帧，附 Go `ReplayMeta`；focus 非空时附最近 60 秒曲线。
+    pub fn frame(&self, timestamp: i64, focus: &str) -> Option<Value> {
+        let index = self.find_index(timestamp)?;
+        let frame = &self.frames[index];
+        let at = if index == 0 && frame.start > timestamp {
+            frame.start
+        } else if timestamp <= frame.end {
+            frame.start + (timestamp - frame.start) / REPLAY_STEP * REPLAY_STEP
+        } else if timestamp < frame.end.saturating_add(REPLAY_STEP)
+            || index + 1 == self.frames.len()
+        {
+            frame.end
+        } else {
+            self.frames[index + 1].start
+        };
+        let previous = if at > frame.start {
+            at.saturating_sub(REPLAY_STEP)
+        } else if index > 0 {
+            self.frames[index - 1].end
+        } else {
+            0
+        };
+        let next = if at.saturating_add(REPLAY_STEP) <= frame.end {
+            at.saturating_add(REPLAY_STEP)
+        } else if index + 1 < self.frames.len() {
+            self.frames[index + 1].start
+        } else {
+            0
+        };
+        let series = if focus.is_empty() {
+            None
+        } else {
+            Some(self.series(at, focus))
+        };
+        let mut value = frame.value.clone();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("time".into(), serde_json::json!(at));
+            if !focus.is_empty() {
+                object.insert("focus".into(), serde_json::json!(focus));
+            }
+            object.insert(
+                "replay".into(),
+                serde_json::json!({
+                    "start": self.frames[0].start,
+                    "end": self.frames[self.frames.len() - 1].end,
+                    "frameStart": frame.start,
+                    "frameEnd": frame.end,
+                    "prev": previous,
+                    "next": next,
+                    "step": REPLAY_STEP,
+                }),
+            );
+            if let Some(series) = series {
+                object.insert("seriesStep".into(), serde_json::json!(REPLAY_STEP));
+                object.insert("series".into(), serde_json::json!(series));
+            }
+        }
+        Some(value)
+    }
+
+    /// 与 Go `replayStore.index` 一致的时间轴概览。
+    pub fn index(&self, from: i64, to: i64, last: i64, points: usize) -> Value {
+        let points = if points == 0 {
+            REPLAY_DEFAULT_POINTS
+        } else {
+            points.min(REPLAY_MAX_POINTS)
+        };
+        let mut out = serde_json::json!({
+            "used": self.used,
+            "limit": self.limit_bytes,
+            "frames": self.frames.len(),
+            "samples": 0,
+            "start": 0,
+            "end": 0,
+            "step": REPLAY_STEP,
+            "from": 0,
+            "to": 0,
+            "bucket": 0,
+            "buckets": [],
+        });
+        if self.frames.is_empty() {
+            return out;
+        }
+        let start = self.frames[0].start;
+        let end = self.frames[self.frames.len() - 1].end;
+        let samples: i64 = self
+            .frames
             .iter()
-            .rfind(|(stamp, _)| *stamp <= timestamp)
-            .map(|(_, frame)| frame.clone())
+            .map(|frame| (frame.end - frame.start) / REPLAY_STEP + 1)
+            .sum();
+        out["samples"] = serde_json::json!(samples);
+        out["start"] = serde_json::json!(start);
+        out["end"] = serde_json::json!(end);
+
+        let mut from = from;
+        let mut to = to;
+        if last > 0 {
+            from = end.saturating_sub(last);
+        }
+        if from <= 0 || from < start {
+            from = start;
+        }
+        if to <= 0 || to > end {
+            to = end;
+        }
+        if to < from {
+            to = from;
+        }
+        out["from"] = serde_json::json!(from);
+        out["to"] = serde_json::json!(to);
+
+        let span = to.saturating_sub(from).saturating_add(REPLAY_STEP).max(1);
+        let mut bucket = span.saturating_add(points as i64 - 1) / points as i64;
+        bucket = (bucket.saturating_add(REPLAY_STEP - 1) / REPLAY_STEP) * REPLAY_STEP;
+        let count = (span.saturating_add(bucket - 1) / bucket).max(1) as usize;
+        let mut buckets: Vec<Option<Value>> = vec![None; count];
+        for frame in &self.frames {
+            if frame.end < from || frame.start > to {
+                continue;
+            }
+            let first = frame.start.max(from);
+            let last = frame.end.min(to);
+            let first_slot = (first - from) / bucket;
+            let last_slot = (last - from) / bucket;
+            for slot in first_slot..=last_slot {
+                if slot < 0 || slot as usize >= count {
+                    continue;
+                }
+                let entry = buckets[slot as usize].get_or_insert_with(|| {
+                    serde_json::json!({
+                        "t": from + slot * bucket,
+                        "qps": 0.0,
+                        "bps": 0.0,
+                        "active": 0,
+                        "ips": 0,
+                    })
+                });
+                let object = entry.as_object_mut().expect("bucket object");
+                let qps = object["qps"].as_f64().unwrap_or(0.0).max(frame.summary.qps);
+                let bps = object["bps"].as_f64().unwrap_or(0.0).max(frame.summary.bps);
+                let active = object["active"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .max(frame.summary.active as i64);
+                let ips = object["ips"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .max(frame.summary.ips as i64);
+                object.insert(
+                    "qps".into(),
+                    serde_json::json!((qps * 100.0).round() / 100.0),
+                );
+                object.insert("bps".into(), serde_json::json!(bps.round()));
+                object.insert("active".into(), serde_json::json!(active));
+                object.insert("ips".into(), serde_json::json!(ips));
+                if frame.summary.issue {
+                    object.insert("issue".into(), serde_json::json!(true));
+                }
+            }
+        }
+        let buckets: Vec<Value> = buckets.into_iter().flatten().collect();
+        out["bucket"] = serde_json::json!(bucket);
+        out["buckets"] = serde_json::json!(buckets);
+        out
     }
 }
 
@@ -1588,7 +1998,7 @@ mod tests {
         assert_eq!(ring.len(), 5);
         let frames = ring.since(0, 0, 2);
         assert_eq!(frames[0]["n"], 4);
-        assert_eq!(ring.frame(2).unwrap()["n"], 2);
+        assert_eq!(ring.frame(2, "").unwrap()["n"], 2);
     }
 
     #[test]
