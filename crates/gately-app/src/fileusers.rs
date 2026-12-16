@@ -83,6 +83,8 @@ impl FileUsersRegistry {
 
     /// `GET /api/fileusers`：脱敏列表、自助开关、加载错误与已启用服务的聚合视图。
     pub(crate) fn view(&self, app: &App) -> Response {
+        // 旧接口 /api/<服务>/shared-users 也会直接写同一份文件，读取时重新载入以保持一致。
+        self.reload();
         let (file, error) = self.lock().clone();
         let users: Vec<webdav::User> = file
             .users
@@ -105,6 +107,7 @@ impl FileUsersRegistry {
 
     /// `GET /api/fileusers/secrets`：明文密码按用户名索引；bcrypt 哈希原样返回。
     pub(crate) fn secrets(&self) -> Response {
+        self.reload();
         let (file, _) = self.lock().clone();
         let mut out = Map::new();
         for user in file.users {
@@ -599,6 +602,18 @@ mod tests {
         assert_eq!(legacy.status, 200);
         assert_eq!(body(&legacy)["users"][0]["name"], "bob");
         assert_eq!(body(&legacy)["users"][0]["password"], "********");
+
+        // 反向也互通：旧接口写入后中央接口重新载入同一份文件。
+        let mut legacy_put = Request::new("PUT", "/api/webdav/shared-users");
+        legacy_put.body = serde_json::to_vec(&json!({"users": [user("carol", "pw")]})).unwrap();
+        assert_eq!(handler.handle(&legacy_put).status, 200);
+        let central = body(&get(&handler, "/api/fileusers"));
+        assert_eq!(central["users"][0]["name"], "carol");
+        assert_eq!(central["users"][0]["password"], "********");
+        assert_eq!(
+            body(&get(&handler, "/api/fileusers/secrets")),
+            json!({"carol": "pw"})
+        );
     }
 
     struct AuthFixture {
