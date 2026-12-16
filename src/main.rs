@@ -112,6 +112,7 @@ fn main() {
                             return;
                         }
                     };
+                    handler.start_net_traffic_sampler(Arc::clone(&runtime));
                     match Server::bind(settings, handler.clone()) {
                         Ok(server) => {
                             match server.local_addr() {

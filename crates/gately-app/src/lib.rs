@@ -204,7 +204,7 @@ pub struct AppHandler {
     /// 测试用：允许默认密码会话调用升级接口，避免与全局默认密码闸门混淆。
     #[cfg(test)]
     upgrade_allow_default_password: Mutex<bool>,
-    /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；无后台线程，GET 时按需采样。
+    /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；后台采样与 GET 共用 60 秒门限。
     net_traffic: Mutex<NetTrafficRecorder>,
 }
 
@@ -293,6 +293,65 @@ impl AppHandler {
             thread::sleep(Duration::from_millis(500));
             restart();
         });
+    }
+
+    /// 启动网流量后台采样：立即采样一次，之后每 60 秒一次，直到 Runtime 取消。
+    /// 与 GET 的按需采样共用 `maybe_sample` 的 60 秒门限，不会重复计数。
+    pub fn start_net_traffic_sampler(self: &Arc<Self>, runtime: Arc<Runtime>) {
+        self.start_net_traffic_sampler_with_interval(
+            runtime,
+            Duration::from_secs(NET_TRAFFIC_SAMPLE_INTERVAL as u64),
+        );
+    }
+
+    /// 测试入口：用自定义间隔运行同一采样循环，避免等待 60 秒。
+    fn start_net_traffic_sampler_with_interval(
+        self: &Arc<Self>,
+        runtime: Arc<Runtime>,
+        interval: Duration,
+    ) {
+        let handler = Arc::clone(self);
+        thread::spawn(move || {
+            handler.sample_net_traffic_once();
+            while !runtime.is_cancelled() {
+                let deadline = Instant::now() + interval;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || runtime.is_cancelled() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(200)));
+                }
+                if runtime.is_cancelled() {
+                    break;
+                }
+                handler.sample_net_traffic_once();
+            }
+        });
+    }
+
+    /// 采样一次：先复制设置并释放 app 锁，再加记录器锁复用现有 `maybe_sample` 逻辑。
+    fn sample_net_traffic_once(&self) {
+        let (enabled, retention_days) = {
+            let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                !app.settings().disable_net_traffic,
+                app.settings().net_traffic_days,
+            )
+        };
+        self.net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .maybe_sample(enabled, retention_days);
+    }
+
+    /// 测试注入点：替换记录器（含假计数器来源与时钟）。
+    #[cfg(test)]
+    fn set_net_traffic_recorder(&self, recorder: NetTrafficRecorder) {
+        *self
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = recorder;
     }
 
     /// 非 API 的 GET 请求交给嵌入式前端处理；安全入口前缀沿用 `strip_safe_path`。
@@ -15840,6 +15899,175 @@ mod tests {
         assert_eq!(counter.rx, 1234);
         assert_eq!(counter.tx, 5678);
         assert!(super::parse_proc_net_dev_line("  eth0: 1 2").is_none());
+    }
+
+    // ---------- 网流量后台采样 ----------
+
+    fn net_set_enabled(handler: &AppHandler, enabled: bool) {
+        handler
+            .app()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .settings
+            .disable_net_traffic = !enabled;
+    }
+
+    fn net_sampler_fixture(
+        now: i64,
+        enabled: bool,
+    ) -> (
+        Arc<AppHandler>,
+        Arc<Runtime>,
+        Arc<TestCounterSource>,
+        Arc<TestClock>,
+    ) {
+        let fixtures = auth_fixtures();
+        let handler = Arc::new(fixtures.handler);
+        let config_dir = handler
+            .app()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_dir()
+            .to_path_buf();
+        let source = Arc::new(TestCounterSource {
+            values: Arc::new(Mutex::new(net_counters(&[("eth0", 100, 25)]))),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let clock = Arc::new(TestClock {
+            now: Arc::new(Mutex::new(now)),
+            offset: 0,
+        });
+        let recorder = NetTrafficRecorder::open(
+            config_dir.join("nettraffic.jsonl"),
+            90,
+            source.clone() as Arc<dyn NetTrafficSource>,
+            clock.clone() as Arc<dyn NetTrafficClock>,
+        );
+        handler.set_net_traffic_recorder(recorder);
+        net_set_enabled(&handler, enabled);
+        (handler, Runtime::new(), source, clock)
+    }
+
+    fn net_wait_for<F>(label: &str, predicate: F)
+    where
+        F: Fn() -> bool,
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !predicate() {
+            assert!(Instant::now() < deadline, "等待 {label} 超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn net_sampler_totals(handler: &AppHandler) -> (u64, u64) {
+        let recorder = handler
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let result = recorder.daily(2, "");
+        (result.rx, result.tx)
+    }
+
+    fn net_sampler_last_sample(handler: &AppHandler) -> Option<i64> {
+        handler
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_sample
+    }
+
+    #[test]
+    fn nettraffic_background_sampler_records_samples() {
+        let now = net_at("2026-12-16 12:00");
+        let (handler, runtime, source, clock) = net_sampler_fixture(now, true);
+        handler.start_net_traffic_sampler_with_interval(
+            Arc::clone(&runtime),
+            Duration::from_millis(20),
+        );
+        net_wait_for("首次后台采样", || {
+            source.calls.load(Ordering::SeqCst) >= 1
+        });
+        assert_eq!(net_sampler_totals(&handler), (0, 0), "首次采样只建基准");
+
+        // 先更新计数器再推进假时钟，避免采样恰巧落在两次更新之间。
+        net_set_values(&source, &[("eth0", 220, 55)]);
+        net_advance(&clock, now + 90);
+        net_wait_for("后台记录增量", || {
+            net_sampler_totals(&handler).0 >= 120
+        });
+        assert_eq!(net_sampler_totals(&handler), (120, 30));
+        runtime.cancel();
+    }
+
+    #[test]
+    fn nettraffic_background_sampler_stops_after_cancel() {
+        let now = net_at("2026-12-16 12:00");
+        let (handler, runtime, source, clock) = net_sampler_fixture(now, true);
+        handler.start_net_traffic_sampler_with_interval(
+            Arc::clone(&runtime),
+            Duration::from_millis(10),
+        );
+        net_wait_for("首次后台采样", || {
+            source.calls.load(Ordering::SeqCst) >= 1
+        });
+        runtime.cancel();
+        thread::sleep(Duration::from_millis(30));
+        let calls_at_cancel = source.calls.load(Ordering::SeqCst);
+        // 若采样线程仍在运行，推进假时钟越过 60 秒门限会触发再次采样。
+        net_advance(&clock, now + 60);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            calls_at_cancel,
+            "取消后不应继续采样"
+        );
+        let _ = &handler;
+    }
+
+    #[test]
+    fn nettraffic_background_sampler_disabled_only_clears_baseline() {
+        let now = net_at("2026-12-16 12:00");
+        let (handler, runtime, source, clock) = net_sampler_fixture(now, false);
+        handler.start_net_traffic_sampler_with_interval(
+            Arc::clone(&runtime),
+            Duration::from_millis(10),
+        );
+        net_wait_for("关闭态清空基准", || {
+            net_sampler_last_sample(&handler) == Some(now)
+        });
+        net_set_values(&source, &[("eth0", 500, 500)]);
+        net_advance(&clock, now + 120);
+        net_wait_for("关闭态刷新采样时刻", || {
+            net_sampler_last_sample(&handler) == Some(now + 120)
+        });
+        {
+            let recorder = handler
+                .net_traffic
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(recorder.prev.is_empty(), "关闭时应只清基准");
+            assert_eq!(source.calls.load(Ordering::SeqCst), 0, "关闭时不应读取网卡");
+        }
+        assert_eq!(net_sampler_totals(&handler), (0, 0));
+
+        net_set_enabled(&handler, true);
+        net_advance(&clock, now + 180);
+        net_wait_for("开启后重建基准", || {
+            net_sampler_last_sample(&handler) == Some(now + 180)
+        });
+        assert_eq!(
+            net_sampler_totals(&handler),
+            (0, 0),
+            "重新开启后第一次采样不应补记关闭期间的流量"
+        );
+
+        net_set_values(&source, &[("eth0", 600, 520)]);
+        net_advance(&clock, now + 240);
+        net_wait_for("开启后记录增量", || {
+            net_sampler_totals(&handler).0 >= 100
+        });
+        assert_eq!(net_sampler_totals(&handler), (100, 20));
+        runtime.cancel();
     }
 
     // ---------- /api/system/upgrade ----------
