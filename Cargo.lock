@@ -938,6 +938,7 @@ name = "gately-webservice"
 version = "0.1.0"
 dependencies = [
  "gately-config",
+ "gately-core",
  "gately-hostname",
  "gately-iplist",
  "gately-logbuf",
