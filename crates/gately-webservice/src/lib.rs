@@ -8,6 +8,7 @@ mod adminaddr;
 mod config;
 mod hop;
 mod lucky;
+mod proxy;
 mod runtime;
 
 pub use adminaddr::{
@@ -24,6 +25,7 @@ pub use hop::{
     HopContext,
 };
 pub use lucky::{convert_lucky_document, LuckyOptions, LuckyReport};
+pub use proxy::{plan_proxy, ProxyInput, ProxyPlan};
 pub use runtime::{
     access_decision, match_domain, match_location, match_path_rule, parse_nginx_conf,
     parse_upstream, path_matches, select_site, site_access, AccessDecision, HealthState,

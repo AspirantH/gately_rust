@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+gately-core = { path = "../gately-core" }
 gately-config = { path = "../gately-config" }
 gately-hostname = { path = "../gately-hostname" }
 gately-iplist = { path = "../gately-iplist" }
