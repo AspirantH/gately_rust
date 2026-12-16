@@ -619,7 +619,8 @@ impl Module {
             state.cfg.settings = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        state.replay = ReplayRing::new(state.cfg.replay.effective().size_mb);
+        let replay_size = state.cfg.replay.effective().size_mb;
+        state.replay.set_limit(replay_size);
         json_response(serde_json::to_value(submitted.view()).unwrap_or(Value::Null))
     }
 
@@ -985,10 +986,7 @@ impl Module {
         let (enabled, size_mb) = {
             let state = Self::lock(&self.state);
             let settings = state.cfg.replay.effective();
-            (
-                state.started && state.cfg.settings.enable && settings.enable,
-                settings.size_mb,
-            )
+            (state.started && settings.enable, settings.size_mb)
         };
         if !enabled {
             Self::lock(&self.state).replay.clear();
@@ -3828,6 +3826,14 @@ mod tests {
             assert_eq!(response.status, 400);
         }
         push_replay_frame(&module, 100, 1, 0.0);
+        let settings = json_body(module.handle(&Request::new("GET", "/api/webservice/settings")));
+        let saved = module
+            .handle(&request("PUT", "/api/webservice/settings", settings))
+            .unwrap();
+        assert_eq!(saved.status, 200);
+        let preserved = json_body(module.handle(&Request::new("GET", index)));
+        assert_eq!(preserved["frames"], 1);
+
         let disabled = json_body(module.handle(&request(
             "PUT",
             "/api/webservice/topology/replay/settings",
@@ -3924,5 +3930,20 @@ mod tests {
         module.stop().unwrap();
         assert!(module.replay_thread.lock().unwrap().is_none());
         assert!(!module.state.lock().unwrap().started);
+    }
+
+    #[test]
+    fn replay_sampler_starts_independently_of_webservice_switch() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = false;
+            state.cfg.replay.enable = true;
+        }
+        module.sync_replay_sampler();
+        assert!(module.replay_thread.lock().unwrap().is_some());
+        module.stop_replay_sampler();
+        assert!(module.replay_thread.lock().unwrap().is_none());
     }
 }
