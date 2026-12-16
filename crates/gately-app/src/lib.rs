@@ -204,7 +204,7 @@ pub struct AppHandler {
     /// 测试用：允许默认密码会话调用升级接口，避免与全局默认密码闸门混淆。
     #[cfg(test)]
     upgrade_allow_default_password: Mutex<bool>,
-    /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；后台采样与 GET 共用 60 秒门限。
+    /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；后台采样写入，GET 只查询。
     net_traffic: Mutex<NetTrafficRecorder>,
 }
 
@@ -343,6 +343,16 @@ impl AppHandler {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .maybe_sample(enabled, retention_days);
+    }
+
+    /// 退出前把尚未到落盘间隔的增量写入文件；对应 Go 的 `netTraffic.Flush()`。
+    pub fn flush_net_traffic(&self) {
+        let mut recorder = self
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = recorder.clock.now();
+        recorder.flush(now);
     }
 
     /// 测试注入点：替换记录器（含假计数器来源与时钟）。
@@ -1771,14 +1781,13 @@ impl AppHandler {
                 }
             }
         };
+        // GET 只查询，不读取网卡计数；enabled 取自当前设置，仅用于响应字段。
         let enabled = !app.settings().disable_net_traffic;
-        let retention_days = app.settings().net_traffic_days;
         let (supported, info, result) = {
-            let mut recorder = self
+            let recorder = self
                 .net_traffic
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            recorder.maybe_sample(enabled, retention_days);
             let result = match date.as_ref() {
                 Some(date) => recorder.hourly(date, &nic),
                 None => recorder.daily(days, &nic),
@@ -9241,6 +9250,11 @@ fn format_rfc3339_utc(secs: i64) -> String {
 
 // ---------- 网卡流量统计：对应 Go 的 internal/nettraffic 与 app/nettraffic.go ----------
 
+/// 演示模式标志；与 gately-nettools 的 `demo_enabled()` 保持一致。
+pub fn demo_enabled() -> bool {
+    std::env::var_os("GATELY_DEMO").is_some()
+}
+
 const NET_TRAFFIC_MAX_DAYS: usize = 365;
 const NET_TRAFFIC_DEFAULT_DAYS: usize = 90;
 const NET_TRAFFIC_QUERY_DEFAULT_DAYS: usize = 30;
@@ -15511,6 +15525,7 @@ mod tests {
     fn nettraffic_query_validation_and_shape() {
         let now = net_at("2026-12-16 12:00");
         let (fixtures, _, _) = net_fixture(&[("eth0", 100, 50)], now, 0, 90);
+        fixtures.handler.sample_net_traffic_once();
 
         for (query, expected) in [
             ("date=2026-02-30", "日期格式应为 YYYY-MM-DD"),
@@ -15570,6 +15585,7 @@ mod tests {
     fn nettraffic_empty_source_has_empty_arrays_and_supported_false() {
         let now = net_at("2026-12-16 12:00");
         let (fixtures, _, _) = net_fixture(&[], now, 0, 90);
+        fixtures.handler.sample_net_traffic_once();
         let response = fixtures.handler.handle(&bearer_log_request(
             "GET",
             "/api/system/nettraffic",
@@ -15792,13 +15808,16 @@ mod tests {
         let (fixtures, source, clock) = net_fixture(&[("eth0", 0, 0)], now, 0, 90);
         let get =
             || bearer_log_request("GET", "/api/system/nettraffic", "days=2", &fixtures.session);
+        fixtures.handler.sample_net_traffic_once();
         assert_eq!(fixtures.handler.handle(&get()).status, 200);
         net_advance(&clock, now + 60);
         net_set_values(&source, &[("eth0", 100, 50)]);
+        fixtures.handler.sample_net_traffic_once();
         let second = fixtures.handler.handle(&get());
         assert_eq!(json_body(&second)["rx"], json!(100));
         net_advance(&clock, now + 700);
         net_set_values(&source, &[("eth0", 120, 60)]);
+        fixtures.handler.sample_net_traffic_once();
         let flushed = fixtures.handler.handle(&get());
         let body = json_body(&flushed);
         assert_eq!(body["rx"], json!(120));
@@ -16067,6 +16086,65 @@ mod tests {
             net_sampler_totals(&handler).0 >= 100
         });
         assert_eq!(net_sampler_totals(&handler), (100, 20));
+        runtime.cancel();
+    }
+
+    #[test]
+    fn nettraffic_get_does_not_read_counters() {
+        let now = net_at("2026-12-16 12:00");
+        let (fixtures, source, _) = net_fixture(&[("eth0", 100, 50)], now, 0, 90);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        for query in ["", "date=2026-12-16", "days=7"] {
+            let response = fixtures.handler.handle(&bearer_log_request(
+                "GET",
+                "/api/system/nettraffic",
+                query,
+                &fixtures.session,
+            ));
+            assert_eq!(response.status, 200, "query={query}");
+        }
+        assert_eq!(
+            source.calls.load(Ordering::SeqCst),
+            0,
+            "GET 不应读取网卡计数"
+        );
+    }
+
+    #[test]
+    fn nettraffic_flush_net_traffic_persists_pending_before_interval() {
+        let now = net_at("2026-12-16 12:00");
+        let (handler, runtime, source, clock) = net_sampler_fixture(now, true);
+        handler.start_net_traffic_sampler_with_interval(
+            Arc::clone(&runtime),
+            Duration::from_millis(20),
+        );
+        net_wait_for("首次后台采样", || {
+            source.calls.load(Ordering::SeqCst) >= 1
+        });
+        net_set_values(&source, &[("eth0", 220, 55)]);
+        net_advance(&clock, now + 60);
+        net_wait_for("首次增量", || net_sampler_totals(&handler).0 >= 120);
+
+        // 第二次增量距上次落盘不足 10 分钟，只留在 pending 中。
+        net_set_values(&source, &[("eth0", 320, 80)]);
+        net_advance(&clock, now + 120);
+        net_wait_for("未落盘增量", || net_sampler_totals(&handler).0 >= 220);
+        let path = handler
+            .app()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_dir()
+            .join("nettraffic.jsonl");
+        let bytes_before = fs::read(&path).unwrap_or_default().len();
+        assert!(bytes_before > 0, "第一次增量应已落盘");
+
+        handler.flush_net_traffic();
+        let bytes_after = fs::read(&path).unwrap_or_default().len();
+        assert!(
+            bytes_after > bytes_before,
+            "退出前 flush 应写入未到 10 分钟阈值的 pending 增量"
+        );
+        assert_eq!(net_sampler_totals(&handler), (220, 55));
         runtime.cancel();
     }
 

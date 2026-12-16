@@ -112,7 +112,9 @@ fn main() {
                             return;
                         }
                     };
-                    handler.start_net_traffic_sampler(Arc::clone(&runtime));
+                    if !gately_app::demo_enabled() {
+                        handler.start_net_traffic_sampler(Arc::clone(&runtime));
+                    }
                     match Server::bind(settings, handler.clone()) {
                         Ok(server) => {
                             match server.local_addr() {
@@ -125,6 +127,7 @@ fn main() {
                         }
                         Err(err) => eprintln!("listen error: {err}"),
                     }
+                    handler.flush_net_traffic();
                     let app = handler.app();
                     app.lock()
                         .unwrap_or_else(|error| error.into_inner())
