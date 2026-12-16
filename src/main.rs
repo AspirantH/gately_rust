@@ -117,13 +117,18 @@ fn main() {
                     }
                     match Server::bind(settings, handler.clone()) {
                         Ok(server) => {
+                            // 用实际监听地址登记后台，端口 0 或 ":port" 配置也能正确识别回环请求。
                             match server.local_addr() {
-                                Ok(addr) => println!("gately-rust listening on {addr}"),
+                                Ok(addr) => {
+                                    println!("gately-rust listening on {addr}");
+                                    gately_webservice::set_admin_listen(&[addr.to_string()]);
+                                }
                                 Err(err) => eprintln!("local address error: {err}"),
                             }
                             if let Err(err) = server.run(&runtime) {
                                 eprintln!("http server error: {err}");
                             }
+                            gately_webservice::set_admin_listen(&[]);
                         }
                         Err(err) => eprintln!("listen error: {err}"),
                     }

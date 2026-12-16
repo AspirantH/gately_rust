@@ -316,6 +316,7 @@ dependencies = [
  "gately-module",
  "gately-openapi",
  "gately-registry",
+ "gately-webservice",
 ]
 
 [[package]]
@@ -940,6 +941,7 @@ dependencies = [
  "gately-config",
  "gately-core",
  "gately-hostname",
+ "gately-http",
  "gately-iplist",
  "gately-logbuf",
  "gately-module",

@@ -2,10 +2,13 @@
 //!
 //! 覆盖配置模型、站点/上游/用户/面板等 CRUD、路由契约、访问控制决策、负载均衡与健康检查、
 //! Lucky/nginx 配置映射以及统计视图，并提供发往本实例后台/监听器时的签名访问路径注入。
-//! 真实 HTTP 监听、TLS 终止与字节级反向代理转发不在本实现中，相关接口以明确的 501 占位响应登记（见 `placeholder`）。
+//! 明文 HTTP/1.1 监听与字节级反向代理转发由 `data_plane` 提供；TLS 终止、h2c、
+//! WebSocket/101、SSE、chunked、keep-alive、location/user route 池、响应头变量与错误页
+//! 仍是后续增量。非代理类站点接口继续以明确的 501 占位响应登记（见 `placeholder`）。
 
 mod adminaddr;
 mod config;
+mod data_plane;
 mod hop;
 mod lucky;
 mod proxy;
@@ -20,6 +23,7 @@ pub use config::{
     OAuthProvider, OIDCClient, OIDCSettings, Panel, PanelLink, PathRule, ReplaySettings, Settings,
     Site, VisitorSettings, SECRET_MASK,
 };
+pub use data_plane::{status_for, ProxyError, UpstreamResponse};
 pub use hop::{
     mark_admin_hop, strip_admin_cookies, strip_admin_cookies_with, upstream_port, AdminDest,
     HopContext,
@@ -95,6 +99,8 @@ impl Default for State {
 #[derive(Clone)]
 pub struct Module {
     state: Arc<Mutex<State>>,
+    /// 运行中的明文监听器；与 `State` 分开持有，避免 handler 引用 State 造成环。
+    runners: Arc<Mutex<data_plane::RunnerMap>>,
     key_counter: Arc<AtomicU64>,
 }
 
@@ -102,6 +108,7 @@ impl Default for Module {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
+            runners: Arc::new(Mutex::new(HashMap::new())),
             key_counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -114,6 +121,24 @@ impl Module {
 
     fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
         state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn stop_runners(runners: &Mutex<data_plane::RunnerMap>) {
+        runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    /// 已绑定监听器的实际地址，主要供端口 0 的集成测试与运维视图使用。
+    pub fn listener_addr(&self, listener_key: &str) -> Option<std::net::SocketAddr> {
+        let runners = self
+            .runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        runners
+            .get(listener_key)
+            .and_then(|runner| runner.local_addr().ok())
     }
 
     fn new_key(&self, prefix: &str) -> String {
@@ -1639,29 +1664,83 @@ impl ModuleTrait for Module {
     }
 
     fn start(&mut self, runtime: &Runtime) -> Result<(), ModuleError> {
-        let _ = runtime;
-        let mut state = Self::lock(&self.state);
-        state.started = true;
-        if !state.cfg.settings.enable {
-            Self::log_locked(&state, ID, "Web 服务模块已禁用");
+        if runtime.is_cancelled() {
             return Ok(());
         }
-        Self::rebuild_runtime_locked(&mut state);
-        let listeners = state
-            .cfg
-            .listeners
-            .iter()
-            .filter(|item| item.enable)
-            .count();
-        Self::log_locked(
-            &state,
-            ID,
-            format!("已加载 {listeners} 个监听器的配置与状态"),
-        );
-        Ok(())
+        // 进程内配置热重绑（Go 的 sameSocket）不在本增量：这里只按首次 start 的快照绑定。
+        let listeners = {
+            let mut state = Self::lock(&self.state);
+            state.started = true;
+            if !state.cfg.settings.enable {
+                Self::log_locked(&state, ID, "Web 服务模块已禁用");
+                return Ok(());
+            }
+            Self::rebuild_runtime_locked(&mut state);
+            state.cfg.listeners.clone()
+        };
+        Self::stop_runners(&self.runners);
+
+        let enabled = listeners.iter().filter(|item| item.enable).count();
+        let mut errors = Vec::new();
+        for listener in listeners.iter().filter(|item| item.enable) {
+            // TODO(后续增量): TLS 终止；TLS 监听器不能直接明文暴露。
+            if listener.tls {
+                let message = format!(
+                    "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
+                    listener.label()
+                );
+                Self::lock(&self.state)
+                    .errors
+                    .insert(listener.key.clone(), message.clone());
+                errors.push(message);
+                continue;
+            }
+            let handler = Arc::new(data_plane::ProxyHandler::new(
+                Arc::clone(&self.state),
+                &listener.key,
+            )) as Arc<dyn gately_http::Handler>;
+            match data_plane::ListenerRunner::bind(listener, handler) {
+                Ok(Some(runner)) => {
+                    let addr = runner
+                        .local_addr()
+                        .map(|value| value.to_string())
+                        .unwrap_or_default();
+                    let mut state = Self::lock(&self.state);
+                    state.errors.remove(&listener.key);
+                    Self::log_locked(
+                        &state,
+                        ID,
+                        format!("监听器 {} 已绑定 {}", listener.label(), addr),
+                    );
+                    drop(state);
+                    self.runners
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(listener.key.clone(), runner);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let message = format!("监听器 {} 绑定失败: {error}", listener.label());
+                    Self::lock(&self.state)
+                        .errors
+                        .insert(listener.key.clone(), message.clone());
+                    errors.push(message);
+                }
+            }
+        }
+        {
+            let state = Self::lock(&self.state);
+            Self::log_locked(&state, ID, format!("已加载 {enabled} 个监听器的配置与状态"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ModuleError(errors.join("; ")))
+        }
     }
 
     fn stop(&mut self) -> Result<(), ModuleError> {
+        Self::stop_runners(&self.runners);
         let mut state = Self::lock(&self.state);
         state.started = false;
         state.pools.clear();
@@ -2237,7 +2316,12 @@ mod tests {
                 "targets": ["http://127.0.0.1:8080"]
             }]}),
         ));
+        // 测试不占用特权端口：端口 0 由内核分配，绑定/停止走真实数据面。
+        module.state.lock().unwrap().cfg.listeners[0].port = 0;
         module.start(&Runtime::new()).unwrap();
+        assert!(module
+            .listener_addr(&module.state.lock().unwrap().cfg.listeners[0].key)
+            .is_some());
         let stats = json_body(module.handle(&Request::new("GET", "/api/webservice/stats")));
         assert!(stats["upstreams"].as_array().is_some());
         let metrics = module
@@ -2246,6 +2330,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&metrics.body).contains("gately_webservice_requests"));
         let topology = json_body(module.handle(&Request::new("GET", "/api/webservice/topology")));
         assert_eq!(topology["listeners"].as_array().unwrap().len(), 1);
+        module.stop().unwrap();
     }
 
     #[test]

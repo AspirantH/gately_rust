@@ -242,6 +242,11 @@ impl UpstreamPool {
         self.specs.len()
     }
 
+    /// 按后端序号读取原始配置；代理数据面据此为每次尝试重新规划请求。
+    pub fn spec(&self, index: usize) -> Option<&UpstreamSpec> {
+        self.specs.get(index)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
     }
@@ -304,26 +309,27 @@ impl UpstreamPool {
         if candidates.is_empty() {
             return None;
         }
-        if candidates.len() == 1 {
-            return Some(candidates[0]);
-        }
-        let picked = match self.policy.as_str() {
-            "random" => {
-                self.weighted_index(&candidates, now as u64 ^ self.rr.load(Ordering::Relaxed))
+        let picked = if candidates.len() == 1 {
+            candidates[0]
+        } else {
+            match self.policy.as_str() {
+                "random" => {
+                    self.weighted_index(&candidates, now as u64 ^ self.rr.load(Ordering::Relaxed))
+                }
+                "ip_hash" => {
+                    let hash = client_ip.map(fnv64).unwrap_or(0);
+                    self.weighted_index(&candidates, hash)
+                }
+                "least_conn" => candidates
+                    .iter()
+                    .copied()
+                    .min_by_key(|index| {
+                        let state = &self.states[*index];
+                        state.conns.load(Ordering::Acquire) * self.specs[*index].weight
+                    })
+                    .unwrap_or(candidates[0]),
+                _ => self.weighted_index(&candidates, self.rr.fetch_add(1, Ordering::Relaxed)),
             }
-            "ip_hash" => {
-                let hash = client_ip.map(fnv64).unwrap_or(0);
-                self.weighted_index(&candidates, hash)
-            }
-            "least_conn" => candidates
-                .iter()
-                .copied()
-                .min_by_key(|index| {
-                    let state = &self.states[*index];
-                    state.conns.load(Ordering::Acquire) * self.specs[*index].weight
-                })
-                .unwrap_or(candidates[0]),
-            _ => self.weighted_index(&candidates, self.rr.fetch_add(1, Ordering::Relaxed)),
         };
         self.states[picked].conns.fetch_add(1, Ordering::Relaxed);
         self.states[picked].requests.fetch_add(1, Ordering::Relaxed);

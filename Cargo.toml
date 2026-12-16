@@ -82,3 +82,4 @@ gately-openapi = { path = "crates/gately-openapi" }
 gately-knockgate = { path = "crates/gately-knockgate" }
 gately-docker = { path = "crates/gately-docker" }
 gately-registry = { path = "crates/gately-registry" }
+gately-webservice = { path = "crates/gately-webservice" }

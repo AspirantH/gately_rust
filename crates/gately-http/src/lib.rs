@@ -336,10 +336,85 @@ fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
+        499 => "Client Closed Request",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
+}
+
+/// 从上游读取到的一条 HTTP/1.x 响应。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// 解析上游 HTTP/1.x 响应。
+///
+/// 当前只覆盖明文反向代理需要的最小边界：`content-length` 正文与无长度时读到 EOF 的正文。
+/// `transfer-encoding: chunked` 返回 `InvalidData`；SSE / WebSocket 101 / h2c 等流式响应
+/// 留给后续增量处理。
+pub fn parse_response(raw: &[u8]) -> io::Result<ParsedResponse> {
+    let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
+    let split = raw
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or_else(|| invalid("incomplete response headers"))?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| invalid("invalid response head"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| invalid("missing status line"))?;
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") {
+        return Err(invalid("unsupported response version"));
+    }
+    let status = parts
+        .next()
+        .ok_or_else(|| invalid("missing response status"))?
+        .parse::<u16>()
+        .map_err(|_| invalid("invalid response status"))?;
+
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("invalid header line"))?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err(invalid("empty header name"));
+        }
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+
+    if header_value(&headers, "transfer-encoding").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+    }) {
+        return Err(invalid("chunked response is not supported"));
+    }
+
+    let body_start = split + 4;
+    let body = match header_value(&headers, "content-length") {
+        Some(value) => {
+            let length = value
+                .parse::<usize>()
+                .map_err(|_| invalid("invalid content-length"))?;
+            let end = body_start.saturating_add(length).min(raw.len());
+            raw[body_start..end].to_vec()
+        }
+        None => raw[body_start..].to_vec(),
+    };
+    Ok(ParsedResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// 把 `{name}` 路径模板与真实路径匹配，返回具名参数。
@@ -431,10 +506,22 @@ pub struct Server {
 
 impl Server {
     pub fn bind(settings: Settings, handler: Arc<dyn Handler>) -> io::Result<Self> {
-        let listener = TcpListener::bind(resolve_listen(&settings.listen)?)?;
+        let addr = resolve_listen(&settings.listen)?;
+        let mut server = Self::bind_addr(addr, handler)?;
+        server.settings = settings;
+        Ok(server)
+    }
+
+    /// 直接绑定一个已解析的地址，供 Web 服务监听器按自身配置绑定（端口 0 允许测试）。
+    /// 与 `bind` 共用同一套非阻塞 accept / `Runtime` 取消模型，便于停止后立即释放端口。
+    pub fn bind_addr(addr: SocketAddr, handler: Arc<dyn Handler>) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
-            settings,
+            settings: Settings {
+                listen: addr.to_string(),
+                ..Settings::default()
+            },
             listener,
             handler,
         })
@@ -864,6 +951,68 @@ mod tests {
         assert!(text.ends_with("ok"));
         let head = encode_response(&Response::text(200, "ok"), "HEAD");
         assert!(!String::from_utf8(head).unwrap().ends_with("ok"));
+    }
+
+    #[test]
+    fn parses_response_with_and_without_length() {
+        let with_length =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        let parsed = parse_response(with_length).unwrap();
+        assert_eq!(parsed.status, 200);
+        assert!(parsed.headers.iter().any(|(name, value)| name
+            .eq_ignore_ascii_case("content-type")
+            && value == "text/plain"));
+        assert_eq!(parsed.body, b"hello");
+
+        let until_eof = b"HTTP/1.1 201 Created\r\nX-Test: yes\r\n\r\nall bytes";
+        let parsed = parse_response(until_eof).unwrap();
+        assert_eq!(parsed.status, 201);
+        assert_eq!(parsed.body, b"all bytes");
+    }
+
+    #[test]
+    fn rejects_chunked_response() {
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let error = parse_response(chunked).expect_err("chunked 应被拒绝");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn encodes_gateway_status_lines() {
+        let bad = String::from_utf8(encode_response(&Response::text(502, "bad"), "GET")).unwrap();
+        assert!(bad.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        let timeout =
+            String::from_utf8(encode_response(&Response::text(504, "slow"), "GET")).unwrap();
+        assert!(timeout.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"));
+        let closed =
+            String::from_utf8(encode_response(&Response::text(499, "gone"), "GET")).unwrap();
+        assert!(closed.starts_with("HTTP/1.1 499 Client Closed Request\r\n"));
+    }
+
+    #[test]
+    fn bind_addr_serves_requests() {
+        let runtime = Runtime::new();
+        let server = Server::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(|request: &Request| Response::text(200, request.path.clone())),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let running = Arc::clone(&runtime);
+        let thread = thread::spawn(move || server.run(&running).unwrap());
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /bound HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        runtime.cancel();
+        thread.join().unwrap();
+
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(got.ends_with("/bound"));
     }
 
     #[test]
