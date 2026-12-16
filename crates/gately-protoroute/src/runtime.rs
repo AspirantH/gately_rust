@@ -669,6 +669,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&reply[..count])
             .to_ascii_lowercase()
             .contains("b.example.com"));
+        // 上传统计在转发线程读到客户端 EOF 后落账；不关闭写端会让 Linux 上的该线程一直阻塞。
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         first_handle.join().unwrap();
 
         // 后端线程退出不代表转发线程已完成统计；等待计数收敛，断言强度不变。
