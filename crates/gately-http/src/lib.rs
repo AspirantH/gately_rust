@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// 传输层写入的真实 TCP 地址头；客户端同名头会被覆盖，供访问路径追踪使用。
+pub const REMOTE_ADDR_HEADER: &str = "x-gately-remote-addr";
+pub const LOCAL_ADDR_HEADER: &str = "x-gately-local-addr";
+
 /// 输出边界翻译入口，后续接 i18n 中间件。
 pub fn translate(lang: Lang, source: &str) -> String {
     gately_i18n::tr(lang, source)
@@ -509,7 +513,7 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
         }
     };
 
-    let request = match request {
+    let mut request = match request {
         Ok(request) => request,
         Err(ParseError::BadRequest) => {
             let encoded = encode_response(&Response::text(400, "400 Bad Request"), "GET");
@@ -522,6 +526,20 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
             return stream.flush();
         }
     };
+    request.headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case(REMOTE_ADDR_HEADER)
+            && !name.eq_ignore_ascii_case(LOCAL_ADDR_HEADER)
+    });
+    if let Ok(address) = stream.peer_addr() {
+        request
+            .headers
+            .push((REMOTE_ADDR_HEADER.to_owned(), address.to_string()));
+    }
+    if let Ok(address) = stream.local_addr() {
+        request
+            .headers
+            .push((LOCAL_ADDR_HEADER.to_owned(), address.to_string()));
+    }
     let method = request.method.clone();
     let websocket_key = if is_websocket_upgrade(&request) {
         request.header("sec-websocket-key").map(str::to_owned)

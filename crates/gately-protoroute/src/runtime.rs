@@ -7,6 +7,7 @@ use crate::sniff::{describe_sniff, sniff_conn_headers, sniff_timeout};
 use crate::{Rule, Settings};
 use gately_l4proxy as l4;
 use gately_logbuf::LogBuffer;
+use gately_module::hops;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -460,6 +461,23 @@ fn handle(
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("固定地址可解析"));
     let source = peer.unwrap_or_else(|| "0.0.0.0:0".parse().expect("固定地址可解析"));
+    let local_target = destination.ip().is_loopback()
+        || matches!(destination.ip(), std::net::IpAddr::V4(addr) if addr.is_private());
+    let _hop = if local_target {
+        hops::track(
+            client.local_addr().ok(),
+            upstream.local_addr().ok(),
+            &source.to_string(),
+            hops::Hop {
+                module: "protoroute".to_owned(),
+                rule: state.rule.key.clone(),
+                route: target.name.clone(),
+                ..hops::Hop::default()
+            },
+        )
+    } else {
+        None
+    };
     if let Err(error) = l4::write_prefix(
         &mut upstream,
         source,

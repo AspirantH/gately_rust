@@ -19,12 +19,12 @@ use gately_core::{
 };
 use gately_http::{
     is_websocket_upgrade, match_path, one_shot_websocket, websocket_response, Handler,
-    WebSocketConnection, WEBSOCKET_HEADER,
+    WebSocketConnection, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER, WEBSOCKET_HEADER,
 };
 use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
 use gately_module::{
-    CheckEnv, CheckResult, Env, Identity, Module, Request, Response, Runtime, CHECK_FAIL,
+    hops, CheckEnv, CheckResult, Env, Identity, Module, Request, Response, Runtime, CHECK_FAIL,
     CHECK_INFO, CHECK_OK, CHECK_WARN,
 };
 use gately_servername as server_name;
@@ -460,6 +460,7 @@ impl AppHandler {
                     }
                     "/api/system/public-ip" => Some(self.handle_public_ip()),
                     "/api/system/nettraffic" => Some(self.handle_nettraffic(&app, request)),
+                    "/api/system/access-path" => Some(self.handle_access_path(&app, request)),
                     "/api/system/update" => Some(self.handle_check_update(&app, request)),
                     "/api/system/update/state" => Some(self.handle_update_state(&app)),
                     "/api/system/upgrade/status" => Some(self.handle_upgrade_status()),
@@ -1059,6 +1060,7 @@ impl AppHandler {
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
             "/api/system/restore" => Some(self.handle_restore(app, request)),
+            "/api/system/access-path/check" => Some(self.handle_access_check(app, request)),
             "/api/system/upgrade" => Some(self.handle_upgrade(app)),
             "/api/system/upgrade/cancel" => Some(self.handle_upgrade_cancel()),
             "/api/system/upgrade/upload" => Some(self.handle_upgrade_upload(app, request)),
@@ -6632,6 +6634,707 @@ impl AppHandler {
     }
 }
 
+// ---------- 访问路径与保存前风险提示（批 G） ----------
+
+const ACCESS_MAX_HOPS: usize = 8;
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessPathHop {
+    kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    rule: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    route: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    site: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    site_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    listen: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    addr: String,
+    #[serde(skip_serializing_if = "upgrade_is_false")]
+    https: bool,
+    #[serde(skip_serializing_if = "upgrade_is_false")]
+    missing: bool,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct AccessPath {
+    hops: Vec<AccessPathHop>,
+}
+
+impl AccessPath {
+    fn via_module(&self, module: &str) -> Vec<usize> {
+        self.hops
+            .iter()
+            .enumerate()
+            .filter(|(_, hop)| hop.kind == module)
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessRisk {
+    kind: String,
+    hop: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    module: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fields: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    addr: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AccessCheckRequest {
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Value,
+}
+
+fn access_read_config(app: &App, name: &str) -> Option<Value> {
+    let store = Store::open(app.config_dir()).ok()?;
+    let bytes = store.load_raw(name).ok().flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn access_items(config: &Value) -> HashMap<String, Value> {
+    let mut items = HashMap::new();
+    for key in ["rules", "listeners"] {
+        let Some(entries) = config.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            if let Some(key) = entry
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty())
+            {
+                items.insert(key.to_owned(), entry.clone());
+            }
+        }
+    }
+    items
+}
+
+fn access_json_string(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn access_fill_names(app: &App, path: &mut AccessPath) {
+    let mut cache: HashMap<String, HashMap<String, Value>> = HashMap::new();
+    for hop in &mut path.hops {
+        if !matches!(
+            hop.kind.as_str(),
+            "portforward" | "protoroute" | "webservice"
+        ) {
+            continue;
+        }
+        let items = cache.entry(hop.kind.clone()).or_insert_with(|| {
+            access_read_config(app, &hop.kind)
+                .as_ref()
+                .map(access_items)
+                .unwrap_or_default()
+        });
+        let Some(item) = items.get(&hop.rule) else {
+            hop.missing = true;
+            continue;
+        };
+        hop.name = access_json_string(item.get("name"));
+        if hop.kind != "webservice" {
+            continue;
+        }
+        let mut site = item.get("default").cloned().unwrap_or(Value::Null);
+        if let Some(sites) = item.get("sites").and_then(Value::as_array) {
+            if let Some(found) = sites.iter().find(|entry| {
+                access_json_string(entry.get("key")) == hop.site && !hop.site.is_empty()
+            }) {
+                site = found.clone();
+            }
+        }
+        hop.site_name = access_json_string(site.get("name"));
+        if hop.site_name.is_empty() {
+            hop.site_name = site
+                .get("domains")
+                .and_then(Value::as_array)
+                .and_then(|domains| domains.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+        }
+    }
+}
+
+fn access_local_peer(peer: &str) -> bool {
+    let Ok(address) = hops::normalize(peer).parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    address.ip().is_loopback()
+        || matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_private())
+}
+
+fn access_remote_addr(request: &Request) -> String {
+    request
+        .header(REMOTE_ADDR_HEADER)
+        .filter(|value| !value.trim().is_empty())
+        .map(hops::normalize)
+        .unwrap_or_else(|| client_ip(request).to_owned())
+}
+
+fn access_request_ip(request: &Request) -> Option<IpAddr> {
+    let raw = client_ip(request);
+    raw.parse::<IpAddr>().ok().or_else(|| {
+        raw.parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|address| address.ip())
+    })
+}
+
+fn trace_access_path(app: &App, request: &Request) -> AccessPath {
+    let settings = app.settings();
+    let https = settings.force_https
+        || request
+            .header("x-forwarded-proto")
+            .is_some_and(|value| value.eq_ignore_ascii_case("https"));
+    let listen = request
+        .header(LOCAL_ADDR_HEADER)
+        .filter(|value| !value.trim().is_empty())
+        .map(hops::normalize)
+        .unwrap_or_else(|| settings.listen.clone());
+    let mut inner = vec![AccessPathHop {
+        kind: "admin".to_owned(),
+        listen,
+        https,
+        ..AccessPathHop::default()
+    }];
+    let mut peer = access_remote_addr(request);
+    let mut client = String::new();
+    if let Some(raw) = request.header(hops::HEADER) {
+        if let Some(header) = hops::decode(raw) {
+            if header.module == "webservice" {
+                let chain = header.chain();
+                for hop in &chain {
+                    inner.push(AccessPathHop {
+                        kind: "webservice".to_owned(),
+                        rule: hop.rule.clone(),
+                        site: hop.site.clone(),
+                        listen: hop.listen.clone(),
+                        ..AccessPathHop::default()
+                    });
+                }
+                if let Some(outer) = chain.last() {
+                    peer = outer.peer.clone();
+                    if !outer.client.is_empty()
+                        && hops::normalize(&outer.client) != hops::normalize(&peer)
+                        && !access_local_peer(&outer.client)
+                    {
+                        client = outer.client.clone();
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..ACCESS_MAX_HOPS {
+        if peer.is_empty() {
+            break;
+        }
+        let Some(hop) = hops::lookup(&peer) else {
+            break;
+        };
+        inner.push(AccessPathHop {
+            kind: hop.module,
+            rule: hop.rule,
+            route: hop.route,
+            site: hop.site,
+            listen: hop.listen,
+            ..AccessPathHop::default()
+        });
+        peer = hop.peer;
+    }
+    if access_local_peer(&peer) {
+        inner.push(AccessPathHop {
+            kind: "local".to_owned(),
+            addr: peer.clone(),
+            ..AccessPathHop::default()
+        });
+        if !client.is_empty() && client != peer {
+            inner.push(AccessPathHop {
+                kind: "client".to_owned(),
+                addr: client,
+                ..AccessPathHop::default()
+            });
+        }
+    } else if !peer.is_empty() {
+        inner.push(AccessPathHop {
+            kind: "client".to_owned(),
+            addr: peer,
+            ..AccessPathHop::default()
+        });
+    } else if !client.is_empty() {
+        inner.push(AccessPathHop {
+            kind: "client".to_owned(),
+            addr: client,
+            ..AccessPathHop::default()
+        });
+    }
+    inner.reverse();
+    let mut path = AccessPath { hops: inner };
+    access_fill_names(app, &mut path);
+    path
+}
+
+fn access_cosmetic(field: &str) -> bool {
+    matches!(field, "name" | "group" | "remark" | "note" | "description")
+}
+
+fn access_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(values) => values.is_empty(),
+        Value::Object(values) => values.is_empty(),
+        Value::String(value) => value.is_empty(),
+        _ => false,
+    }
+}
+
+fn access_loose_equal(next: &Value, current: &Value) -> bool {
+    if access_empty(next) && access_empty(current) {
+        return true;
+    }
+    if next.as_str() == Some(THIRD_LOGIN_SECRET_MASK) {
+        return true;
+    }
+    match (next, current) {
+        (Value::Array(next), Value::Array(current)) => {
+            next.len() == current.len()
+                && next
+                    .iter()
+                    .zip(current.iter())
+                    .all(|(left, right)| access_loose_equal(left, right))
+        }
+        (Value::Object(next), Value::Object(current)) => {
+            access_changed_fields(next, current, &[], "").is_empty()
+                && access_changed_fields(current, next, &[], "").is_empty()
+        }
+        _ => next == current,
+    }
+}
+
+fn access_changed_fields(
+    next: &serde_json::Map<String, Value>,
+    current: &serde_json::Map<String, Value>,
+    skip: &[&str],
+    prefix: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, value) in next {
+        if skip.contains(&key.as_str()) || access_cosmetic(key) {
+            continue;
+        }
+        let Some(old) = current.get(key) else {
+            continue;
+        };
+        if !access_loose_equal(value, old) {
+            out.push(format!("{prefix}{key}"));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn access_find_site(listener: &Value, key: &str) -> Option<Value> {
+    if let Some(sites) = listener.get("sites").and_then(Value::as_array) {
+        if let Some(found) = sites
+            .iter()
+            .find(|site| !key.is_empty() && access_json_string(site.get("key")) == key)
+        {
+            return Some(found.clone());
+        }
+    }
+    let default = listener.get("default")?;
+    let default_key = access_json_string(default.get("key"));
+    (key.is_empty() || default_key == key).then(|| default.clone())
+}
+
+fn access_listen_problem(value: &str) -> Option<String> {
+    let ip = value.trim().trim_matches(['[', ']']);
+    if ip.is_empty() {
+        return None;
+    }
+    let address: std::net::IpAddr = ip.parse().ok()?;
+    if address.is_unspecified() {
+        return None;
+    }
+    TcpListener::bind((address, 0))
+        .err()
+        .map(|error| error.to_string())
+}
+
+fn access_enable_false(body: &Value) -> bool {
+    body.get("enable").and_then(Value::as_bool) == Some(false)
+}
+
+fn access_item_risks(
+    app: &App,
+    module: &str,
+    hop: &AccessPathHop,
+    index: usize,
+    body: &Value,
+) -> Vec<AccessRisk> {
+    let Some(config) = access_read_config(app, module) else {
+        return Vec::new();
+    };
+    let Some(stored) = access_items(&config).get(&hop.rule).cloned() else {
+        return Vec::new();
+    };
+    let Some(next) = body.as_object() else {
+        return Vec::new();
+    };
+    let Some(current) = stored.as_object() else {
+        return Vec::new();
+    };
+    if access_enable_false(body) && current.get("enable").and_then(Value::as_bool) == Some(true) {
+        return vec![AccessRisk {
+            kind: "disable".to_owned(),
+            hop: index as i32,
+            ..AccessRisk::default()
+        }];
+    }
+    let skip: &[&str] = if module == "webservice" {
+        &["enable", "sites", "default"]
+    } else {
+        &["enable"]
+    };
+    let mut fields = access_changed_fields(next, current, skip, "");
+    if module == "webservice" {
+        let next_site = access_find_site(body, &hop.site);
+        let current_site = access_find_site(&stored, &hop.site);
+        match (current_site, next_site) {
+            (Some(_), None) => {
+                return vec![AccessRisk {
+                    kind: "delete".to_owned(),
+                    hop: index as i32,
+                    ..AccessRisk::default()
+                }];
+            }
+            (Some(current), Some(next)) => {
+                let Some(next_object) = next.as_object() else {
+                    return Vec::new();
+                };
+                let Some(current_object) = current.as_object() else {
+                    return Vec::new();
+                };
+                if access_enable_false(&next)
+                    && current.get("enable").and_then(Value::as_bool) == Some(true)
+                {
+                    return vec![AccessRisk {
+                        kind: "disable".to_owned(),
+                        hop: index as i32,
+                        ..AccessRisk::default()
+                    }];
+                }
+                fields.extend(access_changed_fields(
+                    next_object,
+                    current_object,
+                    &["enable"],
+                    "site.",
+                ));
+                fields.sort();
+                fields.dedup();
+            }
+            _ => {}
+        }
+    }
+    if fields.is_empty() {
+        return Vec::new();
+    }
+    let mut risks = vec![AccessRisk {
+        kind: "edit".to_owned(),
+        hop: index as i32,
+        fields: fields.clone(),
+        ..AccessRisk::default()
+    }];
+    for field in ["listenAddress", "listenIp"] {
+        if !fields.iter().any(|item| item == field) {
+            continue;
+        }
+        if let Some(address) = next.get(field).and_then(Value::as_str) {
+            if let Some(error) = access_listen_problem(address) {
+                risks.push(AccessRisk {
+                    kind: "listenUnavailable".to_owned(),
+                    hop: index as i32,
+                    addr: address.to_owned(),
+                    error,
+                    ..AccessRisk::default()
+                });
+            }
+        }
+    }
+    risks
+}
+
+fn access_module_settings(app: &App, module: &str) -> Option<Value> {
+    access_read_config(app, module)?.get("settings").cloned()
+}
+
+fn access_site_batch_risks(path: &AccessPath, indexes: &[usize], body: &Value) -> Vec<AccessRisk> {
+    let Some(sites) = body.get("sites").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let kind = match body.get("action").and_then(Value::as_str) {
+        Some("disable") => "disable",
+        Some("delete") => "delete",
+        Some("move") => "siteMove",
+        Some("removeDomains" | "replaceDomain") => "edit",
+        _ => return Vec::new(),
+    };
+    let mut risks = Vec::new();
+    for site in sites {
+        let listener = access_json_string(site.get("listener"));
+        let key = access_json_string(site.get("site"));
+        for &index in indexes {
+            let hop = &path.hops[index];
+            if hop.rule == listener && hop.site == key {
+                risks.push(AccessRisk {
+                    kind: kind.to_owned(),
+                    hop: index as i32,
+                    fields: if kind == "edit" {
+                        vec!["site.domains".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    ..AccessRisk::default()
+                });
+            }
+        }
+    }
+    risks
+}
+
+fn access_settings_risks(
+    app: &App,
+    request: &Request,
+    path: &AccessPath,
+    body: &Value,
+) -> Vec<AccessRisk> {
+    let Ok(mut next) = serde_json::from_value::<Settings>(body.clone()) else {
+        return Vec::new();
+    };
+    next.normalize();
+    let current = app.settings();
+    let listen_changed = !app.listen_override && next.listen != current.listen;
+    let mut risks = Vec::new();
+    for module in &next.disabled_modules {
+        if current.disabled_modules.contains(module) {
+            continue;
+        }
+        if let Some(&index) = path.via_module(module).first() {
+            risks.push(AccessRisk {
+                kind: "moduleOff".to_owned(),
+                hop: index as i32,
+                module: module.clone(),
+                ..AccessRisk::default()
+            });
+        }
+    }
+    if let Some(admin) = path
+        .hops
+        .last()
+        .filter(|hop| hop.kind == "admin" && !hop.listen.is_empty())
+    {
+        let changed = if admin.https {
+            next.https_listen != current.https_listen
+        } else {
+            listen_changed
+        };
+        if changed {
+            risks.push(AccessRisk {
+                kind: "adminListen".to_owned(),
+                hop: (path.hops.len() - 1) as i32,
+                ..AccessRisk::default()
+            });
+        }
+    }
+    let ip = access_request_ip(request);
+    let internal = ip
+        .is_some_and(|ip| ip.is_loopback() || matches!(ip, IpAddr::V4(addr) if addr.is_private()));
+    let external = !internal;
+    if next.lan_only && !current.lan_only && external {
+        risks.push(AccessRisk {
+            kind: "lanOnly".to_owned(),
+            hop: -1,
+            ..AccessRisk::default()
+        });
+    }
+    let https = path
+        .hops
+        .last()
+        .is_some_and(|hop| hop.kind == "admin" && hop.https);
+    if next.force_https && !current.force_https && !https && !next.https_listen.is_empty() {
+        risks.push(AccessRisk {
+            kind: "forceHTTPS".to_owned(),
+            hop: -1,
+            ..AccessRisk::default()
+        });
+    }
+    risks
+}
+
+fn access_risks(
+    app: &App,
+    request: &Request,
+    path_view: &AccessPath,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> Vec<AccessRisk> {
+    if path == "/api/system/settings" && method == "PUT" {
+        return access_settings_risks(app, request, path_view, body);
+    }
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return Vec::new();
+    };
+    let (module, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let indexes = path_view.via_module(module);
+    if indexes.is_empty() {
+        return Vec::new();
+    }
+    let hop_of = |key: &str| -> Option<usize> {
+        indexes
+            .iter()
+            .copied()
+            .find(|&index| path_view.hops[index].rule == key)
+    };
+    let parts: Vec<&str> = tail.split('/').collect();
+    let mut risks = Vec::new();
+    if tail == "settings" && method == "PUT" {
+        let off = access_enable_false(body);
+        let currently_on = access_module_settings(app, module)
+            .and_then(|settings| settings.get("enable").cloned())
+            .map(|value| value != json!(false))
+            .unwrap_or(true);
+        if off && currently_on {
+            risks.push(AccessRisk {
+                kind: "moduleOff".to_owned(),
+                hop: indexes[0] as i32,
+                module: module.to_owned(),
+                ..AccessRisk::default()
+            });
+        }
+    } else if module == "webservice" && tail == "sites/batch" && method == "POST" {
+        risks.extend(access_site_batch_risks(path_view, &indexes, body));
+    } else if parts.len() == 2 && matches!(parts[0], "rules" | "listeners") {
+        if let Some(index) = hop_of(parts[1]) {
+            match method {
+                "DELETE" => risks.push(AccessRisk {
+                    kind: "delete".to_owned(),
+                    hop: index as i32,
+                    ..AccessRisk::default()
+                }),
+                "PUT" => risks.extend(access_item_risks(
+                    app,
+                    module,
+                    &path_view.hops[index],
+                    index,
+                    body,
+                )),
+                _ => {}
+            }
+        }
+    } else if parts.len() == 3 && parts[2] == "enable" && method == "PUT" {
+        if let Some(index) = hop_of(parts[1]).filter(|_| access_enable_false(body)) {
+            risks.push(AccessRisk {
+                kind: "disable".to_owned(),
+                hop: index as i32,
+                ..AccessRisk::default()
+            });
+        }
+    } else if parts.len() == 1
+        && matches!(parts[0], "rules-enable" | "listeners-enable")
+        && method == "PUT"
+        && access_enable_false(body)
+    {
+        if let Some(keys) = body.get("keys").and_then(Value::as_array) {
+            for key in keys.iter().filter_map(Value::as_str) {
+                if let Some(index) = hop_of(key) {
+                    risks.push(AccessRisk {
+                        kind: "disable".to_owned(),
+                        hop: index as i32,
+                        ..AccessRisk::default()
+                    });
+                }
+            }
+        }
+    } else if parts.len() == 1
+        && matches!(parts[0], "rules-delete" | "listeners-delete")
+        && method == "POST"
+    {
+        if let Some(keys) = body.get("keys").and_then(Value::as_array) {
+            for key in keys.iter().filter_map(Value::as_str) {
+                if let Some(index) = hop_of(key) {
+                    risks.push(AccessRisk {
+                        kind: "delete".to_owned(),
+                        hop: index as i32,
+                        ..AccessRisk::default()
+                    });
+                }
+            }
+        }
+    }
+    risks
+}
+
+impl AppHandler {
+    /// `GET /api/system/access-path`：返回当前管理请求经过的转发跳。
+    fn handle_access_path(&self, app: &App, request: &Request) -> Response {
+        let path = trace_access_path(app, request);
+        json_response(serde_json::to_value(path).expect("AccessPath 序列化不会失败"))
+    }
+
+    /// `POST /api/system/access-path/check`：纯本地风险判断，不修改配置、不访问网络。
+    fn handle_access_check(&self, app: &App, request: &Request) -> Response {
+        if let Some(response) = self.upgrade_write_guard() {
+            return response;
+        }
+        let value = match parse_json_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let check: AccessCheckRequest = match serde_json::from_value(value) {
+            Ok(check) => check,
+            Err(error) => return json_error(400, &error.to_string()),
+        };
+        let path = trace_access_path(app, request);
+        let target = check.path.split('?').next().unwrap_or("");
+        let risks = access_risks(
+            app,
+            request,
+            &path,
+            &check.method.to_ascii_uppercase(),
+            target,
+            &check.body,
+        );
+        json_response(json!({
+            "path": path,
+            "risks": risks,
+        }))
+    }
+}
+
 // ---------- 在线升级与上传升级（批 F） ----------
 
 const UPGRADE_RELEASE_API: &str = "https://api.github.com/repos/wangwanjie/gately/releases/latest";
@@ -9854,9 +10557,9 @@ mod tests {
     use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{
-        CheckEnv, CheckResult, Identity, LogSourcer, Module, ModuleError, PublicRouter, Request,
-        Response, Route, Runtime, SelfChecker, Summarizer, CHECK_FAIL, CHECK_INFO, CHECK_OK,
-        CHECK_WARN,
+        hops, CheckEnv, CheckResult, Identity, LogSourcer, Module, ModuleError, PublicRouter,
+        Request, Response, Route, Runtime, SelfChecker, Summarizer, CHECK_FAIL, CHECK_INFO,
+        CHECK_OK, CHECK_WARN,
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
@@ -15491,5 +16194,338 @@ mod tests {
             .handler
             .handle(&Request::new("POST", "/api/system/upgrade/upload"));
         assert_eq!(response.status, 401);
+    }
+
+    // ---------- /api/system/access-path ----------
+
+    fn write_access_config(handler: &AppHandler, module: &str, config: Value) {
+        let app = handler.app();
+        let dir = app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_dir()
+            .to_path_buf();
+        let store = Store::open(dir).unwrap();
+        store
+            .save_raw(module, &serde_json::to_vec(&config).unwrap())
+            .unwrap();
+    }
+
+    fn access_request_peer(
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        peer: &str,
+        remote: &str,
+    ) -> Request {
+        let mut request = bearer(method, path, token);
+        request
+            .headers
+            .push((gately_http::REMOTE_ADDR_HEADER.into(), remote.to_owned()));
+        request
+            .headers
+            .push(("x-forwarded-for".into(), peer.to_owned()));
+        if let Some(body) = body {
+            request.body = serde_json::to_vec(&body).unwrap();
+        }
+        request
+    }
+
+    fn access_request(method: &str, path: &str, token: &str, body: Option<Value>) -> Request {
+        access_request_peer(method, path, token, body, "203.0.113.9", "127.0.0.1:34567")
+    }
+
+    fn access_check_peer(
+        handler: &AppHandler,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+        peer: &str,
+        remote: &str,
+    ) -> Vec<Value> {
+        let response = handler.handle(&access_request_peer(
+            "POST",
+            "/api/system/access-path/check",
+            token,
+            Some(json!({"method": method, "path": path, "body": body})),
+            peer,
+            remote,
+        ));
+        assert_eq!(response.status, 200);
+        json_body(&response)["risks"].as_array().unwrap().clone()
+    }
+
+    fn access_check(
+        handler: &AppHandler,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Vec<Value> {
+        access_check_peer(
+            handler,
+            token,
+            method,
+            path,
+            body,
+            "203.0.113.10",
+            "127.0.0.1:34568",
+        )
+    }
+
+    #[test]
+    fn access_path_traces_registered_hop_and_names() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.allow_upgrade_with_default_password(true);
+        write_access_config(
+            &fixtures.handler,
+            "portforward",
+            json!({"rules": [{"key": "pf", "name": "entry", "enable": true, "listenAddress": "127.0.0.1"}]}),
+        );
+        let _guard = hops::track(
+            Some("127.0.0.1:23456".parse().unwrap()),
+            Some("127.0.0.1:34567".parse().unwrap()),
+            "203.0.113.9:5000",
+            hops::Hop {
+                module: "portforward".into(),
+                rule: "pf".into(),
+                ..hops::Hop::default()
+            },
+        )
+        .unwrap();
+        let body = json_body(&fixtures.handler.handle(&access_request(
+            "GET",
+            "/api/system/access-path",
+            &fixtures.session,
+            None,
+        )));
+        assert_eq!(body["hops"][0]["kind"], "client");
+        assert_eq!(body["hops"][0]["addr"], "203.0.113.9:5000");
+        assert_eq!(body["hops"][1]["kind"], "portforward");
+        assert_eq!(body["hops"][1]["rule"], "pf");
+        assert_eq!(body["hops"][1]["name"], "entry");
+        assert_eq!(body["hops"][2]["kind"], "admin");
+        let direct =
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/access-path", &fixtures.session));
+        assert!(!String::from_utf8_lossy(&direct.body).contains("portforward"));
+    }
+
+    #[test]
+    fn access_path_decodes_signed_webservice_hops_and_ignores_forged_header() {
+        let fixtures = auth_fixtures();
+        let trace = |header: Option<String>, remote: &str| {
+            let mut request = access_request_peer(
+                "GET",
+                "/api/system/access-path",
+                &fixtures.session,
+                None,
+                "203.0.113.9",
+                remote,
+            );
+            if let Some(header) = header {
+                request.headers.push((hops::HEADER.into(), header));
+            }
+            json_body(&fixtures.handler.handle(&request))
+        };
+        let local = hops::encode(&hops::Hop {
+            module: "webservice".into(),
+            rule: "l".into(),
+            site: "s".into(),
+            peer: "127.0.0.1:41000".into(),
+            client: "127.0.0.1:41000".into(),
+            ..hops::Hop::default()
+        })
+        .unwrap();
+        let body = trace(Some(local), "127.0.0.1:40000");
+        let hops_view = body["hops"].as_array().unwrap();
+        assert_eq!(hops_view.len(), 3);
+        assert_eq!(hops_view[0]["kind"], "local");
+        assert_eq!(hops_view[1]["kind"], "webservice");
+        assert_eq!(hops_view[2]["kind"], "admin");
+
+        let forwarded = hops::encode(&hops::Hop {
+            module: "webservice".into(),
+            rule: "l".into(),
+            site: "s".into(),
+            peer: "127.0.0.1:41000".into(),
+            client: "203.0.113.9:5000".into(),
+            ..hops::Hop::default()
+        })
+        .unwrap();
+        let body = trace(Some(forwarded), "127.0.0.1:40000");
+        let hops_view = body["hops"].as_array().unwrap();
+        assert_eq!(hops_view.len(), 4);
+        assert_eq!(hops_view[0]["kind"], "client");
+        assert_eq!(hops_view[0]["addr"], "203.0.113.9:5000");
+        assert_eq!(hops_view[1]["kind"], "local");
+
+        let nested = hops::encode(&hops::Hop {
+            module: "webservice".into(),
+            rule: "in".into(),
+            site: "si".into(),
+            peer: "127.0.0.1:42000".into(),
+            prev: vec![hops::Hop {
+                module: "webservice".into(),
+                rule: "out".into(),
+                site: "so".into(),
+                peer: "198.51.100.8:6000".into(),
+                ..hops::Hop::default()
+            }],
+            ..hops::Hop::default()
+        })
+        .unwrap();
+        let body = trace(Some(nested), "127.0.0.1:40000");
+        let hops_view = body["hops"].as_array().unwrap();
+        assert_eq!(hops_view.len(), 4);
+        assert_eq!(hops_view[0]["addr"], "198.51.100.8:6000");
+        assert_eq!(hops_view[1]["rule"], "out");
+        assert_eq!(hops_view[2]["rule"], "in");
+        assert_eq!(hops_view[3]["kind"], "admin");
+
+        let body = trace(Some("e30.forged".into()), "198.51.100.7:1234");
+        let hops_view = body["hops"].as_array().unwrap();
+        assert_eq!(hops_view.len(), 2);
+        assert_eq!(hops_view[0]["addr"], "198.51.100.7:1234");
+        assert_eq!(hops_view[1]["kind"], "admin");
+    }
+
+    #[test]
+    fn access_path_check_reports_edit_disable_and_settings_risks() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.allow_upgrade_with_default_password(true);
+        write_access_config(
+            &fixtures.handler,
+            "portforward",
+            json!({
+                "settings": {"enable": true},
+                "rules": [{"key": "pf", "name": "entry", "enable": true, "listenAddress": "127.0.0.1", "targetPorts": "2"}],
+            }),
+        );
+        let _guard = hops::track(
+            Some("127.0.0.1:23457".parse().unwrap()),
+            Some("127.0.0.1:34568".parse().unwrap()),
+            "203.0.113.10:5000",
+            hops::Hop {
+                module: "portforward".into(),
+                rule: "pf".into(),
+                ..hops::Hop::default()
+            },
+        )
+        .unwrap();
+        let risks = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/portforward/rules/pf",
+            json!({"targetPorts": "1"}),
+        );
+        assert_eq!(risks[0]["kind"], "edit");
+        assert_eq!(risks[0]["hop"], 1);
+        assert_eq!(risks[0]["fields"][0], "targetPorts");
+        let cosmetic = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/portforward/rules/pf",
+            json!({"remark": "changed"}),
+        );
+        assert!(cosmetic.is_empty());
+        let listen = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/portforward/rules/pf",
+            json!({"listenAddress": "192.0.2.123"}),
+        );
+        assert_eq!(listen[0]["kind"], "edit");
+        assert_eq!(listen[1]["kind"], "listenUnavailable");
+        assert_eq!(listen[1]["addr"], "192.0.2.123");
+        assert!(!listen[1]["error"].as_str().unwrap_or("").is_empty());
+        let disabled = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/portforward/rules/pf/enable",
+            json!({"enable": false}),
+        );
+        assert_eq!(disabled[0]["kind"], "disable");
+        let module_off = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/portforward/settings",
+            json!({"enable": false}),
+        );
+        assert_eq!(module_off[0]["kind"], "moduleOff");
+        assert_eq!(module_off[0]["module"], "portforward");
+        let settings = access_check(
+            &fixtures.handler,
+            &fixtures.session,
+            "PUT",
+            "/api/system/settings",
+            json!({
+                "listen": "127.0.0.1:18081",
+                "disabledModules": ["portforward"],
+                "lanOnly": true,
+            }),
+        );
+        let kinds: Vec<&str> = settings
+            .iter()
+            .filter_map(|risk| risk["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"moduleOff"));
+        assert!(kinds.contains(&"lanOnly"));
+    }
+
+    #[test]
+    fn access_path_auth_matrix_and_default_password_guard() {
+        let fixtures = auth_fixtures();
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/system/access-path"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "GET",
+                    "/api/system/access-path",
+                    &fixtures.status_token
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/access-path", &fixtures.viewer))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/access-path", &fixtures.session))
+                .status,
+            200
+        );
+        let response = fixtures.handler.handle(&access_request(
+            "POST",
+            "/api/system/access-path/check",
+            &fixtures.session,
+            Some(json!({"method": "PUT", "path": "/api/system/settings", "body": {}})),
+        ));
+        assert_eq!(response.status, 403);
+        assert!(json_body(&response)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("默认密码"));
     }
 }

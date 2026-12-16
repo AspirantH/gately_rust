@@ -641,7 +641,11 @@ dependencies = [
 name = "gately-module"
 version = "0.1.0"
 dependencies = [
+ "gately-core",
  "gately-logbuf",
+ "getrandom",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ use gately_l4proxy::{
     StatsSnapshot, WarnThrottle,
 };
 use gately_logbuf::LogBuffer;
-use gately_module::Runtime;
+use gately_module::{hops, Runtime};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io;
@@ -594,6 +594,23 @@ fn handle_tcp(shared: &Shared, route: Arc<Route>, mut client: TcpStream, target_
     let destination = target
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("固定地址可解析"));
+    // 目标为本机时登记一跳，管理端即可按对端地址追溯回端口转发规则。
+    let local_target = destination.ip().is_loopback()
+        || matches!(destination.ip(), std::net::IpAddr::V4(addr) if addr.is_private());
+    let _hop = if local_target {
+        hops::track(
+            client.local_addr().ok(),
+            target.local_addr().ok(),
+            &source.to_string(),
+            hops::Hop {
+                module: "portforward".to_owned(),
+                rule: route.rule.key.clone(),
+                ..hops::Hop::default()
+            },
+        )
+    } else {
+        None
+    };
     if let Err(error) = write_prefix(
         &mut target,
         source,

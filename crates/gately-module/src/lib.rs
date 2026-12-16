@@ -3,6 +3,8 @@
 //! 阶段 2 只固定模块边界与生命周期，不绑定具体 HTTP 框架；路由用描述性结构表示，
 //! 后续由 HTTP crate 映射为真实处理器与 OpenAPI 文档。
 
+pub mod hops;
+
 use gately_logbuf::LogBuffer;
 use std::collections::HashMap;
 use std::fmt;
