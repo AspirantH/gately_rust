@@ -214,12 +214,15 @@ pub struct AppHandler {
     net_traffic: Mutex<NetTrafficRecorder>,
     /// WebDAV/FTP/SMB 共用的文件服务共享用户注册表。
     fileusers: fileusers::FileUsersRegistry,
+    /// 操作审计日志写入句柄；独立的 Mutex，不与 App 全局锁嵌套。
+    audit: audit_api::AuditLog,
 }
 
 impl AppHandler {
     pub fn new(app: App) -> Self {
         let net_traffic = Self::new_net_traffic(&app);
         let fileusers = fileusers::FileUsersRegistry::new(app.config_dir());
+        let audit = audit_api::AuditLog::new(app.config_dir());
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: None,
@@ -241,6 +244,7 @@ impl AppHandler {
             upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
             fileusers,
+            audit,
         }
     }
 
@@ -262,6 +266,7 @@ impl AppHandler {
     pub fn with_managers(app: App, accounts: AccountManager, tokens: TokenManager) -> Self {
         let net_traffic = Self::new_net_traffic(&app);
         let fileusers = fileusers::FileUsersRegistry::new(app.config_dir());
+        let audit = audit_api::AuditLog::new(app.config_dir());
         let mut tokens = tokens;
         tokens.set_domains(&scope_domain_ids(&app));
         Self {
@@ -288,6 +293,7 @@ impl AppHandler {
             upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
             fileusers,
+            audit,
         }
     }
 
@@ -455,6 +461,68 @@ impl AppHandler {
             response.body = body.into_bytes();
         }
         response
+    }
+
+    /// 中心请求审计，对应 Go `audit.Log.Middleware`：只记经认证（有 identity）的 `/api/` 请求。
+    /// 变更类方法与敏感读取才记，公开路由与 401/403 拒绝的请求天然不记。
+    /// 缺口：WebSocket 升级（101）走 `websocket()`，不经过这里，本版未记。
+    fn record_api_audit(&self, request: &Request, response: &Response) {
+        let Some(identity) = request.identity.as_ref() else {
+            return;
+        };
+        let path = self.auth_path(request);
+        if !path.starts_with("/api/") {
+            return;
+        }
+        let method = request.method.to_ascii_uppercase();
+        let (category, should_record) = if matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            (audit_api::CATEGORY_ACCESS, audit_api::sensitive_read(&path))
+        } else {
+            (
+                audit_api::CATEGORY_CHANGE,
+                !audit_api::skipped(&method, &path),
+            )
+        };
+        if !should_record {
+            return;
+        }
+        self.audit.record(audit_api::AuditEntry {
+            time: String::new(),
+            actor: identity.user.clone(),
+            ip: access_remote_addr(request),
+            // Go 的 ViaOf 依赖可信代理配置，本版无法 1:1 还原，合法降级为空串。
+            via: String::new(),
+            category: category.to_owned(),
+            module: audit_api::module_of(&path),
+            method,
+            path,
+            status: i64::from(response.status),
+            detail: String::new(),
+        });
+    }
+
+    /// 显式登录/登出审计：这些是公开路由，中心链因没有 identity 不会重复记录。
+    /// 缺口：passkey / third / fnOS / gateway / cli 的显式登录点未接。
+    fn record_login_audit(
+        &self,
+        actor: String,
+        status: u16,
+        detail: &str,
+        path: &str,
+        request: &Request,
+    ) {
+        self.audit.record(audit_api::AuditEntry {
+            time: String::new(),
+            actor,
+            ip: client_ip(request).to_owned(),
+            via: String::new(),
+            category: audit_api::CATEGORY_LOGIN.to_owned(),
+            module: String::new(),
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            status: i64::from(status),
+            detail: detail.to_owned(),
+        });
     }
 
     fn authenticate(&self, request: &Request) -> Result<Request, Response> {
@@ -1045,16 +1113,43 @@ impl AppHandler {
             Ok(session) => session,
             Err(error) if matches!(error, AuthError::TotpRequired) => {
                 let message = error.to_string();
+                // 密码正确但缺少验证码：对齐 Go :734-738，不记审计。
                 return Response::json(
                     401,
                     json!({"error": message, "totpRequired": true}).to_string(),
                 );
             }
             Err(error) if matches!(error, AuthError::Locked | AuthError::Busy) => {
-                return json_error(429, &error.to_string())
+                let message = error.to_string();
+                // 响应 429，但审计沿用 Go 的固定 401（见 Go :741/:744-748）。
+                self.record_login_audit(
+                    clip_actor(&username),
+                    401,
+                    &message,
+                    "/api/login",
+                    request,
+                );
+                return json_error(429, &message);
             }
-            Err(error) => return json_error(401, &error.to_string()),
+            Err(error) => {
+                let message = error.to_string();
+                self.record_login_audit(
+                    clip_actor(&username),
+                    401,
+                    &message,
+                    "/api/login",
+                    request,
+                );
+                return json_error(401, &message);
+            }
         };
+        self.record_login_audit(
+            clip_actor(&username),
+            200,
+            "密码登录",
+            "/api/login",
+            request,
+        );
         let mut response = json_response(json!({
             "username": username,
             "expires": rfc3339_from_unix(session.expires),
@@ -1077,14 +1172,24 @@ impl AppHandler {
 
     fn handle_logout(&self, request: &Request) -> Response {
         let token = token_from_request(request).to_owned();
-        if let Some(auth) = self.auth.as_ref() {
+        let verified_user = if let Some(auth) = self.auth.as_ref() {
             if !token.is_empty() {
                 let mut accounts = auth
                     .accounts
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
+                // Go 只在 Verify 成功后记一条退出登录审计；identify 即这里的 Verify。
+                let user = accounts.identify(&token).map(|identity| identity.user);
                 let _ = accounts.revoke(&token);
+                user
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(user) = verified_user {
+            self.record_login_audit(user, 200, "退出登录", "/api/logout", request);
         }
         let mut response = json_response(json!({"ok": true}));
         response.headers.push((
@@ -2061,6 +2166,16 @@ fn client_ip(request: &Request) -> &str {
         .trim()
 }
 
+/// 截断未认证请求带来的用户名（Go `clipActor`，上限 64 个 char）。
+fn clip_actor(value: &str) -> String {
+    if value.chars().count() <= 64 {
+        return value.to_owned();
+    }
+    let mut clipped: String = value.chars().take(64).collect();
+    clipped.push('…');
+    clipped
+}
+
 fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2532,6 +2647,7 @@ impl Handler for AppHandler {
                 .unwrap_or_else(|error| error.into_inner())
                 .handle_request(&authenticated)
         };
+        self.record_api_audit(&authenticated, &response);
         self.finish_log_response(&authenticated, response)
     }
 
@@ -18742,6 +18858,327 @@ mod tests {
         let body = json_body(&cap_handler.handle(&audit_request("limit=2000")));
         assert_eq!(body["total"], 1005);
         assert_eq!(body["entries"].as_array().unwrap().len(), 1000);
+    }
+
+    // ---------- 批 H7：审计日志写入 ----------
+
+    use crate::audit_api::{
+        module_of, search as audit_search, sensitive_read, skipped, AuditEntry, AuditLog,
+        AuditQuery,
+    };
+
+    fn audit_change_entry(actor: &str) -> AuditEntry {
+        AuditEntry {
+            time: String::new(),
+            actor: actor.to_owned(),
+            ip: "1.2.3.4".to_owned(),
+            via: String::new(),
+            category: "change".to_owned(),
+            module: String::new(),
+            method: "POST".to_owned(),
+            path: "/api/tokens".to_owned(),
+            status: 200,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn audit_writer_classification_matches_go() {
+        for path in [
+            "/api/system/backup",
+            "/api/system/diagnostics",
+            "/api/backup/local/file.zip",
+            "/api/ws/terminal",
+            "/api/webterminal/exec/1",
+            "/api/fileusers/x/download",
+            "/api/system/export",
+            "/api/system/settings/secrets",
+        ] {
+            assert!(sensitive_read(path), "{path} 应判为敏感读取");
+        }
+        for path in [
+            "/api/status",
+            "/api/audit",
+            "/api/backup/local",
+            "/api/websocket",
+        ] {
+            assert!(!sensitive_read(path), "{path} 不应判为敏感读取");
+        }
+
+        assert!(skipped("PUT", "/api/account/ui-language"));
+        assert!(skipped("PUT", "/api/account/ui-theme"));
+        assert!(!skipped("POST", "/api/account/ui-language"));
+        for path in [
+            "/api/system/selfcheck",
+            "/api/system/public-ip",
+            "/api/account/passkeys/begin",
+            "/api/webservice/panels/preview",
+            "/api/webservice/panels/sunpanel",
+            "/api/system/access-path/check",
+            "/api/system/changeset/check",
+            "/api/nettools/probe",
+        ] {
+            assert!(skipped("POST", path), "{path} 应被跳过");
+        }
+        assert!(!skipped("POST", "/api/tokens"));
+        assert!(!skipped("GET", "/api/nettools/probe"));
+
+        assert_eq!(module_of("/api/fileusers"), "fileusers");
+        assert_eq!(module_of("/api/nettools/probe"), "nettools");
+        // Go moduleOf 把 tokens 等系统级路径视为空模块。
+        assert_eq!(module_of("/api/tokens"), "");
+        assert_eq!(module_of("/api/system/settings"), "");
+        assert_eq!(module_of("/api"), "");
+    }
+
+    #[test]
+    fn audit_writer_records_change_and_filters() {
+        let fixture = audit_fixture("audit-write-change");
+        let mut request = bearer("POST", "/api/tokens", &fixture.admin);
+        request.body =
+            serde_json::to_vec(&json!({"name": "ci", "scopes": ["status:read"]})).unwrap();
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+
+        let body = json_body(
+            &fixture
+                .handler
+                .handle(&audit_bearer_request("limit=10", &fixture.admin)),
+        );
+        assert_eq!(body["total"], 1);
+        let entry = &body["entries"][0];
+        assert_eq!(entry["category"], "change");
+        assert_eq!(entry["actor"], "admin");
+        assert_eq!(entry["status"], 200);
+        assert_eq!(entry["path"], "/api/tokens");
+        assert_eq!(entry["method"], "POST");
+        assert!(entry["time"].as_str().unwrap().ends_with('Z'));
+        // Go moduleOf 把 tokens 归为系统级，omitempty 后不输出 module。
+        assert!(entry.get("module").is_none());
+
+        for query in ["category=change", "actor=admin", "q=tokens", "q=ADMIN"] {
+            let response = fixture
+                .handler
+                .handle(&audit_bearer_request(query, &fixture.admin));
+            assert_eq!(json_body(&response)["total"], 1, "{query} 应命中一条");
+        }
+        assert_eq!(
+            json_body(
+                &fixture
+                    .handler
+                    .handle(&audit_bearer_request("category=login", &fixture.admin))
+            )["total"],
+            0
+        );
+
+        // 审计写入不能污染鉴权响应。
+        assert_eq!(fixture.handler.handle(&audit_request("")).status, 401);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&audit_bearer_request("", &fixture.viewer))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn audit_writer_records_password_login_and_clips_actor() {
+        let fixture = audit_fixture("audit-write-login");
+        let login = |username: &str, password: &str, ip: &str| {
+            let mut request = Request::new("POST", "/api/login");
+            request.body =
+                serde_json::to_vec(&json!({"username": username, "password": password})).unwrap();
+            request
+                .headers
+                .push(("x-forwarded-for".to_owned(), ip.to_owned()));
+            fixture.handler.handle(&request)
+        };
+        assert_eq!(login("admin", DEFAULT_PASSWORD, "10.1.1.1").status, 200);
+        assert_eq!(login("admin", "wrong-password", "10.1.1.2").status, 401);
+        let long_name = "x".repeat(80);
+        assert_eq!(login(&long_name, "wrong-password", "10.1.1.3").status, 401);
+
+        // 公开路由与非 API 请求不产生中心链记录，登录只有上面显式写入的 3 条。
+        assert_eq!(
+            fixture.handler.handle(&Request::new("GET", "/")).status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixture.admin))
+                .status,
+            200
+        );
+
+        let body = json_body(&fixture.handler.handle(&audit_bearer_request(
+            "category=login&limit=10",
+            &fixture.admin,
+        )));
+        assert_eq!(body["total"], 3);
+        let entries = body["entries"].as_array().unwrap();
+        let success = entries
+            .iter()
+            .find(|entry| entry["status"].as_i64() == Some(200))
+            .unwrap();
+        assert_eq!(success["actor"], "admin");
+        assert_eq!(success["detail"], "密码登录");
+        assert_eq!(success["path"], "/api/login");
+        assert_eq!(success["method"], "POST");
+        let failures: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry["status"].as_i64() == Some(401))
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().any(|entry| entry["actor"] == "admin"));
+        let clipped = format!("{}…", "x".repeat(64));
+        assert!(failures.iter().any(|entry| entry["actor"] == clipped));
+        for entry in failures {
+            assert!(!entry["detail"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn audit_writer_records_logout_after_verify() {
+        let dir = temp_config_dir("audit-write-logout");
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        let query_session = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let logout_session = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let tokens = TokenManager::open(store, &[]).unwrap();
+        let handler =
+            AppHandler::with_managers(App::new(Options::new(dir)).unwrap(), accounts, tokens);
+
+        // 未验证的登出不记；验证成功的登出记一条。
+        assert_eq!(
+            handler.handle(&Request::new("POST", "/api/logout")).status,
+            200
+        );
+        let mut logout = bearer("POST", "/api/logout", &logout_session);
+        logout
+            .headers
+            .push(("x-forwarded-for".to_owned(), "1.2.3.4".to_owned()));
+        assert_eq!(handler.handle(&logout).status, 200);
+        let body = json_body(&handler.handle(&audit_bearer_request(
+            "category=login&limit=10",
+            &query_session,
+        )));
+        assert_eq!(body["total"], 1);
+        let entry = &body["entries"][0];
+        assert_eq!(entry["actor"], "admin");
+        assert_eq!(entry["ip"], "1.2.3.4");
+        assert_eq!(entry["detail"], "退出登录");
+        assert_eq!(entry["path"], "/api/logout");
+        assert_eq!(entry["status"], 200);
+    }
+
+    #[test]
+    fn audit_writer_records_sensitive_read_and_skips_noise() {
+        let fixture = audit_fixture("audit-write-read");
+        let total = |query: &str| {
+            json_body(
+                &fixture
+                    .handler
+                    .handle(&audit_bearer_request(query, &fixture.admin)),
+            )["total"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(total("limit=10"), 0);
+
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/system/backup", &fixture.admin))
+                .status,
+            200
+        );
+        // 普通 GET 与 skipped 清单里的 POST 都不记。
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/status", &fixture.admin))
+                .status,
+            200
+        );
+        let check = bearer("POST", "/api/system/changeset/check", &fixture.admin);
+        let response = fixture.handler.handle(&check);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+
+        let body = json_body(
+            &fixture
+                .handler
+                .handle(&audit_bearer_request("limit=10", &fixture.admin)),
+        );
+        assert_eq!(body["total"], 1);
+        let entry = &body["entries"][0];
+        assert_eq!(entry["category"], "access");
+        assert_eq!(entry["path"], "/api/system/backup");
+        assert_eq!(entry["method"], "GET");
+        assert_eq!(entry["status"], 200);
+        assert_eq!(total("category=access"), 1);
+        assert_eq!(total("category=change"), 0);
+    }
+
+    #[test]
+    fn audit_writer_rotates_files_and_reader_sees_latest() {
+        let dir = temp_config_dir("audit-write-rotate");
+        let log = AuditLog::with_limits(&dir, 200, 3);
+        for index in 0..20 {
+            log.record(audit_change_entry(&format!("user{index}")));
+        }
+        for suffix in [".1", ".2", ".3"] {
+            assert!(
+                dir.join(format!("audit.log{suffix}")).exists(),
+                "{suffix} 应存在"
+            );
+        }
+        assert!(!dir.join("audit.log.4").exists(), "不应保留第 4 份历史");
+        let result = audit_search(&dir, &AuditQuery::default());
+        assert!(result.total > 0);
+        assert!(result.entries.iter().any(|entry| entry.actor == "user19"));
+    }
+
+    #[test]
+    fn audit_writer_concurrent_records_are_complete_lines() {
+        let dir = temp_config_dir("audit-write-concurrent");
+        let log = Arc::new(AuditLog::new(&dir));
+        let mut handles = Vec::new();
+        for thread_index in 0..4 {
+            let log = Arc::clone(&log);
+            handles.push(thread::spawn(move || {
+                for index in 0..25 {
+                    log.record(audit_change_entry(&format!("t{thread_index}-{index}")));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let bytes = fs::read(dir.join("audit.log")).unwrap();
+        let content = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = content.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 100);
+        for line in &lines {
+            let entry: AuditEntry = serde_json::from_str(line).unwrap();
+            assert!(entry.time.ends_with('Z'));
+        }
+        let result = audit_search(&dir, &AuditQuery::default());
+        assert_eq!(result.total, 100);
     }
 
     // ---------- 批 H5：POST /api/import/lucky ----------

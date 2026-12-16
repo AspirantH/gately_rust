@@ -4,16 +4,20 @@
 //! 读取配置目录下的 `audit.log` 及轮转文件 `audit.log.1` / `.2` / `.3`，按 Go 的
 //! JSON Lines 格式解析；文件不存在、为空或某行损坏时按空结果/跳过处理。
 //!
-//! 注意：审计写入（Record/Middleware）为后续缺口——Rust 侧目前没有任何审计 writer 或
-//! middleware，因此本端点通常返回空列表。这里只实现 reader，便于读取从 Go 迁移过来的
-//! audit.log* 文件。契约对 200 无响应 schema，空列表是合法降级。
+//! 写入侧对应 Go `audit.Log.Record`：按 JSON Lines 追加到 `audit.log`，超过 5 MiB 轮转；
+//! 写入失败一律静默丢弃，绝不影响业务请求。分类与过滤规则与 Go 的 Middleware 一致。
+//!
+//! 本版缺口：gately-events 的 audit.change / audit.access 通知 hook 未接；WebSocket 升级
+//! 101 不经中心 handle，未记；passkey / third / fnOS / gateway / cli 的显式登录记录未接。
 
-use super::{query_param, update_parse_rfc3339, App, AppHandler, Response};
+use super::{query_param, update_format_rfc3339, update_parse_rfc3339, App, AppHandler, Response};
 use gately_module::Request;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 fn is_zero(value: &i64) -> bool {
@@ -43,6 +47,140 @@ pub(crate) struct AuditEntry {
     pub(crate) status: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) detail: String,
+}
+
+pub(crate) const CATEGORY_LOGIN: &str = "login";
+pub(crate) const CATEGORY_CHANGE: &str = "change";
+pub(crate) const CATEGORY_ACCESS: &str = "access";
+
+/// 审计日志写入句柄，对应 Go `audit.Log`。只用自己的 Mutex，不持有 App 全局锁。
+pub(crate) struct AuditLog {
+    path: PathBuf,
+    max_bytes: u64,
+    keep: usize,
+    mu: Mutex<()>,
+}
+
+impl AuditLog {
+    /// 对应 Go `audit.New`：配置目录下的 `audit.log`，单文件 5 MiB，保留 3 份历史。
+    pub(crate) fn new(config_dir: &Path) -> Self {
+        Self::with_limits(config_dir, 5 << 20, 3)
+    }
+
+    pub(crate) fn with_limits(config_dir: &Path, max_bytes: u64, keep: usize) -> Self {
+        Self {
+            path: config_dir.join("audit.log"),
+            max_bytes,
+            keep,
+            mu: Mutex::new(()),
+        }
+    }
+
+    /// 追加一条记录；序列化与写入失败一律吞掉，不影响业务请求、不 panic。
+    pub(crate) fn record(&self, mut entry: AuditEntry) {
+        if entry.time.is_empty() {
+            entry.time = update_format_rfc3339(SystemTime::now());
+        }
+        let Ok(mut line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        line.push('\n');
+
+        let _guard = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+        self.rotate_locked();
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        if let Ok(mut file) = options.open(&self.path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+        // 缺口：Go 的 SetHook（audit.change / audit.access 通知）本版未接。
+    }
+
+    /// 与主文件超限后依次后移：audit.log -> audit.log.1 -> .2 -> .3（保留 keep 份）。
+    fn rotate_locked(&self) {
+        let Ok(metadata) = fs::metadata(&self.path) else {
+            return;
+        };
+        if metadata.len() < self.max_bytes {
+            return;
+        }
+        let _ = fs::remove_file(rotated_path(&self.path, self.keep));
+        for index in (1..self.keep).rev() {
+            let _ = fs::rename(
+                rotated_path(&self.path, index),
+                rotated_path(&self.path, index + 1),
+            );
+        }
+        let _ = fs::rename(&self.path, rotated_path(&self.path, 1));
+    }
+}
+
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+/// 会读取敏感内容或建立交互通道的 GET 路径（Go `sensitiveRead`）。
+pub(crate) fn sensitive_read(path: &str) -> bool {
+    if path == "/api/system/backup" || path == "/api/system/diagnostics" {
+        return true;
+    }
+    if path.starts_with("/api/backup/local/") {
+        return true;
+    }
+    path.split('/')
+        .any(|segment| matches!(segment, "ws" | "exec" | "download" | "export" | "secrets"))
+}
+
+/// 只读性质或高频接口不写审计（Go `skipped`）。
+pub(crate) fn skipped(method: &str, path: &str) -> bool {
+    if method == "PUT" && (path == "/api/account/ui-language" || path == "/api/account/ui-theme") {
+        return true;
+    }
+    if method != "POST" {
+        return false;
+    }
+    if matches!(
+        path,
+        "/api/system/selfcheck"
+            | "/api/system/public-ip"
+            | "/api/account/passkeys/begin"
+            | "/api/webservice/panels/preview"
+            | "/api/webservice/panels/sunpanel"
+            | "/api/system/access-path/check"
+            | "/api/system/changeset/check"
+    ) {
+        return true;
+    }
+    path.starts_with("/api/nettools/")
+}
+
+/// 模块 ID：去掉 `/api/` 后取第一段；系统级模块返回空串（Go `moduleOf`）。
+pub(crate) fn module_of(path: &str) -> String {
+    let rest = path.strip_prefix("/api/").unwrap_or(path);
+    let first = rest.split('/').next().unwrap_or("");
+    if matches!(
+        first,
+        "" | "account"
+            | "system"
+            | "tokens"
+            | "import"
+            | "logs"
+            | "session"
+            | "status"
+            | "login"
+            | "logout"
+    ) {
+        String::new()
+    } else {
+        first.to_owned()
+    }
 }
 
 /// 查询条件；空字段不参与过滤。`limit`/`offset` 为 `strconv.Atoi` 解析后的值，解析失败为 0。
