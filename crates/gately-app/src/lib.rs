@@ -4,7 +4,10 @@
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
 mod fileusers;
+mod geoip_api;
 mod log_api;
+mod metrics_api;
+mod storage_api;
 
 use gately_apitoken::{
     matches_scopes, required_scope, Manager as TokenManager, TokenError, ANY, DENIED, LEVEL_READ,
@@ -539,6 +542,9 @@ impl AppHandler {
                     "/api/tokens/scopes" => Some(json_response(json!(scope_domains(&app)))),
                     "/api/fileusers" => Some(self.fileusers.view(&app)),
                     "/api/fileusers/secrets" => Some(self.fileusers.secrets()),
+                    "/api/geoip/lookup" => Some(self.handle_geo_lookup(&app, request)),
+                    "/api/metrics" => Some(self.handle_metrics(&app)),
+                    "/api/system/storage" => Some(self.handle_storage(&app)),
                     "/api/system/info" => {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
@@ -3131,6 +3137,11 @@ impl App {
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// 进程启动的 Unix 秒；供 `GET /api/metrics` 的 uptime 指标使用。
+    pub(crate) fn started_at(&self) -> i64 {
+        self.started_at
     }
 
     pub fn logs(&self) -> &Arc<LogBuffer> {
@@ -10928,7 +10939,10 @@ mod tests {
         NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
         UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
     };
+    use crate::geoip_api::{parse_lookup_addr, query_values};
     use crate::log_api;
+    use crate::metrics_api::{write_samples, Sample};
+    use crate::storage_api::storage_usage;
     use gately_apitoken::{Input, Manager as TokenManager};
     use gately_auth::{
         webauthn::test_support::SoftKey, AccountManager, COOKIE_NAME, DEFAULT_PASSWORD,
@@ -17689,6 +17703,467 @@ mod tests {
                 ))
                 .status,
             400
+        );
+    }
+
+    // ---------- 批 H3：geoip/lookup、metrics、system/storage ----------
+
+    struct H3Fixture {
+        handler: AppHandler,
+        admin: String,
+        viewer: String,
+        wildcard: String,
+        metrics: String,
+        status: String,
+    }
+
+    fn h3_fixture(name: &str) -> H3Fixture {
+        let dir = temp_config_dir(name);
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        accounts.add_user("viewer", "RiverBlue42!").unwrap();
+        let admin = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let viewer = accounts
+            .login("1.2.3.4", "viewer", "RiverBlue42!")
+            .unwrap()
+            .token;
+        let mut tokens =
+            TokenManager::open(store, &["metrics".to_owned(), "status".to_owned()]).unwrap();
+        let wildcard = tokens
+            .create(Input::new("wildcard", vec!["*".into()]))
+            .unwrap()
+            .1;
+        let metrics = tokens
+            .create(Input::new("metrics", vec!["metrics:read".into()]))
+            .unwrap()
+            .1;
+        let status = tokens
+            .create(Input::new("status", vec!["status:read".into()]))
+            .unwrap()
+            .1;
+        let app = App::new(Options::new(dir)).unwrap();
+        H3Fixture {
+            handler: AppHandler::with_managers(app, accounts, tokens),
+            admin,
+            viewer,
+            wildcard,
+            metrics,
+            status,
+        }
+    }
+
+    fn h3_request(method: &str, path: &str, query: &str, token: &str) -> Request {
+        let mut request = bearer(method, path, token);
+        request.query = query.to_owned();
+        request
+    }
+
+    #[test]
+    fn geo_lookup_query_parsing_and_address_forms() {
+        assert_eq!(
+            query_values("ip=1.2.3.4&ip=5.6.7.8&lang=en", "ip"),
+            vec!["1.2.3.4", "5.6.7.8"]
+        );
+        let parsed = "203.0.113.0".parse().unwrap();
+        assert_eq!(parse_lookup_addr("203.0.113.0/24"), Some(parsed));
+        assert_eq!(
+            parse_lookup_addr("127.0.0.1:8080"),
+            Some("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(parse_lookup_addr("[::1]:443"), Some("::1".parse().unwrap()));
+        assert_eq!(
+            parse_lookup_addr("[fe80::1%eth0]:443"),
+            Some("fe80::1".parse().unwrap())
+        );
+        assert_eq!(parse_lookup_addr("bad"), None);
+    }
+
+    #[test]
+    fn geo_lookup_returns_only_local_addresses_without_city() {
+        let fixture = h3_fixture("geoip-lookup");
+        let response = fixture.handler.handle(&h3_request(
+            "GET",
+            "/api/geoip/lookup",
+            "ip=203.0.113.0/24&ip=[::1]:443&ip=10.0.0.1&ip=bad&lang=zh-CN",
+            &fixture.admin,
+        ));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response_header(&response, "cache-control"),
+            Some("no-store")
+        );
+        let body = json_body(&response);
+        assert_eq!(body["loaded"], false);
+        assert!(body.get("city").is_none());
+        let items = body["items"].as_object().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items["[::1]:443"]["country"], "LAN");
+        assert!(items["[::1]:443"].get("city").is_none());
+        assert_eq!(items["10.0.0.1"]["country"], "LAN");
+        assert!(items.get("203.0.113.0/24").is_none());
+        assert!(items.get("bad").is_none());
+
+        let many = (0..200)
+            .map(|_| "ip=127.0.0.1")
+            .collect::<Vec<_>>()
+            .join("&");
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request(
+                    "GET",
+                    "/api/geoip/lookup",
+                    &many,
+                    &fixture.admin,
+                ))
+                .status,
+            200
+        );
+        let too_many = (0..201)
+            .map(|_| "ip=127.0.0.1")
+            .collect::<Vec<_>>()
+            .join("&");
+        let rejected = fixture.handler.handle(&h3_request(
+            "GET",
+            "/api/geoip/lookup",
+            &too_many,
+            &fixture.admin,
+        ));
+        assert_eq!(rejected.status, 400);
+        assert_eq!(json_body(&rejected)["error"], "一次最多查询 200 个地址");
+
+        let mixed = fixture.handler.handle(&h3_request(
+            "GET",
+            "/api/geoip/lookup",
+            "ip=127.0.0.1,%2010.0.0.1&ip=127.0.0.1",
+            &fixture.admin,
+        ));
+        assert_eq!(json_body(&mixed)["items"].as_object().unwrap().len(), 2);
+
+        let lan = fixture.handler.handle(&h3_request(
+            "GET",
+            "/api/geoip/lookup",
+            "ip=100.64.0.1&ip=169.254.1.1&ip=::1&ip=8.8.8.8",
+            &fixture.admin,
+        ));
+        let lan_items = json_body(&lan)["items"].as_object().unwrap().clone();
+        assert_eq!(lan_items.len(), 3);
+        for key in ["100.64.0.1", "169.254.1.1", "::1"] {
+            assert_eq!(lan_items[key]["country"], "LAN");
+        }
+        assert!(!lan_items.contains_key("8.8.8.8"));
+    }
+
+    #[test]
+    fn geo_lookup_auth_matrix() {
+        let fixture = h3_fixture("geoip-auth");
+        let query = "ip=127.0.0.1";
+        let mut anonymous = Request::new("GET", "/api/geoip/lookup");
+        anonymous.query = query.to_owned();
+        assert_eq!(fixture.handler.handle(&anonymous).status, 401);
+        for token in [
+            &fixture.admin,
+            &fixture.viewer,
+            &fixture.wildcard,
+            &fixture.metrics,
+            &fixture.status,
+        ] {
+            assert_eq!(
+                fixture
+                    .handler
+                    .handle(&h3_request("GET", "/api/geoip/lookup", query, token,))
+                    .status,
+                200
+            );
+        }
+    }
+
+    #[test]
+    fn metrics_text_format_groups_samples_and_escapes_labels() {
+        let mut out = String::new();
+        write_samples(
+            &mut out,
+            &[
+                Sample::new("z_family").help("grouped help").value(1.0),
+                Sample {
+                    family: "z_family".into(),
+                    ..Sample::new("z_child").value(2.5)
+                },
+                Sample::new("labeled")
+                    .label("b", "line\nquote\"back\\slash")
+                    .label("a", "x")
+                    .value(3.0),
+            ],
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "# HELP z_family grouped help\n",
+                "# TYPE z_family gauge\n",
+                "z_family 1\n",
+                "z_child 2.5\n",
+                "# TYPE labeled gauge\n",
+                "labeled{a=\"x\",b=\"line\\nquote\\\"back\\\\slash\"} 3\n",
+            )
+        );
+
+        let mut floats = String::new();
+        write_samples(
+            &mut floats,
+            &[
+                Sample::new("fixed_hundred").value(100.0),
+                Sample::new("scientific").value(1_000_000.0),
+                Sample::new("tiny").value(0.00001),
+            ],
+        );
+        assert!(floats.contains("fixed_hundred 100\n"));
+        assert!(floats.contains("scientific 1e+06\n"));
+        assert!(floats.contains("tiny 1e-05\n"));
+    }
+
+    #[test]
+    fn metrics_endpoint_uses_prometheus_content_type_and_builtins() {
+        let fixture = h3_fixture("metrics-endpoint");
+        let response =
+            fixture
+                .handler
+                .handle(&h3_request("GET", "/api/metrics", "", &fixture.metrics));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response_header(&response, "content-type"),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        assert_eq!(
+            response_header(&response, "cache-control"),
+            Some("no-store")
+        );
+        let body = String::from_utf8(response.body).unwrap();
+        for name in [
+            "gately_build_info",
+            "gately_uptime_seconds",
+            "gately_goroutines",
+            "gately_memory_alloc_bytes",
+        ] {
+            assert_eq!(body.matches(&format!("# TYPE {name} gauge")).count(), 1);
+        }
+        assert_eq!(
+            body.matches("# HELP gately_build_info Build information; the value is always 1")
+                .count(),
+            1
+        );
+        assert!(body.contains("gately_build_info{commit=\"\",goversion=\"\",version=\""));
+        assert!(body.contains("} 1\n"), "数值不应带尾随 .0");
+        assert!(!body.contains("{}"));
+        assert!(!body.contains(" 1.0\n"));
+        assert!(body
+            .lines()
+            .any(|line| line.starts_with("gately_uptime_seconds ")));
+        assert!(body
+            .lines()
+            .any(|line| line.starts_with("gately_goroutines ") && line.ends_with(" 0")));
+        assert!(body
+            .lines()
+            .any(|line| line.starts_with("gately_memory_alloc_bytes ") && line.ends_with(" 0")));
+    }
+
+    #[test]
+    fn metrics_auth_matrix() {
+        let fixture = h3_fixture("metrics-auth");
+        let mut anonymous = Request::new("GET", "/api/metrics");
+        anonymous.query = String::new();
+        assert_eq!(fixture.handler.handle(&anonymous).status, 401);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request("GET", "/api/metrics", "", &fixture.viewer))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request("GET", "/api/metrics", "", &fixture.metrics))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request("GET", "/api/metrics", "", &fixture.wildcard))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request("GET", "/api/metrics", "", &fixture.status))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn storage_usage_fields_totals_and_category_order() {
+        let dir = temp_config_dir("storage-basic");
+        fs::write(dir.join("gately.json"), b"12345").unwrap();
+        fs::write(dir.join("audit.log.1"), b"1234").unwrap();
+        fs::write(dir.join("backup-old"), b"123").unwrap();
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        fs::write(dir.join("logs/access.log"), b"1234567890").unwrap();
+        fs::create_dir_all(dir.join("frp")).unwrap();
+        fs::write(dir.join("frp/frpc"), b"12").unwrap();
+        fs::create_dir_all(dir.join("mystery")).unwrap();
+        fs::write(dir.join("mystery/blob"), b"xyz").unwrap();
+
+        let log_dir = dir.join("logs");
+        let value = storage_usage(&dir, &log_dir, None, false);
+        assert_eq!(value["configDir"], dir.to_string_lossy().as_ref());
+        assert!(value["disk"].is_null());
+        assert_eq!(value["total"], 5 + 4 + 3 + 10 + 2 + 3);
+        assert_eq!(value["files"], 6);
+        assert_eq!(value["truncated"], false);
+        assert!(value["time"].as_str().unwrap().ends_with('Z'));
+        let items = value["items"].as_array().unwrap();
+        let keys: Vec<&str> = items
+            .iter()
+            .map(|item| item["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["logs", "audit", "backups", "network", "config", "other"]
+        );
+        assert_eq!(keys.last(), Some(&"other"));
+        for item in items {
+            assert!(item["paths"].as_array().is_some());
+            assert!(item["files"].as_u64().is_some());
+            assert!(item["bytes"].as_u64().is_some());
+        }
+        let sum: u64 = items
+            .iter()
+            .map(|item| item["bytes"].as_u64().unwrap())
+            .sum();
+        assert_eq!(value["total"].as_u64().unwrap(), sum);
+
+        let with_disk = storage_usage(&dir, &log_dir, Some(4096), false);
+        assert_eq!(with_disk["disk"]["path"], dir.to_string_lossy().as_ref());
+        assert_eq!(with_disk["disk"]["total"], 4096);
+        assert_eq!(with_disk["disk"]["used"], 0);
+        assert_eq!(with_disk["disk"]["free"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_usage_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_config_dir("storage-symlink");
+        fs::write(dir.join("gately.json"), b"12345").unwrap();
+        symlink(dir.join("gately.json"), dir.join("gately-link.json")).unwrap();
+        let link_len = fs::symlink_metadata(dir.join("gately-link.json"))
+            .unwrap()
+            .len();
+        let value = storage_usage(&dir, &dir.join("logs"), None, false);
+        let config = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "config")
+            .unwrap();
+        assert_eq!(config["bytes"], 5 + link_len);
+        assert_eq!(config["files"], 2);
+    }
+
+    #[test]
+    fn storage_usage_outside_logs_and_demo_masking() {
+        let dir = temp_config_dir("storage-main");
+        fs::write(dir.join("gately.json"), b"12345").unwrap();
+        let outside = temp_config_dir("storage-outside-logs");
+        fs::write(outside.join("huge.log"), vec![b'x'; 1000]).unwrap();
+
+        let value = storage_usage(&dir, &outside, None, false);
+        let logs = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "logs")
+            .unwrap();
+        assert_eq!(logs["paths"][0], outside.to_string_lossy().as_ref());
+        assert_eq!(logs["files"], 0);
+        assert_eq!(value["total"], 5);
+        assert_eq!(value["files"], 1);
+
+        let demo = storage_usage(&dir, &outside, Some(4096), true);
+        assert_eq!(demo["configDir"], "/data");
+        assert_eq!(demo["disk"]["path"], "/data");
+        let name = outside.file_name().unwrap().to_string_lossy();
+        let masked = format!("/data/{name}");
+        assert!(demo["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["key"] == "logs")
+            .any(|item| item["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == &masked)));
+    }
+
+    #[test]
+    fn storage_endpoint_auth_matrix_and_shape() {
+        let fixture = h3_fixture("storage-auth");
+        let response = fixture.handler.handle(&h3_request(
+            "GET",
+            "/api/system/storage",
+            "",
+            &fixture.wildcard,
+        ));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        for key in [
+            "configDir",
+            "disk",
+            "total",
+            "files",
+            "items",
+            "truncated",
+            "time",
+        ] {
+            assert!(body.get(key).is_some(), "缺少字段 {key}");
+        }
+        assert_eq!(body["truncated"], false);
+        assert!(body["items"].as_array().is_some());
+
+        let mut anonymous = Request::new("GET", "/api/system/storage");
+        anonymous.query = String::new();
+        assert_eq!(fixture.handler.handle(&anonymous).status, 401);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request(
+                    "GET",
+                    "/api/system/storage",
+                    "",
+                    &fixture.viewer,
+                ))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&h3_request(
+                    "GET",
+                    "/api/system/storage",
+                    "",
+                    &fixture.status,
+                ))
+                .status,
+            403
         );
     }
 }

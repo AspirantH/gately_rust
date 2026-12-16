@@ -12,6 +12,7 @@ gately-banlist = { path = "../gately-banlist" }
 gately-config = { path = "../gately-config" }
 gately-core = { path = "../gately-core" }
 gately-ftp = { path = "../gately-ftp" }
+gately-geoip = { path = "../gately-geoip" }
 gately-http = { path = "../gately-http" }
 gately-i18n = { path = "../gately-i18n" }
 gately-logbuf = { path = "../gately-logbuf" }

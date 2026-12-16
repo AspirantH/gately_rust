@@ -341,6 +341,7 @@ dependencies = [
  "gately-config",
  "gately-core",
  "gately-ftp",
+ "gately-geoip",
  "gately-http",
  "gately-i18n",
  "gately-logbuf",
