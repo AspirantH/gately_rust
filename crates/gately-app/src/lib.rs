@@ -19326,9 +19326,7 @@ mod tests {
             assert_eq!(json_body(&response), json!([]));
         }
 
-        static DEMO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = DEMO_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        std::env::set_var("GATELY_DEMO", "1");
+        // 直接向处理器注入 demo=true，避免改动进程级 GATELY_DEMO 引发并行测试竞态。
         let request = lucky_request(
             "/api/import/lucky",
             "",
@@ -19336,8 +19334,10 @@ mod tests {
             Some(&ct),
             empty,
         );
-        let response = fixture.handler.handle(&request);
-        std::env::remove_var("GATELY_DEMO");
+        let app_handle = fixture.handler.app();
+        let mut app = app_handle.lock().unwrap_or_else(|error| error.into_inner());
+        let response =
+            crate::import_api::handle_with_demo(&fixture.handler, &mut app, &request, true);
         assert_eq!(response.status, 403);
     }
 

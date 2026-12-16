@@ -477,8 +477,14 @@ fn valid_dns_server(value: &str) -> bool {
     }
 }
 
-pub(crate) fn handle(_handler: &AppHandler, app: &mut App, request: &Request) -> Response {
-    if demo_enabled() {
+/// `demo` 显式传入，使演示闸门可在不改动进程级环境变量的情况下测试。
+pub(crate) fn handle_with_demo(
+    _handler: &AppHandler,
+    app: &mut App,
+    request: &Request,
+    demo: bool,
+) -> Response {
+    if demo {
         return json_error(403, "演示模式下不可用");
     }
     if request.body.len() > MAX_UPLOAD_BODY {
@@ -618,4 +624,8 @@ pub(crate) fn handle(_handler: &AppHandler, app: &mut App, request: &Request) ->
         results.push(result);
     }
     json_response(json!(results))
+}
+
+pub(crate) fn handle(handler: &AppHandler, app: &mut App, request: &Request) -> Response {
+    handle_with_demo(handler, app, request, demo_enabled())
 }
