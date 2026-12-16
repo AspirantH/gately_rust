@@ -105,6 +105,8 @@ pub fn normalize(address: &str) -> String {
     };
     match parsed {
         SocketAddr::V4(_) => parsed.to_string(),
+        // Go 的 netip.Unmap 只还原 ::ffff:a.b.c.d，不会把 :: 变成 0.0.0.0。
+        SocketAddr::V6(addr) if addr.ip().is_unspecified() => parsed.to_string(),
         SocketAddr::V6(addr) => match addr.ip().to_ipv4() {
             Some(ipv4) => SocketAddr::new(IpAddr::V4(ipv4), addr.port()).to_string(),
             None => parsed.to_string(),
@@ -200,6 +202,7 @@ mod tests {
     #[test]
     fn normalizes_mapped_ipv6_and_zone() {
         assert_eq!(normalize("[::ffff:127.0.0.1]:80"), "127.0.0.1:80");
+        assert_eq!(normalize("[::]:80"), "[::]:80");
         assert_eq!(normalize("[fe80::1%eth0]:80"), "[fe80::1]:80");
         assert_eq!(normalize("inproc#abc"), "inproc#abc");
     }

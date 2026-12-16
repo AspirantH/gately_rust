@@ -1,18 +1,27 @@
 //! Go `internal/modules/webservice` 的 Rust 实现。
 //!
 //! 覆盖配置模型、站点/上游/用户/面板等 CRUD、路由契约、访问控制决策、负载均衡与健康检查、
-//! Lucky/nginx 配置映射以及统计视图。真实 HTTP 监听、TLS 终止与字节级反向代理转发不在本实现中，
-//! 相关接口以明确的 501 占位响应登记（见 `placeholder`）。
+//! Lucky/nginx 配置映射以及统计视图，并提供发往本实例后台/监听器时的签名访问路径注入。
+//! 真实 HTTP 监听、TLS 终止与字节级反向代理转发不在本实现中，相关接口以明确的 501 占位响应登记（见 `placeholder`）。
 
+mod adminaddr;
 mod config;
+mod hop;
 mod lucky;
 mod runtime;
 
+pub use adminaddr::{
+    hold_web_listen, is_admin_addr, is_web_listen_addr, set_admin_listen, Guard as AdminListenGuard,
+};
 pub use config::{
     keep_secret, mask, mask_auth_users, mask_users, AuthUser, CacheConfig, CacheRule, ECHKey,
     ECHSettings, ErrorPage, FileConfig, HealthCheck, IPList, Listener, Location, LoginPage,
     OAuthProvider, OIDCClient, OIDCSettings, Panel, PanelLink, PathRule, ReplaySettings, Settings,
     Site, VisitorSettings, SECRET_MASK,
+};
+pub use hop::{
+    mark_admin_hop, strip_admin_cookies, strip_admin_cookies_with, upstream_port, AdminDest,
+    HopContext,
 };
 pub use lucky::{convert_lucky_document, LuckyOptions, LuckyReport};
 pub use runtime::{

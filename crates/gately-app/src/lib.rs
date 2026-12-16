@@ -17329,15 +17329,27 @@ mod tests {
             }
             json_body(&fixtures.handler.handle(&request))
         };
-        let local = hops::encode(&hops::Hop {
-            module: "webservice".into(),
-            rule: "l".into(),
-            site: "s".into(),
-            peer: "127.0.0.1:41000".into(),
-            client: "127.0.0.1:41000".into(),
-            ..hops::Hop::default()
-        })
-        .unwrap();
+        let sign = |context: gately_webservice::HopContext| {
+            let mut headers = Vec::new();
+            gately_webservice::mark_admin_hop(
+                &mut headers,
+                gately_webservice::AdminDest::Admin,
+                "http://127.0.0.1:16680",
+                &context,
+            );
+            headers.pop().expect("应写入访问路径头").1
+        };
+        let context =
+            |rule: &str, site: &str, peer: &str, client: &str| gately_webservice::HopContext {
+                listener_key: rule.into(),
+                site: site.into(),
+                peer: peer.into(),
+                listen: "127.0.0.1:18080".into(),
+                local_port: 0,
+                client: client.into(),
+                client_ap: String::new(),
+            };
+        let local = sign(context("l", "s", "127.0.0.1:41000", "127.0.0.1:41000"));
         let body = trace(Some(local), "127.0.0.1:40000");
         let hops_view = body["hops"].as_array().unwrap();
         assert_eq!(hops_view.len(), 3);
@@ -17345,15 +17357,7 @@ mod tests {
         assert_eq!(hops_view[1]["kind"], "webservice");
         assert_eq!(hops_view[2]["kind"], "admin");
 
-        let forwarded = hops::encode(&hops::Hop {
-            module: "webservice".into(),
-            rule: "l".into(),
-            site: "s".into(),
-            peer: "127.0.0.1:41000".into(),
-            client: "203.0.113.9:5000".into(),
-            ..hops::Hop::default()
-        })
-        .unwrap();
+        let forwarded = sign(context("l", "s", "127.0.0.1:41000", "203.0.113.9:5000"));
         let body = trace(Some(forwarded), "127.0.0.1:40000");
         let hops_view = body["hops"].as_array().unwrap();
         assert_eq!(hops_view.len(), 4);
@@ -17361,21 +17365,31 @@ mod tests {
         assert_eq!(hops_view[0]["addr"], "203.0.113.9:5000");
         assert_eq!(hops_view[1]["kind"], "local");
 
-        let nested = hops::encode(&hops::Hop {
+        let outer = hops::Hop {
             module: "webservice".into(),
-            rule: "in".into(),
+            rule: "out".into(),
+            site: "so".into(),
+            peer: "198.51.100.8:6000".into(),
+            to_port: 43000,
+            ..hops::Hop::default()
+        };
+        let mut headers = vec![(hops::HEADER.into(), hops::encode(&outer).unwrap())];
+        let inner_context = gately_webservice::HopContext {
+            listener_key: "in".into(),
             site: "si".into(),
             peer: "127.0.0.1:42000".into(),
-            prev: vec![hops::Hop {
-                module: "webservice".into(),
-                rule: "out".into(),
-                site: "so".into(),
-                peer: "198.51.100.8:6000".into(),
-                ..hops::Hop::default()
-            }],
-            ..hops::Hop::default()
-        })
-        .unwrap();
+            listen: "127.0.0.1:18080".into(),
+            local_port: 43000,
+            client: String::new(),
+            client_ap: String::new(),
+        };
+        gately_webservice::mark_admin_hop(
+            &mut headers,
+            gately_webservice::AdminDest::Admin,
+            "http://127.0.0.1:16680",
+            &inner_context,
+        );
+        let nested = headers.pop().expect("应写入访问路径头").1;
         let body = trace(Some(nested), "127.0.0.1:40000");
         let hops_view = body["hops"].as_array().unwrap();
         assert_eq!(hops_view.len(), 4);
