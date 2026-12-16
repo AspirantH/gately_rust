@@ -192,10 +192,13 @@ pub struct AppHandler {
     update_deps: Mutex<UpdateDeps>,
     /// 更新检查互斥锁；对应 Go 的 `updCheckMu`，并发请求只访问一次 GitHub。
     update_check_lock: Mutex<()>,
+    /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；无后台线程，GET 时按需采样。
+    net_traffic: Mutex<NetTrafficRecorder>,
 }
 
 impl AppHandler {
     pub fn new(app: App) -> Self {
+        let net_traffic = Self::new_net_traffic(&app);
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: None,
@@ -209,6 +212,7 @@ impl AppHandler {
             update_cache: Mutex::new(None),
             update_deps: Mutex::new(UpdateDeps::default()),
             update_check_lock: Mutex::new(()),
+            net_traffic: Mutex::new(net_traffic),
         }
     }
 
@@ -226,6 +230,7 @@ impl AppHandler {
     }
 
     pub fn with_managers(app: App, accounts: AccountManager, tokens: TokenManager) -> Self {
+        let net_traffic = Self::new_net_traffic(&app);
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: Some(AuthState {
@@ -242,6 +247,7 @@ impl AppHandler {
             update_cache: Mutex::new(None),
             update_deps: Mutex::new(UpdateDeps::default()),
             update_check_lock: Mutex::new(()),
+            net_traffic: Mutex::new(net_traffic),
         }
     }
 
@@ -429,6 +435,7 @@ impl AppHandler {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
                     "/api/system/public-ip" => Some(self.handle_public_ip()),
+                    "/api/system/nettraffic" => Some(self.handle_nettraffic(&app, request)),
                     "/api/system/update" => Some(self.handle_check_update(&app, request)),
                     "/api/system/update/state" => Some(self.handle_update_state(&app)),
                     "/api/system/onboarding" => Some(self.handle_onboarding(&app)),
@@ -1048,10 +1055,13 @@ impl AppHandler {
 
     fn handle_admin_delete(
         &self,
-        _app: &mut App,
+        app: &mut App,
         path: &str,
         request: &Request,
     ) -> Option<Response> {
+        if path == "/api/system/nettraffic" {
+            return Some(self.handle_nettraffic_clear(app));
+        }
         if let Some(params) = match_path("/api/account/passkeys/{id}", path) {
             return Some(self.handle_passkey_delete(request, &params[0].1));
         }
@@ -1581,6 +1591,108 @@ impl AppHandler {
         view["gatewayAvailable"] = json!(false);
         view["modules"] = json!(app.module_options());
         json_response(view)
+    }
+
+    fn new_net_traffic(app: &App) -> NetTrafficRecorder {
+        NetTrafficRecorder::open(
+            app.config_dir().join("nettraffic.jsonl"),
+            app.settings().net_traffic_days,
+            Arc::new(SystemNetTrafficSource),
+            Arc::new(SystemNetTrafficClock),
+        )
+    }
+
+    /// 测试注入点：替换计数器来源与时钟，单元测试不读取真实网卡。
+    #[cfg(test)]
+    fn set_nettraffic_deps(
+        &self,
+        source: Arc<dyn NetTrafficSource>,
+        clock: Arc<dyn NetTrafficClock>,
+        days: i32,
+    ) {
+        let path = self
+            .app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .config_dir()
+            .join("nettraffic.jsonl");
+        *self
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            NetTrafficRecorder::open(path, days, source, clock);
+    }
+
+    /// `GET /api/system/nettraffic`：鉴权层已按 `status:read` 放行，日期边界按本地时区。
+    fn handle_nettraffic(&self, app: &App, request: &Request) -> Response {
+        let query = request.query.as_str();
+        let nic = query_param(query, "nic")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let raw_date = query_param(query, "date").unwrap_or_default();
+        let date = if raw_date.trim().is_empty() {
+            None
+        } else {
+            match parse_net_traffic_date(raw_date.trim()) {
+                Some(date) => Some(date),
+                None => return json_error(400, "日期格式应为 YYYY-MM-DD"),
+            }
+        };
+        // date 优先；带 date 时完全忽略 days。
+        let days = if date.is_some() {
+            NET_TRAFFIC_QUERY_DEFAULT_DAYS
+        } else {
+            let raw = query_param(query, "days").unwrap_or_default();
+            if raw.trim().is_empty() {
+                NET_TRAFFIC_QUERY_DEFAULT_DAYS
+            } else {
+                match raw.trim().parse::<i32>() {
+                    Ok(value) if (1..=NET_TRAFFIC_MAX_DAYS as i32).contains(&value) => {
+                        value as usize
+                    }
+                    _ => return json_error(400, "days 应在 1~365 之间"),
+                }
+            }
+        };
+        let enabled = !app.settings().disable_net_traffic;
+        let retention_days = app.settings().net_traffic_days;
+        let (supported, info, result) = {
+            let mut recorder = self
+                .net_traffic
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            recorder.maybe_sample(enabled, retention_days);
+            let result = match date.as_ref() {
+                Some(date) => recorder.hourly(date, &nic),
+                None => recorder.daily(days, &nic),
+            };
+            (recorder.supported(), recorder.info(), result)
+        };
+        let mut body = serde_json::to_value(result).expect("NetTrafficResult 序列化不会失败");
+        if let Some(object) = body.as_object_mut() {
+            object.insert("enabled".into(), json!(enabled));
+            object.insert("supported".into(), json!(supported));
+            object.insert("days".into(), json!(info.days));
+            object.insert("fileBytes".into(), json!(info.file_bytes));
+            if let Some(error) = info.error {
+                object.insert("error".into(), json!(error));
+            }
+        }
+        json_response(body)
+    }
+
+    /// `DELETE /api/system/nettraffic`：鉴权层已按 `!denied` 限制为管理员会话。
+    fn handle_nettraffic_clear(&self, _app: &App) -> Response {
+        let cleared = self
+            .net_traffic
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        match cleared {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => json_error(500, &format!("清空失败: {error}")),
+        }
     }
 }
 
@@ -7072,6 +7184,678 @@ fn format_rfc3339_utc(secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+// ---------- 网卡流量统计：对应 Go 的 internal/nettraffic 与 app/nettraffic.go ----------
+
+const NET_TRAFFIC_MAX_DAYS: usize = 365;
+const NET_TRAFFIC_DEFAULT_DAYS: usize = 90;
+const NET_TRAFFIC_QUERY_DEFAULT_DAYS: usize = 30;
+const NET_TRAFFIC_SAMPLE_INTERVAL: i64 = 60;
+const NET_TRAFFIC_FLUSH_INTERVAL: i64 = 10 * 60;
+const NET_TRAFFIC_COMPACT_INTERVAL: i64 = 24 * 60 * 60;
+const NET_TRAFFIC_MAX_LINE_BYTES: usize = 1 << 20;
+const NET_TRAFFIC_HOUR_SECONDS: i64 = 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetTrafficCounter {
+    rx: u64,
+    tx: u64,
+}
+
+type NetTrafficCounters = HashMap<String, NetTrafficCounter>;
+type NetTrafficBuckets = HashMap<i64, HashMap<String, [u64; 2]>>;
+
+trait NetTrafficSource: Send + Sync {
+    fn counters(&self) -> NetTrafficCounters;
+}
+
+struct SystemNetTrafficSource;
+
+impl NetTrafficSource for SystemNetTrafficSource {
+    fn counters(&self) -> NetTrafficCounters {
+        #[cfg(unix)]
+        {
+            let content = match fs::read_to_string("/proc/net/dev") {
+                Ok(content) => content,
+                Err(_) => return HashMap::new(),
+            };
+            content
+                .lines()
+                .filter_map(parse_proc_net_dev_line)
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows 没有不依赖第三方库的累计网卡计数器接口，按 Go 的 sysstat 空结果处理。
+            HashMap::new()
+        }
+    }
+}
+
+/// 解析 `/proc/net/dev` 的一行：接收字节是第 1 个字段，发送字节是第 9 个字段。
+#[cfg(unix)]
+fn parse_proc_net_dev_line(line: &str) -> Option<(String, NetTrafficCounter)> {
+    let (name, rest) = line.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut fields = rest.split_whitespace();
+    let rx = fields.next()?.parse::<u64>().ok()?;
+    for _ in 0..7 {
+        fields.next()?;
+    }
+    let tx = fields.next()?.parse::<u64>().ok()?;
+    Some((name.to_owned(), NetTrafficCounter { rx, tx }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetTrafficLocalParts {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+}
+
+impl NetTrafficLocalParts {
+    fn from_unix(secs: i64) -> Self {
+        let (year, month, day, hour, _, _) = unix_calendar_parts(secs);
+        Self {
+            year,
+            month,
+            day,
+            hour,
+        }
+    }
+
+    fn date_label(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+trait NetTrafficClock: Send + Sync {
+    fn now(&self) -> i64;
+    fn local_parts(&self, secs: i64) -> NetTrafficLocalParts;
+}
+
+struct SystemNetTrafficClock;
+
+impl NetTrafficClock for SystemNetTrafficClock {
+    fn now(&self) -> i64 {
+        unix_seconds()
+    }
+
+    fn local_parts(&self, secs: i64) -> NetTrafficLocalParts {
+        system_net_traffic_local_parts(secs)
+    }
+}
+
+#[cfg(unix)]
+fn system_net_traffic_local_parts(secs: i64) -> NetTrafficLocalParts {
+    unsafe {
+        let raw = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&raw as *const libc::time_t, &mut tm).is_null() {
+            return NetTrafficLocalParts {
+                year: tm.tm_year + 1900,
+                month: tm.tm_mon as u32 + 1,
+                day: tm.tm_mday as u32,
+                hour: tm.tm_hour as u32,
+            };
+        }
+    }
+    NetTrafficLocalParts::from_unix(secs)
+}
+
+#[cfg(windows)]
+fn system_net_traffic_local_parts(secs: i64) -> NetTrafficLocalParts {
+    // Windows 的 GetLocalTime 只返回当前时间；用“当前本地时间与 UTC 的差值”近似历史小时。
+    let current = unix_seconds();
+    let (ly, lm, ld, lh, lmin, lsec) = local_calendar_parts(current);
+    let (uy, um, ud, uh, umin, usec) = unix_calendar_parts(current);
+    let offset = (days_from_civil(ly as i64, lm as i64, ld as i64)
+        - days_from_civil(uy as i64, um as i64, ud as i64))
+        * 86_400
+        + (lh as i64 - uh as i64) * 3600
+        + (lmin as i64 - umin as i64) * 60
+        + (lsec as i64 - usec as i64);
+    NetTrafficLocalParts::from_unix(secs + offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn system_net_traffic_local_parts(secs: i64) -> NetTrafficLocalParts {
+    NetTrafficLocalParts::from_unix(secs)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NetTrafficDate {
+    year: i32,
+    month: u32,
+    day: u32,
+}
+
+impl NetTrafficDate {
+    fn label(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+fn net_traffic_days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn parse_net_traffic_date(raw: &str) -> Option<NetTrafficDate> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[..4]
+        .iter()
+        .chain(&bytes[5..7])
+        .chain(&bytes[8..10])
+        .all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let digits = |start: usize, end: usize| -> u32 {
+        bytes[start..end]
+            .iter()
+            .fold(0, |value, byte| value * 10 + (byte - b'0') as u32)
+    };
+    let date = NetTrafficDate {
+        year: digits(0, 4) as i32,
+        month: digits(5, 7),
+        day: digits(8, 10),
+    };
+    if date.month < 1 || date.month > 12 {
+        return None;
+    }
+    if date.day < 1 || date.day > net_traffic_days_in_month(date.year, date.month) {
+        return None;
+    }
+    Some(date)
+}
+
+fn clamp_net_traffic_days(days: i32) -> usize {
+    if days <= 0 {
+        NET_TRAFFIC_DEFAULT_DAYS
+    } else if days > NET_TRAFFIC_MAX_DAYS as i32 {
+        NET_TRAFFIC_MAX_DAYS
+    } else {
+        days as usize
+    }
+}
+
+fn net_floor_hour(secs: i64) -> i64 {
+    secs - secs.rem_euclid(NET_TRAFFIC_HOUR_SECONDS)
+}
+
+fn add_net_traffic(buckets: &mut NetTrafficBuckets, hour: i64, name: &str, rx: u64, tx: u64) {
+    let bucket = buckets.entry(hour).or_default();
+    let value = bucket.entry(name.to_owned()).or_insert([0, 0]);
+    value[0] = value[0].saturating_add(rx);
+    value[1] = value[1].saturating_add(tx);
+}
+
+#[derive(Debug, Clone)]
+struct NetTrafficInfo {
+    days: usize,
+    file_bytes: i64,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NetTrafficPoint {
+    label: String,
+    rx: u64,
+    tx: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NetTrafficNICTotal {
+    name: String,
+    rx: u64,
+    tx: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct NetTrafficResult {
+    mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nic: Option<String>,
+    points: Vec<NetTrafficPoint>,
+    rx: u64,
+    tx: u64,
+    nics: Vec<NetTrafficNICTotal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<i64>,
+}
+
+struct NetTrafficRecorder {
+    path: PathBuf,
+    days: usize,
+    source: Arc<dyn NetTrafficSource>,
+    clock: Arc<dyn NetTrafficClock>,
+    prev: HashMap<String, NetTrafficCounter>,
+    hours: NetTrafficBuckets,
+    pending: NetTrafficBuckets,
+    last_sample: Option<i64>,
+    last_flush: Option<i64>,
+    compacted: Option<i64>,
+    file_bytes: i64,
+    save_err: String,
+    no_rewrite: bool,
+    supported: bool,
+}
+
+impl NetTrafficRecorder {
+    fn open(
+        path: PathBuf,
+        days: i32,
+        source: Arc<dyn NetTrafficSource>,
+        clock: Arc<dyn NetTrafficClock>,
+    ) -> Self {
+        let mut recorder = Self {
+            path,
+            days: clamp_net_traffic_days(days),
+            source,
+            clock,
+            prev: HashMap::new(),
+            hours: HashMap::new(),
+            pending: HashMap::new(),
+            last_sample: None,
+            last_flush: None,
+            compacted: None,
+            file_bytes: 0,
+            save_err: String::new(),
+            no_rewrite: false,
+            supported: false,
+        };
+        recorder.load();
+        recorder
+    }
+
+    fn load(&mut self) {
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.no_rewrite = true;
+                self.fail(&error.to_string());
+                return;
+            }
+        };
+        let mut reader = BufReader::with_capacity(64 << 10, file);
+        loop {
+            let mut line = Vec::new();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let content_len = if line.last() == Some(&b'\n') {
+                        line.len() - 1
+                    } else {
+                        line.len()
+                    };
+                    if content_len <= NET_TRAFFIC_MAX_LINE_BYTES {
+                        self.load_line(&line);
+                    }
+                }
+                Err(error) => {
+                    self.no_rewrite = true;
+                    self.fail(&error.to_string());
+                    return;
+                }
+            }
+        }
+        let now = self.clock.now();
+        self.prune(now);
+        if self.no_rewrite {
+            return;
+        }
+        if let Err(error) = self.rewrite() {
+            self.fail(&error);
+            return;
+        }
+        self.compacted = Some(now);
+    }
+
+    fn load_line(&mut self, line: &[u8]) {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text.trim()) else {
+            return;
+        };
+        let Some(t) = value.get("t").and_then(Value::as_i64) else {
+            return;
+        };
+        if t <= 0 {
+            return;
+        }
+        let Some(n) = value.get("n").and_then(Value::as_object) else {
+            return;
+        };
+        let hour = net_floor_hour(t);
+        for (name, entry) in n {
+            let Some(values) = entry.as_array() else {
+                continue;
+            };
+            if values.len() < 2 {
+                continue;
+            }
+            let (Some(rx), Some(tx)) = (values[0].as_u64(), values[1].as_u64()) else {
+                continue;
+            };
+            add_net_traffic(&mut self.hours, hour, name, rx, tx);
+        }
+    }
+
+    fn supported(&self) -> bool {
+        self.supported
+    }
+
+    fn info(&self) -> NetTrafficInfo {
+        NetTrafficInfo {
+            days: self.days,
+            file_bytes: self.file_bytes,
+            error: if self.save_err.is_empty() {
+                None
+            } else {
+                Some(self.save_err.clone())
+            },
+        }
+    }
+
+    /// GET 时按需采样：距上次采样不足 60 秒直接跳过；关闭统计时只清基准。
+    fn maybe_sample(&mut self, enabled: bool, retention_days: i32) {
+        self.days = clamp_net_traffic_days(retention_days);
+        let now = self.clock.now();
+        if !enabled {
+            self.prev.clear();
+            self.last_sample = Some(now);
+            return;
+        }
+        if let Some(last) = self.last_sample {
+            if now < last.saturating_add(NET_TRAFFIC_SAMPLE_INTERVAL) {
+                return;
+            }
+        }
+        let counters = self.source.counters();
+        self.supported = !counters.is_empty();
+        self.last_sample = Some(now);
+        self.sample(now, counters);
+    }
+
+    /// 首次出现的网卡只建立基准；回退按新值整体计入；零增量跳过；消失后重现按首次出现处理。
+    fn sample(&mut self, now: i64, counters: NetTrafficCounters) {
+        if counters.is_empty() {
+            return;
+        }
+        let hour = net_floor_hour(now);
+        for (name, current) in &counters {
+            let Some(previous) = self.prev.get(name) else {
+                continue;
+            };
+            let rx = if current.rx >= previous.rx {
+                current.rx - previous.rx
+            } else {
+                current.rx
+            };
+            let tx = if current.tx >= previous.tx {
+                current.tx - previous.tx
+            } else {
+                current.tx
+            };
+            if rx == 0 && tx == 0 {
+                continue;
+            }
+            add_net_traffic(&mut self.hours, hour, name, rx, tx);
+            add_net_traffic(&mut self.pending, hour, name, rx, tx);
+        }
+        self.prev = counters;
+        if !self.pending.is_empty()
+            && self
+                .last_flush
+                .is_none_or(|last| now.saturating_sub(last) >= NET_TRAFFIC_FLUSH_INTERVAL)
+        {
+            self.flush(now);
+        }
+    }
+
+    fn flush(&mut self, now: i64) {
+        self.last_flush = Some(now);
+        if self
+            .compacted
+            .is_none_or(|last| now.saturating_sub(last) >= NET_TRAFFIC_COMPACT_INTERVAL)
+        {
+            self.prune(now);
+            if let Err(error) = self.rewrite() {
+                self.fail(&error);
+                return;
+            }
+            self.compacted = Some(now);
+            self.pending.clear();
+            return;
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Err(error) = self.append_pending() {
+            self.fail(&error);
+        }
+    }
+
+    fn prune(&mut self, now: i64) {
+        let cutoff = now.saturating_sub(self.days as i64 * 86_400);
+        self.hours.retain(|hour, _| *hour >= cutoff);
+    }
+
+    fn serialized_buckets(&self, buckets: &NetTrafficBuckets) -> Vec<u8> {
+        let mut hours: Vec<i64> = buckets.keys().copied().collect();
+        hours.sort_unstable();
+        let mut out = String::new();
+        for hour in hours {
+            let bucket = &buckets[&hour];
+            let mut names: Vec<&String> = bucket.keys().collect();
+            names.sort_unstable();
+            let mut nics = serde_json::Map::new();
+            for name in names {
+                let values = &bucket[name];
+                nics.insert(name.clone(), json!([values[0], values[1]]));
+            }
+            let nics = serde_json::to_string(&nics).expect("JSON 对象序列化不会失败");
+            out.push_str(&format!("{{\"t\":{hour},\"n\":{nics}}}"));
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    fn rewrite(&mut self) -> Result<(), String> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let bytes = self.serialized_buckets(&self.hours);
+        let tmp = self.path.with_extension("jsonl.tmp");
+        {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|error| error.to_string())?;
+            file.write_all(&bytes).map_err(|error| error.to_string())?;
+            file.sync_all().map_err(|error| error.to_string())?;
+        }
+        if let Err(error) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.to_string());
+        }
+        self.file_bytes = bytes.len() as i64;
+        self.save_err.clear();
+        Ok(())
+    }
+
+    fn append_pending(&mut self) -> Result<(), String> {
+        let bytes = self.serialized_buckets(&self.pending);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| error.to_string())?;
+        let before = file.metadata().map(|meta| meta.len()).ok();
+        if let Err(error) = file.write_all(&bytes) {
+            if let Some(before) = before {
+                let _ = file.set_len(before);
+            }
+            return Err(error.to_string());
+        }
+        file.sync_all().map_err(|error| error.to_string())?;
+        self.file_bytes = self.file_bytes.saturating_add(bytes.len() as i64);
+        self.save_err.clear();
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn fail(&mut self, error: &str) {
+        self.save_err = error.to_owned();
+    }
+
+    fn clear(&mut self) -> Result<(), String> {
+        self.hours.clear();
+        self.pending.clear();
+        self.prev.clear();
+        let now = self.clock.now();
+        self.compacted = Some(now);
+        self.last_flush = Some(now);
+        self.file_bytes = 0;
+        self.save_err.clear();
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                self.fail(&error.to_string());
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn daily(&self, days: usize, nic: &str) -> NetTrafficResult {
+        let days = days.clamp(1, NET_TRAFFIC_MAX_DAYS);
+        let parts = self.clock.local_parts(self.clock.now());
+        let today = days_from_civil(parts.year as i64, parts.month as i64, parts.day as i64);
+        let mut index = HashMap::with_capacity(days);
+        let mut points = Vec::with_capacity(days);
+        for i in 0..days {
+            let (year, month, day) = civil_from_days(today - days as i64 + 1 + i as i64);
+            let label = format!("{year:04}-{month:02}-{day:02}");
+            index.insert(label.clone(), i);
+            points.push(NetTrafficPoint {
+                label,
+                rx: 0,
+                tx: 0,
+            });
+        }
+        let clock = Arc::clone(&self.clock);
+        let mut result = NetTrafficResult {
+            mode: "daily".into(),
+            points,
+            ..NetTrafficResult::default()
+        };
+        self.collect(&mut result, nic, |hour| {
+            let label = clock.local_parts(hour).date_label();
+            index.get(&label).copied()
+        });
+        result
+    }
+
+    fn hourly(&self, date: &NetTrafficDate, nic: &str) -> NetTrafficResult {
+        let label = date.label();
+        let points = (0..24)
+            .map(|hour| NetTrafficPoint {
+                label: format!("{hour:02}"),
+                rx: 0,
+                tx: 0,
+            })
+            .collect();
+        let clock = Arc::clone(&self.clock);
+        let mut result = NetTrafficResult {
+            mode: "hourly".into(),
+            date: Some(label.clone()),
+            points,
+            ..NetTrafficResult::default()
+        };
+        self.collect(&mut result, nic, |hour| {
+            let parts = clock.local_parts(hour);
+            if parts.date_label() == label && parts.hour < 24 {
+                Some(parts.hour as usize)
+            } else {
+                None
+            }
+        });
+        result
+    }
+
+    fn collect<F>(&self, result: &mut NetTrafficResult, nic: &str, slot: F)
+    where
+        F: Fn(i64) -> Option<usize>,
+    {
+        let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut first: Option<i64> = None;
+        for (&hour, bucket) in &self.hours {
+            first = Some(first.map_or(hour, |value| value.min(hour)));
+            let Some(index) = slot(hour) else {
+                continue;
+            };
+            if index >= result.points.len() {
+                continue;
+            }
+            for (name, values) in bucket {
+                let total = totals.entry(name.clone()).or_insert((0, 0));
+                total.0 = total.0.saturating_add(values[0]);
+                total.1 = total.1.saturating_add(values[1]);
+                if !nic.is_empty() && name != nic {
+                    continue;
+                }
+                result.points[index].rx = result.points[index].rx.saturating_add(values[0]);
+                result.points[index].tx = result.points[index].tx.saturating_add(values[1]);
+                result.rx = result.rx.saturating_add(values[0]);
+                result.tx = result.tx.saturating_add(values[1]);
+            }
+        }
+        result.nic = if nic.is_empty() {
+            None
+        } else {
+            Some(nic.to_owned())
+        };
+        result.since = first;
+        result.nics = totals
+            .into_iter()
+            .map(|(name, (rx, tx))| NetTrafficNICTotal { name, rx, tx })
+            .collect();
+        result.nics.sort_by(|left, right| {
+            let left_total = left.rx.saturating_add(left.tx);
+            let right_total = right.rx.saturating_add(right.tx);
+            right_total
+                .cmp(&left_total)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+    }
+}
+
 fn sanitize_backup_label(raw: &str) -> String {
     let lower = raw.trim().to_lowercase();
     let mut label: String = lower
@@ -7758,11 +8542,13 @@ mod tests {
         has_security_section, is_overlay_iface, listen_exposed, nat_checks, parse_advisories,
         parse_http_date, parse_probe_target, parse_releases, parse_version, port_result,
         public_ip_result, release_base, request_from_public, resolve_enabled, run_probe,
-        run_self_check, summary_has_issue, unix_now, validate_disabled, version_parsed_in_range,
-        AdvisoryRange, App, AppHandler, GhAdvisory, GhRelease, IfaceAddr, IpFamily,
-        OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
-        PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory, SelfCheckDeps, Snapshot,
-        UpdateCache, UpdateDeps, ADVISORIES_API, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
+        run_self_check, summary_has_issue, unix_calendar_parts, unix_now, validate_disabled,
+        version_parsed_in_range, AdvisoryRange, App, AppHandler, GhAdvisory, GhRelease, IfaceAddr,
+        IpFamily, NetTrafficClock, NetTrafficCounter, NetTrafficCounters, NetTrafficLocalParts,
+        NetTrafficRecorder, NetTrafficSource, OnboardingState, Options, PortBindState, ProbeDeps,
+        ProbeFailure, ProbeReason, ProbeTarget, PublicIPResult, ReleaseBrief, RouteStatus,
+        SecurityAdvisory, SelfCheckDeps, Snapshot, UpdateCache, UpdateDeps, ADVISORIES_API,
+        NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
         UPDATE_CHECK_NAME,
     };
     use crate::log_api;
@@ -12529,5 +13315,529 @@ mod tests {
         let wrong = handler.handle(&multipart_request(archive, &[("password", "wrong")]));
         assert_eq!(wrong.status, 400);
         assert_eq!(json_body(&wrong)["error"], "备份口令错误或文件已损坏");
+    }
+
+    // ---------- /api/system/nettraffic ----------
+
+    struct TestCounterSource {
+        values: Arc<Mutex<NetTrafficCounters>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl NetTrafficSource for TestCounterSource {
+        fn counters(&self) -> NetTrafficCounters {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.values
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    struct TestClock {
+        now: Arc<Mutex<i64>>,
+        offset: i64,
+    }
+
+    impl NetTrafficClock for TestClock {
+        fn now(&self) -> i64 {
+            *self.now.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
+        fn local_parts(&self, secs: i64) -> NetTrafficLocalParts {
+            let (year, month, day, hour, _, _) = unix_calendar_parts(secs + self.offset);
+            NetTrafficLocalParts {
+                year,
+                month,
+                day,
+                hour,
+            }
+        }
+    }
+
+    fn net_at(value: &str) -> i64 {
+        let date = &value[..10];
+        let time = &value[11..];
+        let year: i32 = date[..4].parse().unwrap();
+        let month: i64 = date[5..7].parse().unwrap();
+        let day: i64 = date[8..10].parse().unwrap();
+        let hour: i64 = time[..2].parse().unwrap();
+        let minute: i64 = time[3..5].parse().unwrap();
+        super::days_from_civil(year as i64, month, day) * 86_400 + hour * 3600 + minute * 60
+    }
+
+    fn net_counter(rx: u64, tx: u64) -> NetTrafficCounter {
+        NetTrafficCounter { rx, tx }
+    }
+
+    fn net_counters(entries: &[(&str, u64, u64)]) -> NetTrafficCounters {
+        entries
+            .iter()
+            .map(|(name, rx, tx)| ((*name).to_owned(), net_counter(*rx, *tx)))
+            .collect()
+    }
+
+    fn net_set_values(source: &TestCounterSource, entries: &[(&str, u64, u64)]) {
+        *source
+            .values
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = net_counters(entries);
+    }
+
+    fn net_advance(clock: &TestClock, now: i64) {
+        *clock.now.lock().unwrap_or_else(|error| error.into_inner()) = now;
+    }
+
+    fn net_recorder(
+        path: std::path::PathBuf,
+        days: i32,
+        initial: &[(&str, u64, u64)],
+        now: i64,
+        offset: i64,
+    ) -> (NetTrafficRecorder, Arc<TestCounterSource>, Arc<TestClock>) {
+        let source = Arc::new(TestCounterSource {
+            values: Arc::new(Mutex::new(net_counters(initial))),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let clock = Arc::new(TestClock {
+            now: Arc::new(Mutex::new(now)),
+            offset,
+        });
+        let recorder = NetTrafficRecorder::open(
+            path,
+            days,
+            source.clone() as Arc<dyn NetTrafficSource>,
+            clock.clone() as Arc<dyn NetTrafficClock>,
+        );
+        (recorder, source, clock)
+    }
+
+    fn net_sample(
+        recorder: &mut NetTrafficRecorder,
+        source: &TestCounterSource,
+        clock: &TestClock,
+        now: i64,
+        values: &[(&str, u64, u64)],
+    ) {
+        net_advance(clock, now);
+        net_set_values(source, values);
+        recorder.maybe_sample(true, 0);
+    }
+
+    fn net_fixture(
+        initial: &[(&str, u64, u64)],
+        now: i64,
+        offset: i64,
+        days: i32,
+    ) -> (AuthFixtures, Arc<TestCounterSource>, Arc<TestClock>) {
+        let fixtures = auth_fixtures();
+        let source = Arc::new(TestCounterSource {
+            values: Arc::new(Mutex::new(net_counters(initial))),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let clock = Arc::new(TestClock {
+            now: Arc::new(Mutex::new(now)),
+            offset,
+        });
+        fixtures.handler.set_nettraffic_deps(
+            source.clone() as Arc<dyn NetTrafficSource>,
+            clock.clone() as Arc<dyn NetTrafficClock>,
+            days,
+        );
+        (fixtures, source, clock)
+    }
+
+    #[test]
+    fn nettraffic_query_validation_and_shape() {
+        let now = net_at("2026-12-16 12:00");
+        let (fixtures, _, _) = net_fixture(&[("eth0", 100, 50)], now, 0, 90);
+
+        for (query, expected) in [
+            ("date=2026-02-30", "日期格式应为 YYYY-MM-DD"),
+            ("date=2026-2-03", "日期格式应为 YYYY-MM-DD"),
+            ("date=not-a-date", "日期格式应为 YYYY-MM-DD"),
+            ("days=0", "days 应在 1~365 之间"),
+            ("days=366", "days 应在 1~365 之间"),
+            ("days=abc", "days 应在 1~365 之间"),
+        ] {
+            let response = fixtures.handler.handle(&bearer_log_request(
+                "GET",
+                "/api/system/nettraffic",
+                query,
+                &fixtures.session,
+            ));
+            assert_eq!(response.status, 400, "query={query}");
+            assert_eq!(json_body(&response)["error"], json!(expected));
+        }
+
+        for (query, expected_days, expected_mode) in [
+            ("", 30, "daily"),
+            ("days=7", 7, "daily"),
+            ("date=2026-12-16&days=oops", 24, "hourly"),
+        ] {
+            let response = fixtures.handler.handle(&bearer_log_request(
+                "GET",
+                "/api/system/nettraffic",
+                query,
+                &fixtures.session,
+            ));
+            assert_eq!(response.status, 200, "query={query}");
+            let body = json_body(&response);
+            assert_eq!(body["enabled"], json!(true));
+            assert_eq!(body["supported"], json!(true));
+            assert_eq!(body["days"], json!(90));
+            assert_eq!(body["mode"], json!(expected_mode));
+            assert_eq!(body["rx"], json!(0));
+            assert_eq!(body["tx"], json!(0));
+            assert_eq!(body["points"].as_array().unwrap().len(), expected_days);
+            assert!(body["nics"].as_array().is_some(), "nics 不能是 null");
+            assert!(body.get("since").is_none());
+            if expected_mode == "hourly" {
+                assert_eq!(body["date"], json!("2026-12-16"));
+                assert_eq!(body["points"][0]["label"], json!("00"));
+                assert_eq!(body["points"][23]["label"], json!("23"));
+            } else {
+                assert!(body.get("date").is_none());
+                assert_eq!(
+                    body["points"][expected_days - 1]["label"],
+                    json!("2026-12-16")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nettraffic_empty_source_has_empty_arrays_and_supported_false() {
+        let now = net_at("2026-12-16 12:00");
+        let (fixtures, _, _) = net_fixture(&[], now, 0, 90);
+        let response = fixtures.handler.handle(&bearer_log_request(
+            "GET",
+            "/api/system/nettraffic",
+            "",
+            &fixtures.session,
+        ));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["supported"], json!(false));
+        assert_eq!(body["points"].as_array().unwrap().len(), 30);
+        assert!(body["nics"].as_array().unwrap().is_empty());
+        assert!(body.get("since").is_none());
+        assert!(body.get("error").is_none());
+    }
+
+    #[test]
+    fn nettraffic_daily_hourly_aggregate_nic_filter_and_sort() {
+        let dir = temp_config_dir("nettraffic-aggregate");
+        let (mut recorder, source, clock) = net_recorder(
+            dir.join("nettraffic.jsonl"),
+            90,
+            &[],
+            net_at("2026-11-27 10:00"),
+            0,
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-27 10:00"),
+            &[("eth0", 0, 0), ("wg0", 0, 0)],
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-27 11:00"),
+            &[("eth0", 100, 10), ("wg0", 40, 4)],
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 09:00"),
+            &[("eth0", 300, 30), ("wg0", 40, 4)],
+        );
+
+        let all = recorder.daily(3, "");
+        assert_eq!(all.points.len(), 3);
+        assert_eq!(all.points[0].label, "2026-11-27");
+        assert_eq!(all.points[0].rx, 140);
+        assert_eq!(all.points[1].rx, 0);
+        assert_eq!(all.points[2].label, "2026-11-29");
+        assert_eq!(all.points[2].rx, 200);
+        assert_eq!(all.rx, 340);
+        assert_eq!(all.tx, 34);
+        assert_eq!(all.since, Some(net_at("2026-11-27 11:00")));
+        assert_eq!(all.nics.len(), 2);
+        assert_eq!(all.nics[0].name, "eth0");
+        assert_eq!(all.nics[1].name, "wg0");
+
+        let filtered = recorder.daily(3, "wg0");
+        assert_eq!(filtered.rx, 40);
+        assert_eq!(filtered.tx, 4);
+        assert_eq!(filtered.nic.as_deref(), Some("wg0"));
+        assert_eq!(filtered.nics.len(), 2, "nic 过滤不影响 nics");
+        assert_eq!(filtered.points[0].rx, 40);
+        assert_eq!(filtered.points[2].rx, 0);
+
+        let hourly = recorder.hourly(&super::parse_net_traffic_date("2026-11-27").unwrap(), "");
+        assert_eq!(hourly.mode, "hourly");
+        assert_eq!(hourly.date.as_deref(), Some("2026-11-27"));
+        assert_eq!(hourly.points.len(), 24);
+        assert_eq!(hourly.points[11].rx, 140);
+        assert_eq!(hourly.rx, 140);
+    }
+
+    #[test]
+    fn nettraffic_counter_first_sample_reset_zero_and_reappear() {
+        let dir = temp_config_dir("nettraffic-counter");
+        let (mut recorder, source, clock) = net_recorder(
+            dir.join("nettraffic.jsonl"),
+            90,
+            &[],
+            net_at("2026-11-29 10:00"),
+            0,
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:00"),
+            &[("eth0", 1000, 500)],
+        );
+        assert_eq!(recorder.daily(1, "").rx, 0, "首次采样只建基准");
+
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:30"),
+            &[("eth0", 1600, 700)],
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:31"),
+            &[("eth0", 1600, 700)],
+        );
+        assert_eq!(recorder.daily(1, "").rx, 600, "零增量不应重复计入");
+
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:32"),
+            &[("eth0", 300, 100)],
+        );
+        assert_eq!(recorder.daily(1, "").rx, 900, "回退后按新值整体计入");
+
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:33"),
+            &[("wlan0", 1, 1)],
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 10:34"),
+            &[("eth0", 99_999, 99_999)],
+        );
+        let result = recorder.daily(1, "");
+        assert_eq!(result.rx, 900, "消失后重现只建基准");
+        assert_eq!(result.tx, 300);
+        assert!(source.calls.load(Ordering::SeqCst) >= 5);
+    }
+
+    #[test]
+    fn nettraffic_days_clamp_and_local_boundary() {
+        let dir = temp_config_dir("nettraffic-clamp");
+        let now = net_at("2026-11-29 17:00");
+        let (recorder, _, _) = net_recorder(dir.join("a.jsonl"), 0, &[], now, 0);
+        assert_eq!(recorder.info().days, 90);
+        assert_eq!(recorder.daily(0, "").points.len(), 1);
+        assert_eq!(recorder.daily(500, "").points.len(), 365);
+
+        let (recorder, _, _) = net_recorder(dir.join("b.jsonl"), 500, &[], now, 0);
+        assert_eq!(recorder.info().days, 365);
+
+        let (mut recorder, source, clock) = net_recorder(
+            dir.join("c.jsonl"),
+            90,
+            &[],
+            net_at("2026-11-29 15:00"),
+            8 * 3600,
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 15:00"),
+            &[("eth0", 0, 0)],
+        );
+        net_sample(
+            &mut recorder,
+            &source,
+            &clock,
+            net_at("2026-11-29 16:30"),
+            &[("eth0", 500, 0)],
+        );
+        let daily = recorder.daily(2, "");
+        assert_eq!(daily.points[0].label, "2026-11-29");
+        assert_eq!(daily.points[1].label, "2026-11-30");
+        assert_eq!(daily.points[1].rx, 500);
+        let hourly = recorder.hourly(&super::parse_net_traffic_date("2026-11-30").unwrap(), "");
+        assert_eq!(hourly.points[0].rx, 500);
+    }
+
+    #[test]
+    fn nettraffic_persist_merges_duplicate_hours_and_skips_bad_lines() {
+        let dir = temp_config_dir("nettraffic-persist");
+        let path = dir.join("nettraffic.jsonl");
+        let now = net_at("2026-12-16 12:00");
+        let hour1 = super::net_floor_hour(now - 48 * 3600);
+        let hour2 = super::net_floor_hour(now - 24 * 3600);
+        let content = format!(
+            "{{\"t\":{hour1},\"n\":{{\"eth0\":[10,2]}}}}\n\
+             not json\n\
+             {{\"t\":0,\"n\":{{\"eth0\":[99,99]}}}}\n\
+             {}\n\
+             {{\"t\":{hour2},\"n\":{{\"eth0\":[7,3]}}}}\n\
+             {{\"t\":{hour1},\"n\":{{\"eth0\":[5,1]}}}}\n",
+            "x".repeat(NET_TRAFFIC_MAX_LINE_BYTES + 10)
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let (recorder, _, _) = net_recorder(path.clone(), 90, &[], now, 0);
+        let result = recorder.daily(7, "");
+        assert_eq!(result.rx, 22);
+        assert_eq!(result.tx, 6);
+        assert_eq!(result.since, Some(hour1));
+
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("not json"));
+        assert!(!text.contains("xxx"));
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("\"eth0\":[15,3]"));
+        assert_eq!(recorder.info().file_bytes, bytes.len() as i64);
+        assert!(recorder.info().error.is_none());
+    }
+
+    #[test]
+    fn nettraffic_flush_tracks_file_bytes_and_delete_clears_everything() {
+        let now = net_at("2026-12-16 12:00");
+        let (fixtures, source, clock) = net_fixture(&[("eth0", 0, 0)], now, 0, 90);
+        let get =
+            || bearer_log_request("GET", "/api/system/nettraffic", "days=2", &fixtures.session);
+        assert_eq!(fixtures.handler.handle(&get()).status, 200);
+        net_advance(&clock, now + 60);
+        net_set_values(&source, &[("eth0", 100, 50)]);
+        let second = fixtures.handler.handle(&get());
+        assert_eq!(json_body(&second)["rx"], json!(100));
+        net_advance(&clock, now + 700);
+        net_set_values(&source, &[("eth0", 120, 60)]);
+        let flushed = fixtures.handler.handle(&get());
+        let body = json_body(&flushed);
+        assert_eq!(body["rx"], json!(120));
+        let path = fixture_config_dir(&fixtures).join("nettraffic.jsonl");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(body["fileBytes"], json!(bytes.len()));
+        assert!(body.get("error").is_none());
+
+        let deleted = fixtures.handler.handle(&bearer(
+            "DELETE",
+            "/api/system/nettraffic",
+            &fixtures.session,
+        ));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(json_body(&deleted), json!({"ok": true}));
+        assert!(!path.exists());
+        let after = json_body(&fixtures.handler.handle(&get()));
+        assert_eq!(after["fileBytes"], json!(0));
+        assert_eq!(after["rx"], json!(0));
+        assert_eq!(after["nics"].as_array().unwrap().len(), 0);
+        assert!(after["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|point| point["rx"] == 0));
+        assert!(after.get("since").is_none());
+    }
+
+    #[test]
+    fn nettraffic_auth_matrix() {
+        let now = net_at("2026-12-16 12:00");
+        let (fixtures, _, _) = net_fixture(&[("eth0", 10, 10)], now, 0, 90);
+        for token in [&fixtures.session, &fixtures.viewer, &fixtures.status_token] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("GET", "/api/system/nettraffic", token))
+                    .status,
+                200
+            );
+        }
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("GET", "/api/system/nettraffic"))
+                .status,
+            401
+        );
+        for token in [&fixtures.logs_token, "invalid"] {
+            let expected = if token == "invalid" { 401 } else { 403 };
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("GET", "/api/system/nettraffic", token))
+                    .status,
+                expected
+            );
+        }
+        for token in [
+            &fixtures.viewer,
+            &fixtures.status_token,
+            &fixtures.logs_token,
+        ] {
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer("DELETE", "/api/system/nettraffic", token))
+                    .status,
+                403
+            );
+        }
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("DELETE", "/api/system/nettraffic"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer(
+                    "DELETE",
+                    "/api/system/nettraffic",
+                    &fixtures.session
+                ))
+                .status,
+            200
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nettraffic_proc_dev_parser_reads_rx_and_tx() {
+        let line = "  eth0: 1234 10 0 0 0 0 0 0 5678 20 0 0 0 0 0 0";
+        let (name, counter) = super::parse_proc_net_dev_line(line).unwrap();
+        assert_eq!(name, "eth0");
+        assert_eq!(counter.rx, 1234);
+        assert_eq!(counter.tx, 5678);
+        assert!(super::parse_proc_net_dev_line("  eth0: 1 2").is_none());
     }
 }
