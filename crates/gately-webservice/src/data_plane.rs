@@ -1,21 +1,24 @@
 //! 明文 HTTP/1.1 反向代理数据面：真实监听、上游连接、请求规划与响应回写。
 //!
 //! 对应 Go `internal/modules/webservice` 的 `listener.go` / `proxyAttempt`。
-//! 本增量只覆盖 `http` 上游与定长（或无长度读至 EOF）响应；TLS 终止、h2c、
-//! WebSocket/101、SSE、chunked、keep-alive、location/user route 池、响应头变量
-//! 与错误页拦截均留待后续增量，`TODO(后续增量)` 标注在具体位置。
+//! 当前覆盖 `http` 上游、chunked / SSE 流式响应、keep-alive、可信代理链、
+//! location/user route 池、响应头变量与错误页拦截；TLS 终止、h2c、HTTP3 与
+//! WebSocket/101 因禁止新增第三方依赖仍为后续增量。
 
 use crate::adminaddr::hold_web_listen;
-use crate::config::{Listener, Location, Site};
+use crate::config::{Listener, Location, Settings, Site};
 use crate::hop::{strip_admin_cookies, AdminDest, HopContext};
 use crate::proxy::{plan_proxy, ProxyInput, ProxyPlan};
-use crate::runtime::{match_location, now_ns, select_site, UpstreamPool};
+use crate::runtime::{
+    apply_header_lines, apply_response_policy, match_location, match_user_route, now_ns, pool_key,
+    resolve_client, select_site, ClientInfo, TrafficStats, UpstreamPool,
+};
 use crate::AdminListenGuard;
 use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
 use gately_module::{Request, Response, Runtime};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -94,17 +97,14 @@ fn resolve_authority(authority: &str, scheme: &str) -> Result<SocketAddr, ProxyE
         .ok_or(ProxyError::Dial)
 }
 
-/// 把一次请求计划发往上游并读到完整响应。
-///
-/// TODO(后续增量): https 上游的 TLS 握手与证书校验；这里只支持明文 http。
-/// TODO(后续增量): 上游响应头变量、chunked、SSE、101 升级与 keep-alive 复用。
-pub fn forward(
+/// 建立上游连接并写完整请求；拨号失败与请求写出失败分开分类，保证重试语义。
+fn connect_upstream(
     plan: &ProxyPlan,
     method: &str,
     body: &[u8],
     connect_timeout: Duration,
     response_timeout: Duration,
-) -> Result<UpstreamResponse, ProxyError> {
+) -> Result<TcpStream, ProxyError> {
     if !plan.scheme.eq_ignore_ascii_case("http") {
         // TODO(后续增量): TLS 终止；在此之前不能把 https 上游当明文连接。
         return Err(ProxyError::Protocol);
@@ -151,9 +151,37 @@ pub fn forward(
             ProxyError::Io
         }
     })?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(stream)
+}
 
+/// 读到响应头结束位置，返回已读字节与头部结束下标。
+fn read_response_head(stream: &mut TcpStream) -> Result<(Vec<u8>, usize), ProxyError> {
     let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(end) = raw.windows(4).position(|part| part == b"\r\n\r\n") {
+            return Ok((raw, end));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(ProxyError::Protocol),
+            Ok(size) => raw.extend_from_slice(&chunk[..size]),
+            Err(error) if is_timeout(&error) => return Err(timeout_error()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ProxyError::Io),
+        }
+    }
+}
+
+/// 把一次请求计划发往上游并读到完整响应；chunked 响应在 `parse_response` 中解码。
+pub fn forward(
+    plan: &ProxyPlan,
+    method: &str,
+    body: &[u8],
+    connect_timeout: Duration,
+    response_timeout: Duration,
+) -> Result<UpstreamResponse, ProxyError> {
+    let mut stream = connect_upstream(plan, method, body, connect_timeout, response_timeout)?;
+    let (mut raw, _) = read_response_head(&mut stream)?;
     let mut chunk = [0u8; 8192];
     loop {
         match stream.read(&mut chunk) {
@@ -277,23 +305,276 @@ impl ProxyAttempt<'_> {
     }
 }
 
+/// 流式请求已建立的上游连接与实际使用的后端序号。
+pub struct StreamAttempt {
+    pub stream: TcpStream,
+    pub index: usize,
+}
+
+impl ProxyAttempt<'_> {
+    /// 与 `run` 共用重试边界，但只建立连接，不读取响应正文。
+    pub fn connect(&self, client_ip: Option<IpAddr>) -> Result<StreamAttempt, ProxyError> {
+        let mut tried = Vec::new();
+        let mut last_error = ProxyError::Dial;
+        while tried.len() < MAX_PROXY_ATTEMPTS {
+            let now = now_ns();
+            let Some(index) = pick_untried(self.pool, client_ip, now, &tried) else {
+                break;
+            };
+            tried.push(index);
+            let plan = self
+                .pool
+                .spec(index)
+                .ok_or(ProxyError::Protocol)
+                .and_then(|spec| {
+                    plan_proxy(&ProxyInput {
+                        site: self.site,
+                        upstream: spec,
+                        location: self.location,
+                        request: self.request,
+                        visitor_host: self.visitor_host,
+                        visitor_addr: self.visitor_addr,
+                        visitor_port: self.visitor_port,
+                        https: self.https,
+                        hop: self.hop,
+                    })
+                    .map_err(|_| ProxyError::Protocol)
+                });
+            if plan.is_err() {
+                self.pool.release(index);
+            }
+            let plan = plan?;
+            match connect_upstream(
+                &plan,
+                &self.request.method,
+                &self.request.body,
+                self.connect_timeout,
+                self.response_timeout,
+            ) {
+                Ok(stream) => {
+                    self.pool.release(index);
+                    self.pool.record_success(index, false);
+                    return Ok(StreamAttempt { stream, index });
+                }
+                Err(ProxyError::Dial) => {
+                    self.pool.release(index);
+                    self.pool.record_failure(index, now, false);
+                    last_error = ProxyError::Dial;
+                }
+                Err(error) => {
+                    self.pool.release(index);
+                    return Err(error);
+                }
+            }
+        }
+        Err(last_error)
+    }
+}
+
 fn socket_addr_port(value: &str) -> Option<SocketAddr> {
     value.trim().parse::<SocketAddr>().ok()
 }
 
-fn proxy_error_response(error: ProxyError) -> Response {
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+    headers.push((name.to_owned(), value));
+}
+
+/// 转发前去掉 hop-by-hop 与正文边界头，避免把上游的连接策略泄漏给访客。
+fn filtered_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "content-length"
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_event_stream(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+    })
+}
+
+struct CountingWriter {
+    stream: TcpStream,
+    bytes: u64,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let size = self.stream.write(buffer)?;
+        self.bytes += size as u64;
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn read_more(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut chunk = [0u8; 8192];
+    let size = stream.read(&mut chunk)?;
+    if size == 0 {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "stream ended early",
+        ));
+    }
+    Ok(chunk[..size].to_vec())
+}
+
+fn pump_to_eof(stream: &mut TcpStream, writer: &mut dyn Write, initial: &[u8]) -> io::Result<()> {
+    writer.write_all(initial)?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(size) => writer.write_all(&chunk[..size])?,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn pump_length(
+    stream: &mut TcpStream,
+    writer: &mut dyn Write,
+    initial: &[u8],
+    length: usize,
+) -> io::Result<()> {
+    let take = initial.len().min(length);
+    writer.write_all(&initial[..take])?;
+    let mut remaining = length - take;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let size = stream.read(&mut chunk)?;
+        if size == 0 {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "short response body",
+            ));
+        }
+        let take = size.min(remaining);
+        writer.write_all(&chunk[..take])?;
+        remaining -= take;
+    }
+    Ok(())
+}
+
+fn pump_chunked(stream: &mut TcpStream, writer: &mut dyn Write, initial: &[u8]) -> io::Result<()> {
+    let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
+    let mut buffer = initial.to_vec();
+    loop {
+        let line_end = loop {
+            if let Some(offset) = buffer.windows(2).position(|part| part == b"\r\n") {
+                break offset;
+            }
+            buffer.extend_from_slice(&read_more(stream)?);
+        };
+        let line =
+            std::str::from_utf8(&buffer[..line_end]).map_err(|_| invalid("bad chunk size"))?;
+        let size_text = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| invalid("bad chunk size"))?;
+        buffer.drain(..line_end + 2);
+        if size == 0 {
+            return Ok(());
+        }
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| invalid("chunk too large"))?;
+        while buffer.len() < needed {
+            buffer.extend_from_slice(&read_more(stream)?);
+        }
+        writer.write_all(&buffer[..size])?;
+        if &buffer[size..needed] != b"\r\n" {
+            return Err(invalid("bad chunk terminator"));
+        }
+        buffer.drain(..needed);
+    }
+}
+
+fn write_stream_head(
+    writer: &mut dyn Write,
+    status: u16,
+    headers: &[(String, String)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status,
+        gately_http::reason_phrase(status)
+    )
+    .into_bytes();
+    for (name, value) in headers {
+        if name.is_empty() || name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid response header",
+            ));
+        }
+        head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"connection: close\r\n\r\n");
+    writer.write_all(&head)
+}
+
+fn proxy_error_response(
+    error: ProxyError,
+    site: &Site,
+    request: &Request,
+    host: &str,
+    client_ip: &str,
+) -> Response {
     let status = status_for(&error);
     let body = if status == 504 {
         "504 Gateway Timeout"
     } else {
         "502 Bad Gateway"
     };
-    Response::text(status, body)
+    let mut response = Response::text(status, body);
+    apply_response_policy(
+        &mut response.headers,
+        &mut response.body,
+        status,
+        site,
+        &request.headers,
+        host,
+        &request.path,
+        client_ip,
+    );
+    if !site.disable_keep_alives {
+        set_header(&mut response.headers, "connection", "keep-alive".into());
+    }
+    response
+}
+
+struct ProxySnapshot {
+    listener: Listener,
+    settings: Settings,
+    pools: HashMap<String, Arc<UpstreamPool>>,
+    traffic: HashMap<String, Arc<TrafficStats>>,
 }
 
 /// `gately_http::Handler` 的代理实现。
 ///
-/// 所有共享状态在 `handle` 开头短暂加锁克隆，随后释放锁再做 socket I/O；
+/// 所有共享状态在处理开头短暂加锁克隆，随后释放锁再做 socket I/O；
 /// 不持有 `State` 锁阻塞，避免管理 API 与数据面互相拖住。
 pub(crate) struct ProxyHandler {
     state: Arc<Mutex<crate::State>>,
@@ -307,50 +588,90 @@ impl ProxyHandler {
             listener_key: listener_key.into(),
         }
     }
+
+    fn snapshot(&self) -> Option<ProxySnapshot> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let listener = state
+            .cfg
+            .listeners
+            .iter()
+            .find(|item| item.key == self.listener_key)?
+            .clone();
+        Some(ProxySnapshot {
+            listener,
+            settings: state.cfg.settings.clone(),
+            pools: state.pools.clone(),
+            traffic: state.traffic.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn proxy_attempt<'a>(
+        &self,
+        site: &'a Site,
+        location: Option<&'a Location>,
+        pool: &'a UpstreamPool,
+        request: &'a Request,
+        host: &'a str,
+        visitor_addr: &'a str,
+        client: &'a ClientInfo,
+        hop_context: &'a HopContext,
+        dest: AdminDest,
+        connect_timeout: Duration,
+        response_timeout: Duration,
+    ) -> ProxyAttempt<'a> {
+        ProxyAttempt {
+            site,
+            location,
+            request,
+            visitor_host: host,
+            visitor_addr,
+            visitor_port: client.port,
+            https: client.https,
+            hop: Some((dest, hop_context)),
+            pool,
+            connect_timeout,
+            response_timeout,
+        }
+    }
 }
 
 impl HttpHandler for ProxyHandler {
     fn handle(&self, request: &Request) -> Response {
-        let (listener, pools, traffic) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(listener) = state
-                .cfg
-                .listeners
-                .iter()
-                .find(|item| item.key == self.listener_key)
-                .cloned()
-            else {
-                return Response::not_found();
-            };
-            (listener, state.pools.clone(), state.traffic.clone())
-        };
-
-        let host = request.header("host").unwrap_or("");
-        let Some(site) = select_site(&listener, host) else {
+        let Some(snapshot) = self.snapshot() else {
             return Response::not_found();
         };
-        let site_key = format!("{}/{}", self.listener_key, site.key);
-        let Some(pool) = pools.get(&site_key).cloned() else {
-            return proxy_error_response(ProxyError::Dial);
+        let host = request.header("host").unwrap_or("");
+        let Some(site) = select_site(&snapshot.listener, host) else {
+            return Response::not_found();
         };
-        let traffic = traffic.get(&site_key).cloned();
-
+        let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
-        let peer = request.header(REMOTE_ADDR_HEADER).unwrap_or("").to_owned();
+        let key = pool_key(
+            &self.listener_key,
+            &site.key,
+            user_route,
+            location.as_ref().map(|item| item.prefix.as_str()),
+        );
+        let Some(pool) = snapshot.pools.get(&key).cloned() else {
+            return Response::not_found();
+        };
+        let traffic = snapshot.traffic.get(&key).cloned();
+
+        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("").to_owned();
-        let visitor_addr =
-            socket_addr_port(&peer).map_or_else(|| peer.clone(), |addr| addr.ip().to_string());
-        let visitor_port = socket_addr_port(&peer).map_or(0, |addr| addr.port());
+        let client = resolve_client(peer, &request.headers, &snapshot.settings);
+        let visitor_addr = client.addr.to_string();
         let local_port = socket_addr_port(&listen).map_or(0, |addr| addr.port());
         let hop_context = HopContext {
             listener_key: self.listener_key.clone(),
             site: site.key.clone(),
-            peer: peer.clone(),
-            listen: listen.clone(),
+            peer: peer.to_string(),
+            listen,
             local_port,
-            // TODO(后续增量): 可信代理链解析后写入真实访客地址与端口。
-            client: peer,
-            client_ap: String::new(),
+            client: client.client.clone(),
+            client_ap: client.client_ap.clone(),
         };
 
         // 只在进入规划前剥离一次后台 Cookie；plan_proxy 处理的是站点 Cookie，
@@ -363,7 +684,6 @@ impl HttpHandler for ProxyHandler {
             site.forward_admin_cookies,
             |_name, _value| true,
         );
-
         let connect_timeout = if site.timeouts.connect > 0 {
             Duration::from_secs(site.timeouts.connect as u64)
         } else {
@@ -374,49 +694,227 @@ impl HttpHandler for ProxyHandler {
         } else {
             DEFAULT_RESPONSE_TIMEOUT
         };
-
-        let attempt = ProxyAttempt {
+        let attempt = self.proxy_attempt(
             site,
-            location: location.as_ref(),
-            request: &forwarded_request,
-            visitor_host: host,
-            visitor_addr: &visitor_addr,
-            visitor_port,
-            https: false,
-            hop: Some((dest, &hop_context)),
-            pool: &pool,
+            location.as_ref(),
+            &pool,
+            &forwarded_request,
+            host,
+            &visitor_addr,
+            &client,
+            &hop_context,
+            dest,
             connect_timeout,
             response_timeout,
-        };
-        let client_ip = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
-            .map(|addr| addr.ip());
+        );
         let incoming = request.body.len() as u64;
-        let result = attempt.run(client_ip);
-        let (response, outgoing) = match result {
+        let (mut response, outgoing) = match attempt.run(Some(client.addr)) {
             Ok(outcome) => {
-                let outgoing = outcome.response.body.len() as u64;
-                pool.record_bytes(outcome.index, incoming as i64 + outgoing as i64);
+                let upstream_bytes = outcome.response.body.len() as u64;
+                pool.record_bytes(outcome.index, incoming as i64 + upstream_bytes as i64);
+                let mut headers = filtered_response_headers(&outcome.response.headers);
+                let mut body = outcome.response.body;
+                let status = outcome.response.status;
+                apply_response_policy(
+                    &mut headers,
+                    &mut body,
+                    status,
+                    site,
+                    &request.headers,
+                    host,
+                    &request.path,
+                    &visitor_addr,
+                );
+                let outgoing = body.len() as u64;
                 (
                     Response {
-                        status: outcome.response.status,
-                        headers: outcome.response.headers,
-                        body: outcome.response.body,
+                        status,
+                        headers,
+                        body,
                     },
                     outgoing,
                 )
             }
             Err(error) => {
-                let response = proxy_error_response(error);
+                let response =
+                    proxy_error_response(error, site, request, host, &client.addr.to_string());
                 let outgoing = response.body.len() as u64;
                 (response, outgoing)
             }
         };
+        if !site.disable_keep_alives {
+            set_header(&mut response.headers, "connection", "keep-alive".into());
+        }
         if let Some(traffic) = traffic {
             traffic.begin();
             traffic.record_bytes(incoming, outgoing);
             traffic.end();
         }
         response
+    }
+
+    fn handle_stream(&self, request: &Request, stream: &mut TcpStream) -> Option<io::Result<()>> {
+        if !request
+            .header("accept")
+            .is_some_and(|value| value.contains("text/event-stream"))
+        {
+            return None;
+        }
+        let snapshot = self.snapshot()?;
+        let host = request.header("host").unwrap_or("");
+        let site = select_site(&snapshot.listener, host)?;
+        let user_route = match_user_route(site, &request.headers);
+        let location = match_location(site, &request.path).cloned();
+        let key = pool_key(
+            &self.listener_key,
+            &site.key,
+            user_route,
+            location.as_ref().map(|item| item.prefix.as_str()),
+        );
+        let pool = snapshot.pools.get(&key).cloned()?;
+        let traffic = snapshot.traffic.get(&key).cloned();
+        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("");
+        let client = resolve_client(peer, &request.headers, &snapshot.settings);
+        let visitor_addr = client.addr.to_string();
+        let hop_context = HopContext {
+            listener_key: self.listener_key.clone(),
+            site: site.key.clone(),
+            peer: peer.to_string(),
+            listen: listen.to_owned(),
+            local_port: socket_addr_port(listen).map_or(0, |addr| addr.port()),
+            client: client.client.clone(),
+            client_ap: client.client_ap.clone(),
+        };
+        let mut forwarded_request = request.clone();
+        let cookie_upstream = pool.spec(0).map_or("", |spec| spec.url.as_str()).to_owned();
+        let dest = strip_admin_cookies(
+            &mut forwarded_request.headers,
+            &cookie_upstream,
+            site.forward_admin_cookies,
+            |_name, _value| true,
+        );
+        let connect_timeout = if site.timeouts.connect > 0 {
+            Duration::from_secs(site.timeouts.connect as u64)
+        } else {
+            DEFAULT_CONNECT_TIMEOUT
+        };
+        let response_timeout = if site.timeouts.response_header > 0 {
+            Duration::from_secs(site.timeouts.response_header as u64)
+        } else {
+            DEFAULT_RESPONSE_TIMEOUT
+        };
+        let attempt = self.proxy_attempt(
+            site,
+            location.as_ref(),
+            &pool,
+            &forwarded_request,
+            host,
+            &visitor_addr,
+            &client,
+            &hop_context,
+            dest,
+            connect_timeout,
+            response_timeout,
+        );
+        let incoming = request.body.len() as u64;
+        let mut attempt = match attempt.connect(Some(client.addr)) {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                let response =
+                    proxy_error_response(error, site, request, host, &client.addr.to_string());
+                let encoded = gately_http::encode_response(&response, &request.method);
+                return Some(stream.write_all(&encoded));
+            }
+        };
+        let result = (|| -> io::Result<u64> {
+            let (raw, head_end) = read_response_head(&mut attempt.stream)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let head = gately_http::parse_response_head(&raw[..head_end + 4])?;
+            let chunked = head.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    && value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+            });
+            let content_length = head.headers.iter().find_map(|(name, value)| {
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            let mut headers = filtered_response_headers(&head.headers);
+            apply_header_lines(
+                &mut headers,
+                &site.response_headers,
+                site,
+                host,
+                &request.path,
+                &visitor_addr,
+            );
+            let remaining = raw[head_end + 4..].to_vec();
+            if !is_event_stream(&head.headers) && !chunked {
+                let mut body = remaining.to_vec();
+                let mut rest = [0u8; 8192];
+                loop {
+                    let size = attempt.stream.read(&mut rest)?;
+                    if size == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&rest[..size]);
+                }
+                let mut headers = headers.clone();
+                apply_response_policy(
+                    &mut headers,
+                    &mut body,
+                    head.status,
+                    site,
+                    &request.headers,
+                    host,
+                    &request.path,
+                    &visitor_addr,
+                );
+                let response = Response {
+                    status: head.status,
+                    headers,
+                    body,
+                };
+                let encoded = gately_http::encode_response(&response, &request.method);
+                stream.write_all(&encoded)?;
+                return Ok(response.body.len() as u64);
+            }
+            let mut writer = CountingWriter {
+                stream: stream.try_clone()?,
+                bytes: 0,
+            };
+            write_stream_head(&mut writer, head.status, &headers)?;
+            attempt.stream.set_read_timeout(None)?;
+            if chunked {
+                pump_chunked(&mut attempt.stream, &mut writer, &remaining)?;
+            } else if let Some(length) = content_length {
+                pump_length(&mut attempt.stream, &mut writer, &remaining, length)?;
+            } else {
+                pump_to_eof(&mut attempt.stream, &mut writer, &remaining)?;
+            }
+            writer.flush()?;
+            let _ = attempt.stream.shutdown(Shutdown::Write);
+            Ok(writer.bytes)
+        })();
+        match result {
+            Ok(outgoing) => {
+                pool.record_bytes(attempt.index, incoming as i64 + outgoing as i64);
+                if let Some(traffic) = traffic {
+                    traffic.begin();
+                    traffic.record_bytes(incoming, outgoing);
+                    traffic.end();
+                }
+            }
+            Err(error) => {
+                pool.record_bytes(attempt.index, incoming as i64);
+                return Some(Err(error));
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -445,10 +943,25 @@ fn resolve_listener_addr(listener: &Listener) -> io::Result<SocketAddr> {
 
 /// 一个明文 Web 监听器的运行句柄；`stop` 取消接受循环并释放端口登记。
 pub struct ListenerRunner {
+    listener: Listener,
     server: Option<Arc<gately_http::Server>>,
     runtime: Arc<Runtime>,
     thread: Option<JoinHandle<io::Result<()>>>,
     guard: Option<AdminListenGuard>,
+}
+
+/// Go `sameSocket`：这些字段全相同时可以只替换站点表，不必重新绑定监听端口。
+pub fn same_socket(left: &Listener, right: &Listener) -> bool {
+    left.network == right.network
+        && left.listen_ip == right.listen_ip
+        && left.port == right.port
+        && left.tls == right.tls
+        && left.plain_http == right.plain_http
+        && left.http_port == right.http_port
+        && left.http_port_mode == right.http_port_mode
+        && left.min_tls == right.min_tls
+        && left.http3 == right.http3
+        && left.accept_proxy_protocol == right.accept_proxy_protocol
 }
 
 impl ListenerRunner {
@@ -466,11 +979,16 @@ impl ListenerRunner {
         let run_runtime = Arc::clone(&runtime);
         let thread = thread::spawn(move || run_server.run(&run_runtime));
         Ok(Some(Self {
+            listener: listener.clone(),
             server: Some(server),
             runtime,
             thread: Some(thread),
             guard: Some(guard),
         }))
+    }
+
+    pub fn same_socket(&self, listener: &Listener) -> bool {
+        same_socket(&self.listener, listener)
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -727,20 +1245,42 @@ mod tests {
     }
 
     #[test]
-    fn rejects_chunked_upstream_response() {
-        let (addr, upstream) =
-            fake_upstream(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    fn decodes_chunked_upstream_response() {
+        let (addr, upstream) = fake_upstream(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        );
         let (_site, plan, request) = plan_for(addr, "/x", "", b"");
-        let error = forward(
+        let response = forward(
             &plan,
             &request.method,
             &request.body,
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
-        .expect_err("chunked 应被拒绝");
-        assert_eq!(error, ProxyError::Protocol);
+        .unwrap();
         upstream.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"hello world");
+        assert!(!response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")));
+    }
+
+    #[test]
+    fn same_socket_compares_only_binding_fields() {
+        let listener = Listener {
+            key: "l1".into(),
+            enable: true,
+            port: 8080,
+            listen_ip: "127.0.0.1".into(),
+            ..Listener::default()
+        };
+        let mut changed = listener.clone();
+        changed.sites = vec![site("http://127.0.0.1:9")];
+        assert!(same_socket(&listener, &changed));
+        changed.port = 8081;
+        assert!(!same_socket(&listener, &changed));
     }
 
     #[test]

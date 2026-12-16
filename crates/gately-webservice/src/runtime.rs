@@ -1,11 +1,11 @@
 //! Web 服务运行时的纯函数部分：域名/路径匹配、后端选择与健康检查状态机、
 //! 访问控制决策、流量统计、nginx 配置解析。真实监听、TLS 终止与字节转发不在此实现。
 
-use crate::config::{Listener, Location, PathRule, Site};
-use gately_iplist::{self as iplist, KnockGate, Registry};
+use crate::config::{Listener, Location, PathRule, Settings, Site};
+use gately_iplist::{self as iplist, KnockGate, Prefix, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -236,6 +236,17 @@ impl UpstreamPool {
         self.scope = scope.to_owned();
         self.match_ = match_.to_owned();
         self
+    }
+
+    /// 判断现有池是否仍可由新配置复用，避免热更新丢失健康与统计状态。
+    pub fn matches(&self, targets: &[String], policy: &str) -> bool {
+        self.policy == policy
+            && self.specs.len() == targets.len()
+            && self
+                .specs
+                .iter()
+                .zip(targets.iter())
+                .all(|(spec, target)| spec.url == *target)
     }
 
     pub fn len(&self) -> usize {
@@ -789,6 +800,554 @@ fn find_keyword(text: &str, keyword: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn unmap_addr(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(value) => value
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(value)),
+        _ => addr,
+    }
+}
+
+/// 解析真实 IP 头中的一项：兼容裸 IP、带端口和方括号 IPv6，去除 IPv4-mapped 前缀。
+pub fn parse_header_addr(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return Some(unmap_addr(address.ip()));
+    }
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(value);
+    bare.parse::<IpAddr>().ok().map(unmap_addr)
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 5 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = value.parse().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn format_addr_port(addr: IpAddr, port: u16) -> String {
+    match addr {
+        IpAddr::V6(value) => format!("[{value}]:{port}"),
+        _ => format!("{addr}:{port}"),
+    }
+}
+
+fn is_local_addr(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(value) => value.is_loopback() || value.is_private() || value.is_link_local(),
+        IpAddr::V6(value) => {
+            value.is_loopback() || value.is_unique_local() || value.is_unicast_link_local()
+        }
+    }
+}
+
+fn real_ip_policy(settings: &Settings) -> Option<(Vec<Prefix>, Vec<String>, Option<String>)> {
+    if settings.real_ip_from.iter().any(|item| {
+        let item = item.trim();
+        item == "0.0.0.0/0" || item == "::/0"
+    }) {
+        return None;
+    }
+    let prefixes = iplist::parse_prefixes(&settings.real_ip_from).ok()?;
+    if prefixes.is_empty() {
+        return None;
+    }
+    let headers = if settings.real_ip_headers.is_empty() {
+        vec!["X-Forwarded-For".to_owned()]
+    } else {
+        settings.real_ip_headers.clone()
+    };
+    let port = settings.real_port_header.trim();
+    let port = (!port.is_empty()).then(|| port.to_owned());
+    Some((prefixes, headers, port))
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+fn last_header_item(headers: &[(String, String)], name: &str) -> Option<u16> {
+    let values = header_values(headers, name);
+    let value = values.last()?;
+    value.split(',').next_back().and_then(parse_port)
+}
+
+fn forwarded_https(headers: &[(String, String)], allow_header: bool) -> bool {
+    if !allow_header {
+        return false;
+    }
+    header_values(headers, "x-forwarded-proto")
+        .first()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+}
+
+/// 可信代理解析后的访客身份；`client_ap` 与 Go 的 `proxyAttempt.clientAP` 对齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub addr: IpAddr,
+    pub port: u16,
+    pub client: String,
+    pub client_ap: String,
+    pub trusted: bool,
+    pub https: bool,
+}
+
+/// 与 Go `realIPSource.apply` 对齐：只有原始对端可信时才采信真实 IP / 端口头。
+pub fn resolve_client(
+    peer: SocketAddr,
+    headers: &[(String, String)],
+    settings: &Settings,
+) -> ClientInfo {
+    let peer_ip = unmap_addr(peer.ip());
+    let Some((prefixes, names, port_header)) = real_ip_policy(settings) else {
+        return ClientInfo {
+            addr: peer_ip,
+            port: peer.port(),
+            client: peer.to_string(),
+            client_ap: peer.to_string(),
+            trusted: false,
+            https: forwarded_https(headers, is_local_addr(peer_ip)),
+        };
+    };
+    let trusted = prefixes.iter().any(|prefix| prefix.contains(peer_ip));
+    let https = forwarded_https(headers, trusted || is_local_addr(peer_ip));
+    let mut info = ClientInfo {
+        addr: peer_ip,
+        port: peer.port(),
+        client: peer.to_string(),
+        client_ap: peer.to_string(),
+        trusted,
+        https,
+    };
+    if !trusted {
+        return info;
+    }
+    let mut resolved = None;
+    for name in &names {
+        let values = header_values(headers, name);
+        if values.is_empty() {
+            continue;
+        }
+        let items: Vec<&str> = values
+            .iter()
+            .flat_map(|value| value.split(',').map(str::trim))
+            .collect();
+        let mut candidate = None;
+        let mut valid = true;
+        for item in items.iter().rev() {
+            let Some(addr) = parse_header_addr(item) else {
+                valid = false;
+                break;
+            };
+            if !prefixes.iter().any(|prefix| prefix.contains(addr)) {
+                resolved = Some(addr);
+                break;
+            }
+            candidate = Some(addr);
+        }
+        if resolved.is_some() {
+            break;
+        }
+        if valid {
+            resolved = candidate;
+        }
+    }
+    if let Some(addr) = resolved {
+        info.addr = addr;
+        info.port = port_header
+            .as_deref()
+            .and_then(|name| last_header_item(headers, name))
+            .unwrap_or(0);
+        info.client = format_addr_port(addr, info.port);
+        info.client_ap = info.client.clone();
+    } else {
+        info.client = format_addr_port(peer_ip, peer.port());
+        info.client_ap = info.client.clone();
+    }
+    info
+}
+
+fn route_user_key(name: &str) -> String {
+    if name.contains(':') {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn identity_field(value: &str, field: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('{') {
+        if let Ok(json) = serde_json::from_str::<Value>(value) {
+            return json
+                .get(field)
+                .or_else(|| json.get("user"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+    }
+    Some(value.to_owned())
+}
+
+/// 从身份请求头推断访客身份名；Rust 数据面不经过管理端认证中间件，因此以站点配置的头为身份来源。
+pub fn visitor_names(site: &Site, headers: &[(String, String)]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push = |value: Option<String>| {
+        if let Some(value) = value {
+            for part in value.split(',') {
+                let name = part.trim();
+                if !name.is_empty() && !names.iter().any(|item| item == name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    };
+    let user_header = site.user_header.trim();
+    if !user_header.is_empty() {
+        for value in header_values(headers, user_header) {
+            push(identity_field(value, "user"));
+        }
+    }
+    for identity in &site.identity_headers {
+        let field = identity.field.trim();
+        if matches!(
+            field.to_ascii_lowercase().as_str(),
+            "user" | "username" | "remote-user" | "name"
+        ) {
+            for value in header_values(headers, identity.header.trim()) {
+                push(identity_field(value, field));
+            }
+        }
+    }
+    names
+}
+
+/// 返回命中的按用户分流规则序号；第三方身份忽略大小写，站点用户名保持原样。
+pub fn match_user_route(site: &Site, headers: &[(String, String)]) -> Option<usize> {
+    let names = visitor_names(site, headers);
+    if names.is_empty() {
+        return None;
+    }
+    site.user_routes.iter().position(|route| {
+        route.users.iter().any(|user| {
+            let key = route_user_key(user);
+            names.iter().any(|name| route_user_key(name) == key)
+        })
+    })
+}
+
+/// 站点 / 用户 / 分路径后端池的稳定键；空 location 不参与键。
+pub fn pool_key(
+    listener_key: &str,
+    site_key: &str,
+    user_route: Option<usize>,
+    location: Option<&str>,
+) -> String {
+    let user = user_route.map_or(String::new(), |index| format!("u{index}/"));
+    let location = location
+        .filter(|value| !value.is_empty())
+        .map_or(String::new(), |value| format!("l{value}"));
+    format!("{listener_key}/{site_key}/{user}{location}")
+}
+
+fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
+    headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+    headers.push((name.to_owned(), value));
+}
+
+fn utc_stamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = year + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        day_seconds / 3600,
+        day_seconds / 60 % 60,
+        day_seconds % 60
+    )
+}
+
+fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+fn wildcard_capture(site: &Site, host: &str) -> Option<String> {
+    let host = normalize_host(host);
+    if site.domains.is_empty() {
+        return Some(host);
+    }
+    site.domains
+        .iter()
+        .filter(|domain| domain.contains('*'))
+        .find_map(|domain| {
+            let (capture, matched) =
+                gately_hostname::capture_pattern(&domain.trim().to_ascii_lowercase(), &host);
+            matched.then_some(capture)
+        })
+}
+
+fn expand_template(
+    site: &Site,
+    template: &str,
+    host: &str,
+    path: &str,
+    client_ip: &str,
+) -> Result<String, ()> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let name = &after[..end];
+        let value = match name {
+            "host" => host.to_owned(),
+            "path" => path.to_owned(),
+            "ClientIP" => client_ip.to_owned(),
+            "time" => utc_stamp(),
+            "1" => match wildcard_capture(site, host) {
+                Some(value) => value,
+                None => format!("{{{name}}}"),
+            },
+            _ => return Err(()),
+        };
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// 应用 `"Header: value"` 列表；变量无法确定或值为空时删除同名头。
+pub fn apply_header_lines(
+    headers: &mut Vec<(String, String)>,
+    lines: &[String],
+    site: &Site,
+    host: &str,
+    path: &str,
+    client_ip: &str,
+) {
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || name.contains(['\r', '\n']) {
+            continue;
+        }
+        if value.is_empty() {
+            headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+            continue;
+        }
+        match expand_template(site, value, host, path, client_ip) {
+            Ok(value) => set_header(headers, name, value),
+            Err(()) => headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name)),
+        }
+    }
+}
+
+/// 解析错误页状态码列表：`404`、`500-599`、`4xx`、`5xx`，最多 50 项。
+pub fn parse_error_codes(codes: &str) -> HashSet<u16> {
+    let mut out = HashSet::new();
+    for token in codes
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|token| !token.is_empty())
+        .take(50)
+    {
+        let token = token.trim();
+        if token.eq_ignore_ascii_case("4xx") {
+            out.extend(400..500);
+            continue;
+        }
+        if token.eq_ignore_ascii_case("5xx") {
+            out.extend(500..600);
+            continue;
+        }
+        if let Some((start, end)) = token.split_once('-') {
+            let Ok(start) = start.trim().parse::<u16>() else {
+                continue;
+            };
+            let Ok(end) = end.trim().parse::<u16>() else {
+                continue;
+            };
+            if start <= end {
+                out.extend(start..=end);
+            }
+            continue;
+        }
+        if let Ok(code) = token.parse::<u16>() {
+            out.insert(code);
+        }
+    }
+    out
+}
+
+/// Go `webpage.WantsHTML`：浏览器打开页面时才替换后端错误响应。
+pub fn wants_html(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("accept") && value.contains("text/html"))
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+fn error_detail(status: u16) -> &'static str {
+    match status {
+        400 => "服务器无法处理这个请求，请检查地址是否正确。",
+        401 => "访问这个页面需要先登录。",
+        403 => "你没有访问这个页面的权限。",
+        404 => "你访问的页面不存在，可能已被移动或删除，请检查地址是否正确。",
+        502..=504 => "上游服务暂时不可用，请稍后重试。",
+        _ => "服务器处理请求时出错，请稍后重试。",
+    }
+}
+
+/// 渲染错误页：自定义页面按 Go `RenderCustom` 的占位符替换，否则输出默认 HTML。
+pub fn render_error_page(site: &Site, status: u16, host: &str, path: &str) -> Vec<u8> {
+    let title = match status {
+        403 => "禁止访问",
+        404 => "页面不存在",
+        502..=504 => "服务不可用",
+        _ => "请求出错",
+    };
+    if site.error_page.style.eq_ignore_ascii_case("custom") && !site.error_page.page.is_empty() {
+        let replacements = [
+            ("{code}", status.to_string()),
+            ("{status}", status_text(status).to_owned()),
+            ("{title}", html_escape(title)),
+            ("{detail}", html_escape(error_detail(status))),
+            ("{host}", html_escape(host)),
+            ("{path}", html_escape(path)),
+            ("{time}", utc_stamp()),
+        ];
+        let mut page = site.error_page.page.clone();
+        for (key, value) in replacements {
+            page = page.replace(key, &value);
+        }
+        return page.into_bytes();
+    }
+    format!(
+        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\"><title>{status} {status_text}</title></head>\
+<body><h1>{status} {status_text}</h1><p>{detail}</p><p>{host}{path}</p></body></html>",
+        status_text = status_text(status),
+        detail = html_escape(error_detail(status)),
+        host = html_escape(host),
+        path = html_escape(path),
+    )
+    .into_bytes()
+}
+
+/// 响应后处理：先应用站点响应头变量，再按错误页配置替换浏览器页面请求。
+#[allow(clippy::too_many_arguments)]
+pub fn apply_response_policy(
+    headers: &mut Vec<(String, String)>,
+    body: &mut Vec<u8>,
+    status: u16,
+    site: &Site,
+    request_headers: &[(String, String)],
+    host: &str,
+    path: &str,
+    client_ip: &str,
+) {
+    apply_header_lines(headers, &site.response_headers, site, host, path, client_ip);
+    if !site.error_page.intercept
+        || !parse_error_codes(&site.error_page.codes).contains(&status)
+        || !wants_html(request_headers)
+    {
+        return;
+    }
+    headers.retain(|(name, _)| {
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-encoding"
+                | "content-range"
+                | "content-disposition"
+                | "content-language"
+                | "content-location"
+                | "etag"
+                | "last-modified"
+                | "accept-ranges"
+                | "expires"
+                | "trailer"
+                | "transfer-encoding"
+                | "content-length"
+        )
+    });
+    *body = render_error_page(site, status, host, path);
+    set_header(headers, "content-type", "text/html; charset=utf-8".into());
+    set_header(headers, "cache-control", "no-store".into());
+    set_header(headers, "x-content-type-options", "nosniff".into());
+    set_header(
+        headers,
+        "content-security-policy",
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'".into(),
+    );
+    set_header(headers, "content-length", body.len().to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1614,114 @@ server {
         assert_eq!(listeners[0].sites[0].targets, vec!["http://127.0.0.1:8080"]);
         assert_eq!(listeners[1].sites[0].type_, crate::config::TYPE_REDIRECT);
         assert_eq!(listeners[1].sites[0].redirect_code, 301);
+    }
+
+    fn header(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
+    }
+
+    #[test]
+    fn resolves_trusted_proxy_chain_and_port() {
+        let settings = Settings {
+            real_ip_from: vec!["10.0.0.0/8".into()],
+            real_ip_headers: vec!["X-Forwarded-For".into()],
+            real_port_header: "X-Real-Port".into(),
+            ..Settings::default()
+        };
+        let headers = vec![
+            header("X-Forwarded-For", "203.0.113.9, 10.0.0.2, 10.0.0.3"),
+            header("X-Real-Port", "60000, 50000"),
+            header("X-Forwarded-Proto", "https"),
+        ];
+        let peer: SocketAddr = "10.0.0.3:1234".parse().unwrap();
+        let info = resolve_client(peer, &headers, &settings);
+        assert_eq!(info.addr.to_string(), "203.0.113.9");
+        assert_eq!(info.port, 50000);
+        assert_eq!(info.client, "203.0.113.9:50000");
+        assert_eq!(info.client_ap, info.client);
+        assert!(info.trusted);
+        assert!(info.https);
+    }
+
+    #[test]
+    fn untrusted_peer_ignores_real_ip_headers() {
+        let settings = Settings {
+            real_ip_from: vec!["10.0.0.0/8".into()],
+            real_ip_headers: vec!["X-Forwarded-For".into()],
+            ..Settings::default()
+        };
+        let headers = vec![header("X-Forwarded-For", "203.0.113.9")];
+        let peer: SocketAddr = "203.0.113.1:1234".parse().unwrap();
+        let info = resolve_client(peer, &headers, &settings);
+        assert_eq!(info.client, "203.0.113.1:1234");
+        assert!(!info.trusted);
+    }
+
+    #[test]
+    fn matches_user_route_with_case_sensitive_site_user() {
+        let site = Site {
+            user_routes: vec![crate::config::UserRoute {
+                users: vec!["alice".into(), "oidc:Bob".into()],
+                targets: vec!["http://127.0.0.1:1".into()],
+            }],
+            user_header: "Remote-User".into(),
+            ..Site::default()
+        };
+        assert_eq!(
+            match_user_route(
+                &site,
+                &[header("remote-user", "alice"), header("X-Ignore", "x")]
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            match_user_route(&site, &[header("remote-user", "OIDC:bob")]),
+            Some(0)
+        );
+        assert_eq!(
+            match_user_route(&site, &[header("remote-user", "ALICE")]),
+            None
+        );
+    }
+
+    #[test]
+    fn response_policy_expands_vars_and_replaces_error_page() {
+        let mut site = Site {
+            response_headers: vec!["X-Tenant: {host}".into(), "X-Missing: {unknown}".into()],
+            ..Site::default()
+        };
+        site.error_page.intercept = true;
+        site.error_page.codes = "500-599".into();
+        let request_headers = vec![header("Accept", "text/html,application/xhtml+xml")];
+        let mut headers = vec![header("Content-Encoding", "gzip")];
+        let mut body = b"upstream error".to_vec();
+        apply_response_policy(
+            &mut headers,
+            &mut body,
+            502,
+            &site,
+            &request_headers,
+            "app.example.test",
+            "/x",
+            "203.0.113.9",
+        );
+        assert!(headers
+            .iter()
+            .any(|(name, value)| name == "X-Tenant" && value == "app.example.test"));
+        assert!(!headers.iter().any(|(name, _)| name == "X-Missing"));
+        assert!(!headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding")));
+        assert!(String::from_utf8_lossy(&body).contains("502 Bad Gateway"));
+    }
+
+    #[test]
+    fn error_codes_parse_ranges_and_wildcards() {
+        let codes = parse_error_codes("404, 500-502, 4xx");
+        assert!(codes.contains(&404));
+        assert!(codes.contains(&500));
+        assert!(codes.contains(&502));
+        assert!(codes.contains(&499));
+        assert!(!codes.contains(&503));
     }
 }

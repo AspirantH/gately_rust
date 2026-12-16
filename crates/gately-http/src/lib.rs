@@ -325,7 +325,7 @@ fn base64_standard(bytes: &[u8]) -> String {
     out
 }
 
-fn reason_phrase(status: u16) -> &'static str {
+pub fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
@@ -353,11 +353,40 @@ pub struct ParsedResponse {
     pub body: Vec<u8>,
 }
 
-/// 解析上游 HTTP/1.x 响应。
-///
-/// 当前只覆盖明文反向代理需要的最小边界：`content-length` 正文与无长度时读到 EOF 的正文。
-/// `transfer-encoding: chunked` 返回 `InvalidData`；SSE / WebSocket 101 / h2c 等流式响应
-/// 留给后续增量处理。
+/// 解码 HTTP/1.1 chunked 正文；返回的 body 只包含数据块，不含长度行与尾部拖车。
+fn decode_chunked(input: &[u8]) -> io::Result<Vec<u8>> {
+    let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
+    let mut position = 0usize;
+    let mut body = Vec::new();
+    loop {
+        let end = input[position..]
+            .windows(2)
+            .position(|part| part == b"\r\n")
+            .map(|offset| position + offset)
+            .ok_or_else(|| invalid("incomplete chunk size"))?;
+        let line = std::str::from_utf8(&input[position..end])
+            .map_err(|_| invalid("invalid chunk size"))?;
+        let size_text = line.split(';').next().unwrap_or_default().trim();
+        let size =
+            usize::from_str_radix(size_text, 16).map_err(|_| invalid("invalid chunk size"))?;
+        position = end + 2;
+        if size == 0 {
+            return Ok(body);
+        }
+        let end = position
+            .checked_add(size)
+            .and_then(|value| value.checked_add(2))
+            .filter(|value| *value <= input.len())
+            .ok_or_else(|| invalid("incomplete chunk"))?;
+        body.extend_from_slice(&input[position..position + size]);
+        if &input[position + size..end] != b"\r\n" {
+            return Err(invalid("invalid chunk terminator"));
+        }
+        position = end;
+    }
+}
+
+/// 解析上游 HTTP/1.x 响应，支持 `content-length`、chunked 与读到 EOF 三种正文边界。
 pub fn parse_response(raw: &[u8]) -> io::Result<ParsedResponse> {
     let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
     let split = raw
@@ -391,29 +420,69 @@ pub fn parse_response(raw: &[u8]) -> io::Result<ParsedResponse> {
         headers.push((name.to_owned(), value.to_owned()));
     }
 
-    if header_value(&headers, "transfer-encoding").is_some_and(|value| {
+    let chunked = header_value(&headers, "transfer-encoding").is_some_and(|value| {
         value
             .split(',')
             .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-    }) {
-        return Err(invalid("chunked response is not supported"));
-    }
-
+    });
     let body_start = split + 4;
-    let body = match header_value(&headers, "content-length") {
-        Some(value) => {
-            let length = value
-                .parse::<usize>()
-                .map_err(|_| invalid("invalid content-length"))?;
-            let end = body_start.saturating_add(length).min(raw.len());
-            raw[body_start..end].to_vec()
+    let body = if chunked {
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("transfer-encoding"));
+        decode_chunked(&raw[body_start..])?
+    } else {
+        match header_value(&headers, "content-length") {
+            Some(value) => {
+                let length = value
+                    .parse::<usize>()
+                    .map_err(|_| invalid("invalid content-length"))?;
+                let end = body_start.saturating_add(length).min(raw.len());
+                raw[body_start..end].to_vec()
+            }
+            None => raw[body_start..].to_vec(),
         }
-        None => raw[body_start..].to_vec(),
     };
     Ok(ParsedResponse {
         status,
         headers,
         body,
+    })
+}
+
+/// 只解析响应头，不触碰正文；供流式转发先决定如何处理正文边界。
+pub fn parse_response_head(raw: &[u8]) -> io::Result<ParsedResponse> {
+    let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
+    let split = raw
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .ok_or_else(|| invalid("incomplete response headers"))?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| invalid("invalid response head"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| invalid("missing status line"))?;
+    let mut parts = status_line.splitn(3, ' ');
+    if !parts.next().unwrap_or_default().starts_with("HTTP/1.") {
+        return Err(invalid("unsupported response version"));
+    }
+    let status = parts
+        .next()
+        .ok_or_else(|| invalid("missing response status"))?
+        .parse::<u16>()
+        .map_err(|_| invalid("invalid response status"))?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| invalid("invalid header line"))?;
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err(invalid("empty header name"));
+        }
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(ParsedResponse {
+        status,
+        headers,
+        body: Vec::new(),
     })
 }
 
@@ -448,6 +517,11 @@ pub trait Handler: Send + Sync {
 
     /// WebSocket 升级请求可返回模块接管的长连接；默认回退到一次性响应。
     fn websocket(&self, _request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
+        None
+    }
+
+    /// 流式响应（SSE / chunked）可由处理器直接接管连接；返回 `None` 时走一次性响应路径。
+    fn handle_stream(&self, _request: &Request, _stream: &mut TcpStream) -> Option<io::Result<()>> {
         None
     }
 }
@@ -576,99 +650,125 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
     let mut input = Vec::new();
     let mut chunk = [0u8; 8192];
 
-    let request = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(()),
-            Ok(size) => {
-                input.extend_from_slice(&chunk[..size]);
-                if input.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES {
-                    break Err(ParseError::PayloadTooLarge);
+    loop {
+        let request = loop {
+            match parse_request(&input) {
+                Ok(Some(request)) => break Ok(request),
+                Ok(None) => {}
+                Err(err) => break Err(err),
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(size) => {
+                    input.extend_from_slice(&chunk[..size]);
+                    if input.len() > MAX_HEADER_BYTES + MAX_BODY_BYTES {
+                        break Err(ParseError::PayloadTooLarge);
+                    }
                 }
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+                {
+                    break Err(ParseError::BadRequest);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             }
-            Err(err)
-                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
-            {
-                break Err(ParseError::BadRequest);
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-        match parse_request(&input) {
-            Ok(Some(request)) => break Ok(request),
-            Ok(None) => continue,
-            Err(err) => break Err(err),
-        }
-    };
+        };
 
-    let mut request = match request {
-        Ok(request) => request,
-        Err(ParseError::BadRequest) => {
-            let encoded = encode_response(&Response::text(400, "400 Bad Request"), "GET");
-            stream.write_all(&encoded)?;
-            return stream.flush();
+        let consumed = request_consumed_bytes(&input);
+        let mut request = match request {
+            Ok(request) => request,
+            Err(ParseError::BadRequest) => {
+                let encoded = encode_response(&Response::text(400, "400 Bad Request"), "GET");
+                stream.write_all(&encoded)?;
+                return stream.flush();
+            }
+            Err(ParseError::PayloadTooLarge) => {
+                let encoded = encode_response(&Response::text(413, "413 Payload Too Large"), "GET");
+                stream.write_all(&encoded)?;
+                return stream.flush();
+            }
+        };
+        request.headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case(REMOTE_ADDR_HEADER)
+                && !name.eq_ignore_ascii_case(LOCAL_ADDR_HEADER)
+        });
+        if let Ok(address) = stream.peer_addr() {
+            request
+                .headers
+                .push((REMOTE_ADDR_HEADER.to_owned(), address.to_string()));
         }
-        Err(ParseError::PayloadTooLarge) => {
-            let encoded = encode_response(&Response::text(413, "413 Payload Too Large"), "GET");
-            stream.write_all(&encoded)?;
-            return stream.flush();
+        if let Ok(address) = stream.local_addr() {
+            request
+                .headers
+                .push((LOCAL_ADDR_HEADER.to_owned(), address.to_string()));
         }
-    };
-    request.headers.retain(|(name, _)| {
-        !name.eq_ignore_ascii_case(REMOTE_ADDR_HEADER)
-            && !name.eq_ignore_ascii_case(LOCAL_ADDR_HEADER)
-    });
-    if let Ok(address) = stream.peer_addr() {
-        request
+        let method = request.method.clone();
+        let websocket_key = if is_websocket_upgrade(&request) {
+            request.header("sec-websocket-key").map(str::to_owned)
+        } else {
+            None
+        };
+        if let (Some(key), Some(connection)) = (websocket_key.clone(), handler.websocket(&request))
+        {
+            let pending = input.get(consumed..).unwrap_or_default().to_vec();
+            let writer = stream.try_clone()?;
+            stream.write_all(&websocket_handshake(&key))?;
+            stream.flush()?;
+            let sink = Arc::new(SocketSink::new(writer));
+            let trait_sink: Arc<dyn WebSocketSink> = sink.clone();
+            let initial = connection.start(trait_sink);
+            let closed = write_frames(&sink, initial)?;
+            if !closed {
+                stream.set_read_timeout(Some(WS_READ_TIMEOUT))?;
+                serve_websocket(stream, sink, connection, pending)?;
+            }
+            return Ok(());
+        }
+        if websocket_key.is_none() {
+            if let Some(result) = handler.handle_stream(&request, &mut stream) {
+                result?;
+                return Ok(());
+            }
+        }
+
+        let response = handler.handle(&request);
+        let upgrade = response
             .headers
-            .push((REMOTE_ADDR_HEADER.to_owned(), address.to_string()));
-    }
-    if let Ok(address) = stream.local_addr() {
-        request
-            .headers
-            .push((LOCAL_ADDR_HEADER.to_owned(), address.to_string()));
-    }
-    let method = request.method.clone();
-    let websocket_key = if is_websocket_upgrade(&request) {
-        request.header("sec-websocket-key").map(str::to_owned)
-    } else {
-        None
-    };
-    if let (Some(key), Some(connection)) = (websocket_key.clone(), handler.websocket(&request)) {
-        let pending = input
-            .get(request_consumed_bytes(&input)..)
-            .unwrap_or_default()
-            .to_vec();
-        let writer = stream.try_clone()?;
-        stream.write_all(&websocket_handshake(&key))?;
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case(WEBSOCKET_HEADER) && value == "confirm");
+        let encoded = if upgrade {
+            match websocket_key {
+                Some(key) => encode_websocket_upgrade(&response.body, &key),
+                None => encode_response(&Response::text(400, "400 Bad Request"), &method),
+            }
+        } else {
+            encode_response(&response, &method)
+        };
+        stream.write_all(&encoded)?;
         stream.flush()?;
-        let sink = Arc::new(SocketSink::new(writer));
-        let trait_sink: Arc<dyn WebSocketSink> = sink.clone();
-        let initial = connection.start(trait_sink);
-        let closed = write_frames(&sink, initial)?;
-        if !closed {
-            stream.set_read_timeout(Some(WS_READ_TIMEOUT))?;
-            serve_websocket(stream, sink, connection, pending)?;
+        let keep_alive = request.version.starts_with("HTTP/1.1")
+            && !request.header("connection").is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("close"))
+            })
+            && response.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("connection")
+                    && value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("keep-alive"))
+            });
+        if !keep_alive {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            return Ok(());
         }
-        return Ok(());
+        if consumed >= input.len() {
+            input.clear();
+        } else {
+            input.drain(..consumed);
+        }
     }
-
-    let response = handler.handle(&request);
-    let upgrade = response
-        .headers
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case(WEBSOCKET_HEADER) && value == "confirm");
-    let encoded = if upgrade {
-        match websocket_key {
-            Some(key) => encode_websocket_upgrade(&response.body, &key),
-            None => encode_response(&Response::text(400, "400 Bad Request"), &method),
-        }
-    } else {
-        encode_response(&response, &method)
-    };
-    stream.write_all(&encoded)?;
-    stream.flush()?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    Ok(())
 }
 
 fn request_consumed_bytes(input: &[u8]) -> usize {
@@ -971,11 +1071,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_chunked_response() {
-        let chunked =
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-        let error = parse_response(chunked).expect_err("chunked 应被拒绝");
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    fn decodes_chunked_response() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Keep: yes\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        let parsed = parse_response(chunked).unwrap();
+        assert_eq!(parsed.status, 200);
+        assert_eq!(parsed.body, b"hello world");
+        assert!(!parsed
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")));
+        assert!(parsed
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-keep") && value == "yes"));
     }
 
     #[test]
@@ -1240,5 +1348,51 @@ mod tests {
         assert!(got.windows(6).any(|window| window == b"\x81\x04ping"));
         assert!(got.windows(5).any(|window| window == b"\x81\x03bye"));
         assert!(got.windows(4).any(|window| window == b"\x88\x02\x03\xe8"));
+    }
+
+    #[test]
+    fn server_keeps_alive_when_handler_requests_it() {
+        let runtime = Runtime::new();
+        let server = Server::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(|request: &Request| {
+                let mut response = Response::text(200, request.path.clone());
+                response
+                    .headers
+                    .push(("connection".into(), "keep-alive".into()));
+                response
+            }),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let running = Arc::clone(&runtime);
+        let thread = thread::spawn(move || server.run(&running).unwrap());
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(
+                b"GET /a HTTP/1.1\r\nHost: localhost\r\n\r\nGET /b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 256];
+        while String::from_utf8_lossy(&raw)
+            .matches("HTTP/1.1 200 OK")
+            .count()
+            < 2
+        {
+            let size = client.read(&mut chunk).unwrap();
+            assert!(size > 0, "connection closed before second response");
+            raw.extend_from_slice(&chunk[..size]);
+        }
+        runtime.cancel();
+        thread.join().unwrap();
+
+        let text = String::from_utf8_lossy(&raw);
+        assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2);
+        assert!(text.ends_with("/b"));
     }
 }

@@ -2,9 +2,10 @@
 //!
 //! 覆盖配置模型、站点/上游/用户/面板等 CRUD、路由契约、访问控制决策、负载均衡与健康检查、
 //! Lucky/nginx 配置映射以及统计视图，并提供发往本实例后台/监听器时的签名访问路径注入。
-//! 明文 HTTP/1.1 监听与字节级反向代理转发由 `data_plane` 提供；TLS 终止、h2c、
-//! WebSocket/101、SSE、chunked、keep-alive、location/user route 池、响应头变量与错误页
-//! 仍是后续增量。非代理类站点接口继续以明确的 501 占位响应登记（见 `placeholder`）。
+//! 明文 HTTP/1.1 监听与字节级反向代理转发由 `data_plane` 提供；chunked/SSE、keep-alive、
+//! location/user route 池、可信代理链、响应头变量、错误页与同端口热重绑已接入；
+//! TLS 终止、h2c、HTTP3 与 WebSocket/101 因禁止新增第三方依赖仍为后续增量。
+//! 非代理类站点接口继续以明确的 501 占位响应登记（见 `placeholder`）。
 
 mod adminaddr;
 mod config;
@@ -19,9 +20,9 @@ pub use adminaddr::{
 };
 pub use config::{
     keep_secret, mask, mask_auth_users, mask_users, AuthUser, CacheConfig, CacheRule, ECHKey,
-    ECHSettings, ErrorPage, FileConfig, HealthCheck, IPList, Listener, Location, LoginPage,
-    OAuthProvider, OIDCClient, OIDCSettings, Panel, PanelLink, PathRule, ReplaySettings, Settings,
-    Site, VisitorSettings, SECRET_MASK,
+    ECHSettings, ErrorPage, ErrorPageOptions, FileConfig, HealthCheck, IPList, IdentityHeader,
+    Listener, Location, LoginPage, OAuthProvider, OIDCClient, OIDCSettings, Panel, PanelLink,
+    PathRule, ReplaySettings, Settings, Site, UserRoute, VisitorSettings, SECRET_MASK,
 };
 pub use data_plane::{status_for, ProxyError, UpstreamResponse};
 pub use hop::{
@@ -31,9 +32,10 @@ pub use hop::{
 pub use lucky::{convert_lucky_document, LuckyOptions, LuckyReport};
 pub use proxy::{plan_proxy, ProxyInput, ProxyPlan};
 pub use runtime::{
-    access_decision, match_domain, match_location, match_path_rule, parse_nginx_conf,
-    parse_upstream, path_matches, select_site, site_access, AccessDecision, HealthState,
-    ReplayRing, TrafficStats, UpstreamPool, UpstreamSpec, UpstreamStatus,
+    access_decision, apply_header_lines, apply_response_policy, match_domain, match_location,
+    match_path_rule, match_user_route, parse_error_codes, parse_nginx_conf, parse_upstream,
+    path_matches, pool_key, resolve_client, select_site, site_access, AccessDecision, ClientInfo,
+    HealthState, ReplayRing, TrafficStats, UpstreamPool, UpstreamSpec, UpstreamStatus,
 };
 
 use gately_config::Store;
@@ -184,32 +186,212 @@ impl Module {
         iplist::publish_users(ID, &refs, |item| (&item.0, item.1.clone()));
     }
 
-    fn rebuild_runtime_locked(state: &mut State) {
-        state.pools.clear();
-        state.traffic.clear();
-        if !state.started || !state.cfg.settings.enable {
+    fn insert_pool_locked(
+        pools: &mut HashMap<String, Arc<UpstreamPool>>,
+        key: String,
+        targets: &[String],
+        policy: &str,
+        scope: &str,
+        match_: &str,
+    ) {
+        if targets.is_empty() {
             return;
         }
-        for listener in &state.cfg.listeners {
-            if !listener.enable {
-                continue;
+        if let Some(existing) = pools.get(&key) {
+            if existing.matches(targets, policy) {
+                return;
             }
-            for site in listener
-                .sites
-                .iter()
-                .chain(std::iter::once(&listener.default))
-            {
-                if !site.enable || site.targets.is_empty() {
+        }
+        if let Ok(pool) = UpstreamPool::new(targets, policy) {
+            pools.insert(key, Arc::new(pool.with_scope(scope, match_)));
+        }
+    }
+
+    fn rebuild_runtime_locked(state: &mut State) {
+        let mut pools = std::mem::take(&mut state.pools);
+        let mut traffic = std::mem::take(&mut state.traffic);
+        if state.started && state.cfg.settings.enable {
+            for listener in &state.cfg.listeners {
+                if !listener.enable {
                     continue;
                 }
-                let key = format!("{}/{}", listener.key, site.key);
-                let Ok(pool) = UpstreamPool::new(&site.targets, &site.lb_policy) else {
-                    continue;
-                };
-                state
-                    .traffic
-                    .insert(key.clone(), Arc::new(TrafficStats::default()));
-                state.pools.insert(key, Arc::new(pool));
+                for site in listener
+                    .sites
+                    .iter()
+                    .chain(std::iter::once(&listener.default))
+                {
+                    if !site.enable || site.targets.is_empty() {
+                        continue;
+                    }
+                    let base_key = pool_key(&listener.key, &site.key, None, None);
+                    Self::insert_pool_locked(
+                        &mut pools,
+                        base_key.clone(),
+                        &site.targets,
+                        &site.lb_policy,
+                        "site",
+                        &site.key,
+                    );
+                    for location in &site.locations {
+                        let key = pool_key(
+                            &listener.key,
+                            &site.key,
+                            None,
+                            Some(location.prefix.as_str()),
+                        );
+                        if location.targets.is_empty() {
+                            if let Some(pool) = pools.get(&base_key).cloned() {
+                                pools.insert(key, pool);
+                            }
+                        } else {
+                            Self::insert_pool_locked(
+                                &mut pools,
+                                key,
+                                &location.targets,
+                                &site.lb_policy,
+                                "location",
+                                &location.prefix,
+                            );
+                        }
+                    }
+                    for (index, route) in site.user_routes.iter().enumerate() {
+                        if route.targets.is_empty() {
+                            continue;
+                        }
+                        let route_key = pool_key(&listener.key, &site.key, Some(index), None);
+                        let users = route.users.join(",");
+                        Self::insert_pool_locked(
+                            &mut pools,
+                            route_key.clone(),
+                            &route.targets,
+                            &site.lb_policy,
+                            "user",
+                            &users,
+                        );
+                        for location in &site.locations {
+                            let key = pool_key(
+                                &listener.key,
+                                &site.key,
+                                Some(index),
+                                Some(location.prefix.as_str()),
+                            );
+                            if location.targets.is_empty() {
+                                if let Some(pool) = pools.get(&route_key).cloned() {
+                                    pools.insert(key, pool);
+                                }
+                            } else {
+                                Self::insert_pool_locked(
+                                    &mut pools,
+                                    key,
+                                    &location.targets,
+                                    &site.lb_policy,
+                                    "location",
+                                    &location.prefix,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let keys: Vec<String> = pools.keys().cloned().collect();
+        state.traffic = keys
+            .into_iter()
+            .map(|key| {
+                let stats = traffic
+                    .remove(&key)
+                    .unwrap_or_else(|| Arc::new(TrafficStats::default()));
+                (key, stats)
+            })
+            .collect();
+        state.pools = pools;
+    }
+
+    /// 配置变更后的同端口热重绑：socket 字段不变时只让处理器读取新快照；变化时才重建监听。
+    fn sync_runners(&self) {
+        let (listeners, started, enabled) = {
+            let state = Self::lock(&self.state);
+            (
+                state.cfg.listeners.clone(),
+                state.started,
+                state.cfg.settings.enable,
+            )
+        };
+        if !started || !enabled {
+            return;
+        }
+        let mut runners = self
+            .runners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let stale: Vec<String> = runners
+            .keys()
+            .filter(|key| {
+                !listeners
+                    .iter()
+                    .any(|listener| &listener.key == *key && listener.enable)
+            })
+            .cloned()
+            .collect();
+        for key in stale {
+            runners.remove(&key);
+        }
+        let mut outcomes = Vec::new();
+        for listener in listeners.iter().filter(|item| item.enable) {
+            if listener.tls {
+                if runners.remove(&listener.key).is_some() {
+                    outcomes.push((
+                        listener.key.clone(),
+                        Some(format!(
+                            "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
+                            listener.label()
+                        )),
+                    ));
+                }
+                continue;
+            }
+            let needs_bind = runners
+                .get(&listener.key)
+                .is_none_or(|runner| !runner.same_socket(listener));
+            if !needs_bind {
+                continue;
+            }
+            runners.remove(&listener.key);
+            let handler = Arc::new(data_plane::ProxyHandler::new(
+                Arc::clone(&self.state),
+                &listener.key,
+            )) as Arc<dyn gately_http::Handler>;
+            match data_plane::ListenerRunner::bind(listener, handler) {
+                Ok(Some(runner)) => {
+                    let addr = runner
+                        .local_addr()
+                        .map(|value| value.to_string())
+                        .unwrap_or_default();
+                    Self::log_locked(
+                        &Self::lock(&self.state),
+                        ID,
+                        format!("监听器 {} 热重绑 {}", listener.label(), addr),
+                    );
+                    runners.insert(listener.key.clone(), runner);
+                    outcomes.push((listener.key.clone(), None));
+                }
+                Ok(None) => {}
+                Err(error) => outcomes.push((
+                    listener.key.clone(),
+                    Some(format!("监听器 {} 绑定失败: {error}", listener.label())),
+                )),
+            }
+        }
+        drop(runners);
+        let mut state = Self::lock(&self.state);
+        for (key, error) in outcomes {
+            match error {
+                Some(message) => {
+                    state.errors.insert(key, message);
+                }
+                None => {
+                    state.errors.remove(&key);
+                }
             }
         }
     }
@@ -1384,6 +1566,7 @@ impl Collection for Listeners {
             .pools
             .retain(|name, _| !name.starts_with(&format!("{key}/")));
         Self::publish(state);
+        Module::rebuild_runtime_locked(state);
     }
 }
 
@@ -1667,7 +1850,7 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Ok(());
         }
-        // 进程内配置热重绑（Go 的 sameSocket）不在本增量：这里只按首次 start 的快照绑定。
+        // 首次 start 按快照绑定；后续配置变更由 handle 末尾的 sync_runners 按 sameSocket 决定热重绑。
         let listeners = {
             let mut state = Self::lock(&self.state);
             state.started = true;
@@ -1849,7 +2032,7 @@ impl ModuleTrait for Module {
             .split('/')
             .filter(|segment| !segment.is_empty())
             .collect();
-        match (method.as_str(), segments.as_slice()) {
+        let response = match (method.as_str(), segments.as_slice()) {
             ("GET", ["bans"]) | ("POST", ["bans"]) | ("DELETE", ["bans"]) => {
                 Some(self.handle_bans(request))
             }
@@ -1927,7 +2110,9 @@ impl ModuleTrait for Module {
                 self.crud_handle::<Panels>(request, &prefixes[1..])
             }
             _ => None,
-        }
+        };
+        self.sync_runners();
+        response
     }
 
     fn as_log_sourcer(&self) -> Option<&dyn LogSourcer> {

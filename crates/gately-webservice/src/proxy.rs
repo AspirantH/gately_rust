@@ -4,7 +4,7 @@
 
 use crate::config::{Location, Site};
 use crate::hop::{mark_admin_hop, AdminDest, HopContext};
-use crate::runtime::UpstreamSpec;
+use crate::runtime::{apply_header_lines, UpstreamSpec};
 use gately_core::crypto::sha256_hex;
 use gately_module::{hops, Request};
 use std::net::{IpAddr, SocketAddr};
@@ -255,6 +255,26 @@ pub fn plan_proxy(input: &ProxyInput<'_>) -> Result<ProxyPlan, String> {
             set_header(&mut headers, "X-Real-Port", port.clone());
             set_header(&mut headers, "X-Forwarded-For-Port", port);
         }
+    }
+
+    let client_ip = client_ip(visitor_addr);
+    apply_header_lines(
+        &mut headers,
+        &site.request_headers,
+        site,
+        visitor_host,
+        &request.path,
+        &client_ip,
+    );
+    if let Some(location) = location {
+        apply_header_lines(
+            &mut headers,
+            &location.request_headers,
+            site,
+            visitor_host,
+            &request.path,
+            &client_ip,
+        );
     }
 
     if !site.pass_auth_cookies {
