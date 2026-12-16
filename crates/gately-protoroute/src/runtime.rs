@@ -598,6 +598,24 @@ mod tests {
         }
     }
 
+    fn wait_for_stats(runner: &Runner) -> RuleStats {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = runner.snapshot();
+            if snapshot.total_conns == 1
+                && snapshot.route_conns == vec![0, 1]
+                && snapshot.bytes_in >= 50
+                && snapshot.bytes_out > 0
+            {
+                return snapshot;
+            }
+            if Instant::now() >= until {
+                return snapshot;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn route(name: &str, host: &str, port: u16) -> Route {
         Route {
             name: name.into(),
@@ -653,7 +671,8 @@ mod tests {
             .contains("b.example.com"));
         first_handle.join().unwrap();
 
-        let snapshot = runner.snapshot();
+        // 后端线程退出不代表转发线程已完成统计；等待计数收敛，断言强度不变。
+        let snapshot = wait_for_stats(&runner);
         assert_eq!(snapshot.total_conns, 1);
         assert_eq!(snapshot.route_conns, vec![0, 1]);
         assert!(snapshot.bytes_in >= 50);
