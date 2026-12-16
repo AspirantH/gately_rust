@@ -14,7 +14,7 @@ use gately_auth::{
 };
 use gately_config::Store;
 use gately_core::{
-    crypto::{base64url_encode, sha256},
+    crypto::{base64url_decode, base64url_encode, sha256, sha256_hex},
     normalize_safe_path, GitHubTokenProvider, Settings,
 };
 use gately_http::{
@@ -37,6 +37,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -192,6 +193,17 @@ pub struct AppHandler {
     update_deps: Mutex<UpdateDeps>,
     /// 更新检查互斥锁；对应 Go 的 `updCheckMu`，并发请求只访问一次 GitHub。
     update_check_lock: Mutex<()>,
+    /// `POST /api/system/upgrade` 的进度快照；对应 Go 的 `upgradeSt`。
+    upgrade_state: Arc<Mutex<UpgradeStatus>>,
+    /// 当前在线升级的取消开关；只覆盖查询版本、下载与校验阶段。
+    upgrade_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// 在线升级与上传升级共用的并发闸门；成功在线升级后保持占用直到重启。
+    upgrading: Arc<AtomicBool>,
+    /// 升级流程的外部依赖；生产使用 curl / minisign / 命令执行，测试注入假实现。
+    upgrade_deps: Mutex<UpgradeDeps>,
+    /// 测试用：允许默认密码会话调用升级接口，避免与全局默认密码闸门混淆。
+    #[cfg(test)]
+    upgrade_allow_default_password: Mutex<bool>,
     /// `GET/DELETE /api/system/nettraffic` 的小时桶记录器；无后台线程，GET 时按需采样。
     net_traffic: Mutex<NetTrafficRecorder>,
 }
@@ -212,6 +224,12 @@ impl AppHandler {
             update_cache: Mutex::new(None),
             update_deps: Mutex::new(UpdateDeps::default()),
             update_check_lock: Mutex::new(()),
+            upgrade_state: Arc::new(Mutex::new(UpgradeStatus::default())),
+            upgrade_cancel: Arc::new(Mutex::new(None)),
+            upgrading: Arc::new(AtomicBool::new(false)),
+            upgrade_deps: Mutex::new(UpgradeDeps::default()),
+            #[cfg(test)]
+            upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
         }
     }
@@ -247,6 +265,12 @@ impl AppHandler {
             update_cache: Mutex::new(None),
             update_deps: Mutex::new(UpdateDeps::default()),
             update_check_lock: Mutex::new(()),
+            upgrade_state: Arc::new(Mutex::new(UpgradeStatus::default())),
+            upgrade_cancel: Arc::new(Mutex::new(None)),
+            upgrading: Arc::new(AtomicBool::new(false)),
+            upgrade_deps: Mutex::new(UpgradeDeps::default()),
+            #[cfg(test)]
+            upgrade_allow_default_password: Mutex::new(false),
             net_traffic: Mutex::new(net_traffic),
         }
     }
@@ -438,6 +462,7 @@ impl AppHandler {
                     "/api/system/nettraffic" => Some(self.handle_nettraffic(&app, request)),
                     "/api/system/update" => Some(self.handle_check_update(&app, request)),
                     "/api/system/update/state" => Some(self.handle_update_state(&app)),
+                    "/api/system/upgrade/status" => Some(self.handle_upgrade_status()),
                     "/api/system/onboarding" => Some(self.handle_onboarding(&app)),
                     "/api/system/security" => {
                         let snapshot = self.account_snapshot();
@@ -1034,6 +1059,9 @@ impl AppHandler {
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
             "/api/system/restore" => Some(self.handle_restore(app, request)),
+            "/api/system/upgrade" => Some(self.handle_upgrade(app)),
+            "/api/system/upgrade/cancel" => Some(self.handle_upgrade_cancel()),
+            "/api/system/upgrade/upload" => Some(self.handle_upgrade_upload(app, request)),
             "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
             "/api/system/selfcheck" => Some(self.handle_self_check(app)),
             "/api/system/public-ip" => Some(self.handle_public_ip_refresh(app)),
@@ -1182,6 +1210,33 @@ impl AppHandler {
             .update_cache
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+    }
+
+    /// 测试注入点：整组替换升级依赖，测试期间不会访问公网或替换当前程序。
+    #[cfg(test)]
+    fn set_upgrade_deps(&self, deps: UpgradeDeps) {
+        *self
+            .upgrade_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = deps;
+    }
+
+    /// 测试注入点：固定部署方式，避免依赖测试机上的可执行文件与包管理器。
+    #[cfg(test)]
+    fn set_upgrade_support(&self, support: UpgradeSupport) {
+        self.app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade_support_override = Some(support);
+    }
+
+    /// 测试注入点：允许默认密码会话访问升级接口，单独验证升级自身行为。
+    #[cfg(test)]
+    fn allow_upgrade_with_default_password(&self, allow: bool) {
+        *self
+            .upgrade_allow_default_password
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = allow;
     }
 
     fn handle_restart(&self, app: &mut App, request: &Request) -> Response {
@@ -2579,6 +2634,8 @@ pub struct App {
     started_at: i64,
     /// 自检依赖；生产为真实网络/本机探测，测试可整体替换，避免触碰公网。
     selfcheck_deps: SelfCheckDeps,
+    /// 测试注入的部署方式；生产始终为 None，按实际环境探测。
+    upgrade_support_override: Option<UpgradeSupport>,
 }
 
 impl App {
@@ -2683,6 +2740,7 @@ impl App {
             logs,
             started_at: unix_now(),
             selfcheck_deps: SelfCheckDeps::default(),
+            upgrade_support_override: None,
         })
     }
 
@@ -2847,6 +2905,7 @@ impl App {
         let cpus = std::thread::available_parallelism()
             .map(|value| value.get() as u64)
             .unwrap_or(1);
+        let support = self.upgrade_support();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "commit": option_env!("GATELY_COMMIT").unwrap_or(""),
@@ -2866,10 +2925,17 @@ impl App {
             "numCPU": cpus,
             "maxProcs": cpus,
             "timeZone": "UTC",
-            "inDocker": false,
-            "selfUpgrade": false,
+            "inDocker": support.reason == "docker",
+            "selfUpgrade": support.to_json(),
             "build": self.build_profile(),
         })
+    }
+
+    /// 当前部署方式的在线升级支持情况；测试可通过覆盖固定结果。
+    fn upgrade_support(&self) -> UpgradeSupport {
+        self.upgrade_support_override
+            .clone()
+            .unwrap_or_else(|| detect_upgrade_support(self))
     }
 
     /// 在模块动态分发之前处理通用日志路由，避免把这些路径写进各模块 `routes()`。
@@ -6101,8 +6167,20 @@ fn compare_versions(a: &ParsedVersion, b: &ParsedVersion) -> std::cmp::Ordering 
     }
 }
 
+/// 与 Go `parseLooseVersion` 一致：一到两段数字补齐为三段后再按普通版本解析。
 fn parse_loose_version(value: &str) -> Option<ParsedVersion> {
-    parse_version(value)
+    if let Some(parsed) = parse_version(value) {
+        return Some(parsed);
+    }
+    let trimmed = value.trim();
+    let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let split = stripped.find(['-', '+']).unwrap_or(stripped.len());
+    let (core, suffix) = stripped.split_at(split);
+    match core.bytes().filter(|byte| *byte == b'.').count() {
+        0 => parse_version(&format!("v{core}.0.0{suffix}")),
+        1 => parse_version(&format!("v{core}.0{suffix}")),
+        _ => None,
+    }
 }
 
 fn version_parsed_in_range(version: &ParsedVersion, range: &str) -> Option<bool> {
@@ -6363,7 +6441,12 @@ fn load_update_cache(app: &App) -> UpdateCache {
 }
 
 /// 按当前版本计算结果；字段与 Go `updateView` 一致，未检查过的版本字段为空。
-fn update_view(cache: &UpdateCache, current: &str, auto_check: bool) -> Value {
+fn update_view(
+    cache: &UpdateCache,
+    current: &str,
+    auto_check: bool,
+    support: &UpgradeSupport,
+) -> Value {
     let base = release_base(current);
     let current_parsed = parse_version(&base);
     let mut view = json!({
@@ -6377,7 +6460,7 @@ fn update_view(cache: &UpdateCache, current: &str, auto_check: bool) -> Value {
         "security": false,
         "advisories": [],
         "securityReleases": [],
-        "selfUpgrade": {"supported": false},
+        "selfUpgrade": support.to_json(),
     });
     if !cache.checked_at.is_empty() {
         view["checkedAt"] = json!(cache.checked_at);
@@ -6486,6 +6569,7 @@ impl AppHandler {
             &cache,
             env!("CARGO_PKG_VERSION"),
             !app.settings().disable_update_check,
+            &app.upgrade_support(),
         ))
     }
 
@@ -6501,6 +6585,7 @@ impl AppHandler {
                 &cache,
                 env!("CARGO_PKG_VERSION"),
                 !app.settings().disable_update_check,
+                &app.upgrade_support(),
             )),
         }
     }
@@ -6544,6 +6629,1214 @@ impl AppHandler {
         };
         self.save_update_cache(app, next.clone());
         (next, error)
+    }
+}
+
+// ---------- 在线升级与上传升级（批 F） ----------
+
+const UPGRADE_RELEASE_API: &str = "https://api.github.com/repos/wangwanjie/gately/releases/latest";
+const UPGRADE_SIGNATURE_FILE: &str = "checksums.txt.minisig";
+const UPGRADE_PUBLIC_KEY: &str = "RWTwgXUDtIIgUVNxL3scLhMObpyS0vKQbkCepGauqNA0/u0nQA86M50/";
+const FIRST_SIGNED_RELEASE: &str = "v0.6.8";
+const UPGRADE_ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
+const UPGRADE_BINARY_LIMIT: usize = 256 * 1024 * 1024;
+const UPGRADE_BODY_LIMIT: usize = UPGRADE_ARCHIVE_LIMIT + (1 << 20);
+const UPGRADE_TIMEOUT_SECS: u64 = 600;
+
+type UpgradeFetch = dyn Fn(&str, &str) -> Result<(u16, Vec<u8>), String> + Send + Sync;
+type UpgradeProbe = dyn Fn(&Path) -> Result<String, String> + Send + Sync;
+type UpgradeVerify = dyn Fn(&[u8], &[u8]) -> Result<String, String> + Send + Sync;
+type UpgradePackageInstall = dyn Fn(&str, &[u8]) -> Result<(), String> + Send + Sync;
+type UpgradeClock = dyn Fn() -> SystemTime + Send + Sync;
+
+/// 升级流程的外部依赖：测试全部替换，避免真实下载、执行与替换可执行文件。
+#[derive(Clone)]
+struct UpgradeDeps {
+    fetch: Arc<UpgradeFetch>,
+    probe: Arc<UpgradeProbe>,
+    verify: Arc<UpgradeVerify>,
+    install_package: Arc<UpgradePackageInstall>,
+    now: Arc<UpgradeClock>,
+}
+
+impl Default for UpgradeDeps {
+    fn default() -> Self {
+        Self {
+            fetch: Arc::new(real_upgrade_fetch),
+            probe: Arc::new(real_upgrade_probe),
+            verify: Arc::new(real_upgrade_verify),
+            install_package: Arc::new(real_upgrade_package_install),
+            now: Arc::new(SystemTime::now),
+        }
+    }
+}
+
+fn upgrade_is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeStatus {
+    state: String,
+    from: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    to: String,
+    downloaded: u64,
+    total: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
+    started_at: String,
+    #[serde(skip_serializing_if = "upgrade_is_false")]
+    unsigned: bool,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct UpgradeSupport {
+    supported: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    reason: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    executable: String,
+    #[serde(skip_serializing_if = "upgrade_is_false")]
+    custom: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    package: String,
+}
+
+impl UpgradeSupport {
+    fn to_json(&self) -> Value {
+        serde_json::to_value(self).expect("UpgradeSupport 序列化不会失败")
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UpgradeReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: i64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UpgradeRelease {
+    tag_name: String,
+    assets: Vec<UpgradeReleaseAsset>,
+}
+
+struct UpgradeRuntime {
+    state: Arc<Mutex<UpgradeStatus>>,
+    cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    upgrading: Arc<AtomicBool>,
+    deps: UpgradeDeps,
+    proxy: String,
+    logs: Arc<LogBuffer>,
+    restart: Option<RestartHook>,
+    support: UpgradeSupport,
+    current: String,
+}
+
+fn current_upgrade_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    if version.starts_with('v') {
+        version.to_owned()
+    } else {
+        format!("v{version}")
+    }
+}
+
+fn upgrade_reason_text(reason: &str) -> &'static str {
+    match reason {
+        "os" => "在线升级只支持 Linux，请下载新版本后手动替换程序",
+        "docker" => "运行在容器中，请拉取新镜像后重建容器",
+        "fnos" => "飞牛 fnOS 安装包请在应用中心手动安装新版 .fpk",
+        "opkg" => "通过 OpenWrt 安装包安装，但系统中找不到 opkg 命令，请下载新版 .ipk 后手动安装升级",
+        "apk" => "通过 OpenWrt 安装包安装，但系统中找不到 apk 命令，请下载新版 .apk 后手动安装升级",
+        "dpkg" => "通过 deb 安装包安装，但系统中找不到 dpkg 命令，请用 apt 升级",
+        "package" => "通过安装包（OpenWrt ipk / apk 或 deb）安装，不支持上传升级包替换程序，请在线升级或使用包管理器升级（apt upgrade、opkg install、apk add --allow-untrusted）",
+        "readonly" => "程序所在目录不可写，无法在线升级",
+        "custom" => "这是定制构建，在线升级会装回完整版本；请到 https://build.gately.cn 用相同选项生成新版本后上传升级包",
+        "homebrew" => "通过 Homebrew 安装，请运行 brew upgrade gately 升级，再用 brew services restart gately 重启",
+        _ => "当前部署方式不支持在线升级",
+    }
+}
+
+fn upgrade_goos() -> String {
+    std::env::var("GATELY_UPGRADE_GOOS")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| match std::env::consts::OS {
+            "macos" => "darwin".to_owned(),
+            value => value.to_owned(),
+        })
+}
+
+fn upgrade_goarch() -> String {
+    std::env::var("GATELY_UPGRADE_GOARCH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| match std::env::consts::ARCH {
+            "x86_64" => "amd64".to_owned(),
+            "aarch64" => "arm64".to_owned(),
+            "x86" => "386".to_owned(),
+            value => value.to_owned(),
+        })
+}
+
+fn upgrade_file_exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+fn upgrade_command_exists(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(name).is_file() {
+            return true;
+        }
+        if cfg!(windows) && dir.join(format!("{name}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+fn apk_package_installed(name: &str) -> bool {
+    let Ok(file) = fs::File::open("/lib/apk/db/installed") else {
+        return false;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line == format!("P:{name}"))
+}
+
+fn upgrade_package_manager(exe: &Path) -> &'static str {
+    if exe.to_string_lossy() != "/usr/bin/gately" {
+        return "";
+    }
+    if upgrade_file_exists("/usr/lib/opkg/info/gately.control") {
+        return "opkg";
+    }
+    if apk_package_installed("gately") {
+        return "apk";
+    }
+    if upgrade_file_exists("/var/lib/dpkg/info/gately.list") {
+        return "dpkg";
+    }
+    ""
+}
+
+fn upgrade_dir_writable(dir: &Path) -> bool {
+    let name = format!(
+        ".gately-wtest-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let path = dir.join(name);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn detect_upgrade_support(app: &App) -> UpgradeSupport {
+    let custom = app
+        .build_profile()
+        .get("custom")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resolved = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok());
+    if let Some(exe) = resolved.as_ref() {
+        let path = exe.to_string_lossy().replace('\\', "/");
+        if path.contains("/Cellar/gately/") {
+            return UpgradeSupport {
+                reason: "homebrew".to_owned(),
+                executable: path,
+                custom,
+                ..UpgradeSupport::default()
+            };
+        }
+    }
+    if upgrade_goos() != "linux" {
+        return UpgradeSupport {
+            reason: "os".to_owned(),
+            custom,
+            ..UpgradeSupport::default()
+        };
+    }
+    if upgrade_file_exists("/.dockerenv") || upgrade_file_exists("/run/.containerenv") {
+        return UpgradeSupport {
+            reason: "docker".to_owned(),
+            custom,
+            ..UpgradeSupport::default()
+        };
+    }
+    let Some(exe) = resolved else {
+        return UpgradeSupport {
+            reason: "readonly".to_owned(),
+            custom,
+            ..UpgradeSupport::default()
+        };
+    };
+    let path = exe.to_string_lossy().replace('\\', "/");
+    let fnos = std::env::var("TRIM_APPDEST").is_ok_and(|value| !value.trim().is_empty())
+        || path.starts_with("/var/apps/");
+    if fnos {
+        return UpgradeSupport {
+            reason: "fnos".to_owned(),
+            executable: path,
+            custom,
+            ..UpgradeSupport::default()
+        };
+    }
+    let manager = upgrade_package_manager(&exe);
+    if !manager.is_empty() {
+        return UpgradeSupport {
+            supported: upgrade_command_exists(manager),
+            reason: if upgrade_command_exists(manager) {
+                String::new()
+            } else {
+                manager.to_owned()
+            },
+            executable: path,
+            custom,
+            package: if upgrade_command_exists(manager) {
+                manager.to_owned()
+            } else {
+                String::new()
+            },
+        };
+    }
+    let writable = exe.parent().is_some_and(upgrade_dir_writable);
+    UpgradeSupport {
+        supported: writable,
+        reason: if writable {
+            String::new()
+        } else {
+            "readonly".to_owned()
+        },
+        executable: path,
+        custom,
+        ..UpgradeSupport::default()
+    }
+}
+
+fn parse_strict_version(input: &str) -> Option<ParsedVersion> {
+    let stripped = input.trim().strip_prefix('v').unwrap_or(input.trim());
+    let without_meta = stripped.split_once('+').map_or(stripped, |(core, _)| core);
+    let core = without_meta
+        .split_once('-')
+        .map_or(without_meta, |(core, _)| core);
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(3..=4).contains(&parts.len()) {
+        return None;
+    }
+    parse_version(input)
+}
+
+fn upgrade_version_newer(a: &str, b: &str) -> bool {
+    let (Some(va), Some(vb)) = (parse_strict_version(a), parse_strict_version(b)) else {
+        return false;
+    };
+    compare_versions(&va, &vb) == std::cmp::Ordering::Greater
+}
+
+fn release_requires_signature(tag: &str) -> bool {
+    let Some(version) = parse_loose_version(tag) else {
+        return true;
+    };
+    let Some(first) = parse_loose_version(FIRST_SIGNED_RELEASE) else {
+        return true;
+    };
+    compare_versions(&version, &first) != std::cmp::Ordering::Less
+}
+
+fn checksum_for(sums: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(sums);
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() == 2 && fields[1].trim_start_matches('*') == name {
+            return Some(fields[0].to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn upgrade_url_base(url: &str) -> &str {
+    url.rsplit('/')
+        .next()
+        .unwrap_or(url)
+        .split('?')
+        .next()
+        .unwrap_or(url)
+}
+
+fn real_upgrade_fetch(url: &str, proxy: &str) -> Result<(u16, Vec<u8>), String> {
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut command = Command::new(program);
+    command.arg("-q").args([
+        "-sS",
+        "-L",
+        "--max-time",
+        &UPGRADE_TIMEOUT_SECS.to_string(),
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-w",
+        "\n%{http_code}",
+    ]);
+    if !proxy.trim().is_empty() {
+        command.arg("--proxy").arg(proxy.trim());
+    }
+    let output = command
+        .arg(url)
+        .output()
+        .map_err(|error| format!("无法访问 GitHub: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!(
+            "无法访问 GitHub: {}",
+            if stderr.is_empty() {
+                "curl 执行失败"
+            } else {
+                &stderr
+            }
+        ));
+    }
+    let mut bytes = output.stdout;
+    let split = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or_else(|| "无法访问 GitHub: 响应缺少状态码".to_owned())?;
+    let code = String::from_utf8_lossy(&bytes[split + 1..])
+        .trim()
+        .to_owned();
+    bytes.truncate(split);
+    let status: u16 = code
+        .parse()
+        .map_err(|_| "无法访问 GitHub: 无效状态码".to_owned())?;
+    Ok((status, bytes))
+}
+
+fn fetch_upgrade_release(deps: &UpgradeDeps, proxy: &str) -> Result<UpgradeRelease, String> {
+    let (status, data) = (deps.fetch)(UPGRADE_RELEASE_API, proxy)?;
+    if status != 200 {
+        return Err(format!("GitHub 返回 {status}"));
+    }
+    if data.len() > 4 * 1024 * 1024 {
+        return Err("GitHub 返回的数据过大，已忽略".to_owned());
+    }
+    serde_json::from_slice(&data).map_err(|error| format!("解析版本信息失败: {error}"))
+}
+
+fn download_upgrade_asset(
+    deps: &UpgradeDeps,
+    proxy: &str,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let (status, data) = (deps.fetch)(url, proxy)?;
+    if status != 200 {
+        return Err(format!(
+            "下载 {} 失败: HTTP {status}",
+            upgrade_url_base(url)
+        ));
+    }
+    if data.len() > limit {
+        return Err(format!(
+            "{} 超过 {} MB，已中止",
+            upgrade_url_base(url),
+            limit >> 20
+        ));
+    }
+    Ok(data)
+}
+
+fn upgrade_asset_name(tag: &str, support: &UpgradeSupport) -> String {
+    let goos = upgrade_goos();
+    let arch = upgrade_goarch();
+    match support.package.as_str() {
+        "" => format!("gately_{tag}_{goos}_{arch}.tar.gz"),
+        "dpkg" => format!("gately_{tag}_{goos}_{arch}.deb"),
+        "apk" => format!("gately_{tag}_openwrt_{arch}.apk"),
+        _ => format!("gately_{tag}_openwrt_{arch}.ipk"),
+    }
+}
+
+fn upgrade_asset<'a>(release: &'a UpgradeRelease, name: &str) -> Option<&'a UpgradeReleaseAsset> {
+    release.assets.iter().find(|asset| asset.name == name)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(field);
+    let text = text.trim_matches(|ch| ch == '\0' || ch == ' ');
+    if text.is_empty() || !text.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    usize::from_str_radix(text, 8).ok()
+}
+
+fn extract_upgrade_binary(data: &[u8]) -> Result<Vec<u8>, String> {
+    if !data.starts_with(&[0x1f, 0x8b]) {
+        return Ok(data.to_vec());
+    }
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut expanded = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = decoder
+            .read(&mut buffer)
+            .map_err(|error| format!("升级包不是有效的 tar.gz: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        if expanded.len() + read > UPGRADE_BINARY_LIMIT {
+            return Err("升级包中的程序过大，已中止".to_owned());
+        }
+        expanded.extend_from_slice(&buffer[..read]);
+    }
+    let mut cursor = 0;
+    while cursor + 512 <= expanded.len() {
+        let header = &expanded[cursor..cursor + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name = String::from_utf8_lossy(&header[..100])
+            .trim_matches('\0')
+            .to_owned();
+        let prefix = String::from_utf8_lossy(&header[345..500])
+            .trim_matches('\0')
+            .to_owned();
+        let size = parse_tar_octal(&header[124..136])
+            .ok_or_else(|| "升级包不是有效的 tar.gz".to_owned())?;
+        let kind = header[156];
+        let start = cursor + 512;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "升级包不是有效的 tar.gz".to_owned())?;
+        if end > expanded.len() {
+            return Err("升级包不是有效的 tar.gz".to_owned());
+        }
+        let full_name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let base = full_name.rsplit('/').next().unwrap_or("");
+        if (kind == 0 || kind == b'0') && base == "gately" {
+            return Ok(expanded[start..end].to_vec());
+        }
+        cursor = end + ((512 - size % 512) % 512);
+    }
+    Err("升级包中没有 gately 可执行文件".to_owned())
+}
+
+fn decode_minisig_base64(line: &str) -> Option<Vec<u8>> {
+    let raw = line.trim().trim_end_matches('=');
+    base64url_decode(&raw.replace('+', "-").replace('/', "_"))
+}
+
+fn real_upgrade_verify(checksums: &[u8], signature: &[u8]) -> Result<String, String> {
+    let text = String::from_utf8_lossy(signature).replace("\r\n", "\n");
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.len() < 4
+        || !lines[0].starts_with("untrusted comment: ")
+        || !lines[2].starts_with("trusted comment: ")
+    {
+        return Err("签名文件格式无效".to_owned());
+    }
+    if lines[4..].iter().any(|line| !line.trim().is_empty()) {
+        return Err("签名文件格式无效：多余的内容".to_owned());
+    }
+    let raw = decode_minisig_base64(lines[1]).ok_or_else(|| "签名行无法解析".to_owned())?;
+    if raw.len() < 10 || &raw[..2] != b"ED" {
+        return Err("签名不是预哈希（ED）格式，发布签名只使用该格式".to_owned());
+    }
+    let id = u64::from_le_bytes(
+        raw[2..10]
+            .try_into()
+            .map_err(|_| "签名文件格式无效".to_owned())?,
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "gately-verify-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).map_err(|error| format!("无法写入临时文件: {error}"))?;
+    let sums_path = dir.join("checksums.txt");
+    let sig_path = dir.join(UPGRADE_SIGNATURE_FILE);
+    let result = (|| -> Result<(), String> {
+        fs::write(&sums_path, checksums).map_err(|error| format!("无法写入临时文件: {error}"))?;
+        fs::write(&sig_path, signature).map_err(|error| format!("无法写入临时文件: {error}"))?;
+        let program = if cfg!(windows) {
+            "minisign.exe"
+        } else {
+            "minisign"
+        };
+        let output = Command::new(program)
+            .args(["-q", "-V", "-P", UPGRADE_PUBLIC_KEY, "-x"])
+            .arg(&sig_path)
+            .arg(&sums_path)
+            .output()
+            .map_err(|error| format!("无法执行 minisign: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(format!(
+            "签名无效: {}",
+            if stderr.is_empty() {
+                "minisign 验证失败"
+            } else {
+                &stderr
+            }
+        ))
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result.map(|()| format!("{id:016X}"))
+}
+
+fn real_upgrade_probe(path: &Path) -> Result<String, String> {
+    let mut child = Command::new(path)
+        .arg("-version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!("新版本无法在本机运行，可能与本机架构不符或文件已损坏: {error}")
+        })?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "新版本无法在本机运行，无法读取试运行输出".to_owned())?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("新版本无法在本机运行，试运行超时".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "新版本无法在本机运行，可能与本机架构不符或文件已损坏: {error}"
+                ));
+            }
+        }
+    };
+    let mut output = Vec::new();
+    let _ = stdout.read_to_end(&mut output);
+    if !status.success() {
+        return Err("新版本无法在本机运行，可能与本机架构不符或文件已损坏".to_owned());
+    }
+    let parsed: Value = serde_json::from_slice(&output)
+        .map_err(|_| "无法读取新版本的版本号，可能不是 Gately 程序".to_owned())?;
+    let version = parsed
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "无法读取新版本的版本号，可能不是 Gately 程序".to_owned())?;
+    Ok(version.to_owned())
+}
+
+fn real_upgrade_package_install(manager: &str, data: &[u8]) -> Result<(), String> {
+    let extension = match manager {
+        "apk" => "apk",
+        "dpkg" => "deb",
+        _ => "ipk",
+    };
+    let path = std::env::temp_dir().join(format!(
+        "gately-upgrade-{}-{}.{extension}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let write = fs::write(&path, data);
+    let write = match write {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(28) => Err(format!(
+            "临时目录空间不足，升级需要约 {} MB 可用空间",
+            (data.len() >> 20) + 1
+        )),
+        Err(error) => Err(format!("写入安装包失败: {error}")),
+    };
+    if let Err(error) = write {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    let mut command = Command::new(manager);
+    match manager {
+        "apk" => {
+            command.arg("add").arg("--allow-untrusted");
+        }
+        "dpkg" => {
+            command.args(["--force-confold", "-i"]);
+        }
+        _ => {
+            command.arg("install");
+        }
+    }
+    let output = command
+        .arg(&path)
+        .env("GATELY_SELF_UPGRADE", "1")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .output();
+    let _ = fs::remove_file(&path);
+    let output = output.map_err(|error| format!("{manager} 安装新版本失败: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut tail = output.stdout;
+    tail.extend_from_slice(&output.stderr);
+    if tail.len() > 600 {
+        tail = tail[tail.len() - 600..].to_vec();
+    }
+    Err(format!(
+        "{manager} 安装新版本失败: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&tail).trim()
+    ))
+}
+
+fn install_upgrade_binary(deps: &UpgradeDeps, exe: &Path, binary: &[u8]) -> Result<String, String> {
+    let Some(dir) = exe.parent() else {
+        return Err(format!("无法在 {} 中写入新版本", exe.display()));
+    };
+    let temp = dir.join(format!(
+        ".gately-upgrade-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let result = (|| -> Result<String, String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("无法在 {} 中写入新版本: {error}", dir.display()))?;
+        file.write_all(binary).map_err(|error| {
+            if error.raw_os_error() == Some(28) {
+                format!(
+                    "{} 所在磁盘空间不足，升级需要约 {} MB 可用空间",
+                    dir.display(),
+                    (binary.len() >> 20) + 1
+                )
+            } else {
+                format!("写入新版本失败: {error}")
+            }
+        })?;
+        let _ = file.sync_all();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = fs::metadata(exe)
+                .map(|metadata| metadata.mode())
+                .unwrap_or(0o755)
+                | 0o111;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
+                .map_err(|error| format!("写入新版本失败: {error}"))?;
+        }
+        let version = (deps.probe)(&temp)?;
+        let old = PathBuf::from(format!("{}.old", exe.to_string_lossy()));
+        if old.exists() {
+            fs::remove_file(&old)
+                .map_err(|error| format!("无法删除上次保留的旧版本 {}: {error}", old.display()))?;
+        }
+        if fs::hard_link(exe, &old).is_err() {
+            fs::copy(exe, &old)
+                .map_err(|error| format!("备份当前版本到 {} 失败: {error}", old.display()))?;
+        }
+        if cfg!(windows) && exe.exists() {
+            fs::remove_file(exe)
+                .map_err(|error| format!("替换 {} 失败: {error}", exe.display()))?;
+        }
+        fs::rename(&temp, exe).map_err(|error| format!("替换 {} 失败: {error}", exe.display()))?;
+        Ok(version)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn upgrade_patch(runtime: &UpgradeRuntime, change: impl FnOnce(&mut UpgradeStatus)) {
+    let mut state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    change(&mut state);
+}
+
+fn upgrade_set_cancel(runtime: &UpgradeRuntime, value: Option<Arc<AtomicBool>>) {
+    let mut state = runtime
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut cancel = runtime
+        .cancel
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *cancel = value;
+    let _ = &mut state;
+}
+
+fn trigger_restart_later(restart: Option<RestartHook>) {
+    let Some(restart) = restart else {
+        return;
+    };
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        restart();
+    });
+}
+
+fn upgrade_verify_release(
+    runtime: &UpgradeRuntime,
+    release: &UpgradeRelease,
+    sums: &[u8],
+) -> Result<(), String> {
+    let Some(asset) = upgrade_asset(release, UPGRADE_SIGNATURE_FILE) else {
+        if release_requires_signature(&release.tag_name) {
+            return Err(format!(
+                "版本 {} 缺少发布签名（{}），已拒绝升级；如确需安装请从发布页下载后用上传升级包方式升级",
+                release.tag_name, UPGRADE_SIGNATURE_FILE
+            ));
+        }
+        upgrade_patch(runtime, |state| state.unsigned = true);
+        runtime.logs.push(
+            "warn",
+            "system",
+            format!(
+                "版本 {} 没有发布签名（{}），只核对 SHA-256 后继续升级",
+                release.tag_name, UPGRADE_SIGNATURE_FILE
+            ),
+        );
+        return Ok(());
+    };
+    let signature = download_upgrade_asset(
+        &runtime.deps,
+        &runtime.proxy,
+        &asset.browser_download_url,
+        64 << 10,
+    )?;
+    let id = (runtime.deps.verify)(sums, &signature)
+        .map_err(|error| format!("checksums.txt 的签名验证失败，已拒绝升级: {error}"))?;
+    runtime.logs.push(
+        "info",
+        "system",
+        format!("已验证版本 {} 的发布签名（密钥 {id}）", release.tag_name),
+    );
+    Ok(())
+}
+
+fn upgrade_download_and_install(
+    runtime: &UpgradeRuntime,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let release = fetch_upgrade_release(&runtime.deps, &runtime.proxy)?;
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("已取消".to_owned());
+    }
+    if !upgrade_version_newer(&release.tag_name, &runtime.current) {
+        return Err(format!("当前版本 {} 已是最新，无需升级", runtime.current));
+    }
+    let name = upgrade_asset_name(&release.tag_name, &runtime.support);
+    let (Some(package), Some(checksums)) = (
+        upgrade_asset(&release, &name),
+        upgrade_asset(&release, "checksums.txt"),
+    ) else {
+        return Err(format!(
+            "版本 {} 中缺少 {name} 或 checksums.txt",
+            release.tag_name
+        ));
+    };
+    let sums = download_upgrade_asset(
+        &runtime.deps,
+        &runtime.proxy,
+        &checksums.browser_download_url,
+        1 << 20,
+    )?;
+    upgrade_verify_release(runtime, &release, &sums)?;
+    let expected = checksum_for(&sums, &name)
+        .ok_or_else(|| format!("checksums.txt 中没有 {name} 的校验值"))?;
+    upgrade_patch(runtime, |state| {
+        state.state = "downloading".to_owned();
+        state.to = release.tag_name.clone();
+        state.total = package.size.max(0) as u64;
+    });
+    let data = download_upgrade_asset(
+        &runtime.deps,
+        &runtime.proxy,
+        &package.browser_download_url,
+        UPGRADE_ARCHIVE_LIMIT,
+    )?;
+    upgrade_patch(runtime, |state| state.downloaded = data.len() as u64);
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("已取消".to_owned());
+    }
+    upgrade_patch(runtime, |state| state.state = "verifying".to_owned());
+    if sha256_hex(&data) != expected {
+        return Err(format!(
+            "{name} 的 SHA-256 校验失败，下载内容可能被篡改或不完整"
+        ));
+    }
+    let binary = if runtime.support.package.is_empty() {
+        extract_upgrade_binary(&data)?
+    } else {
+        Vec::new()
+    };
+    upgrade_patch(runtime, |state| state.state = "installing".to_owned());
+    if !runtime.support.package.is_empty() {
+        (runtime.deps.install_package)(&runtime.support.package, &data)?;
+        return Ok(release.tag_name);
+    }
+    let exe = PathBuf::from(&runtime.support.executable);
+    install_upgrade_binary(&runtime.deps, &exe, &binary)
+}
+
+fn run_upgrade(runtime: UpgradeRuntime, cancel: Arc<AtomicBool>) {
+    let result = upgrade_download_and_install(&runtime, &cancel);
+    let was_canceled = cancel.load(std::sync::atomic::Ordering::SeqCst);
+    match result {
+        Ok(to) => {
+            upgrade_set_cancel(&runtime, None);
+            upgrade_patch(&runtime, |state| {
+                state.state = "restarting".to_owned();
+                state.to = to.clone();
+            });
+            if runtime.support.package.is_empty() {
+                runtime.logs.push(
+                    "warn",
+                    "system",
+                    format!(
+                        "已升级 {} → {to}，旧版本保留为 {}.old，正在重启",
+                        runtime.current, runtime.support.executable
+                    ),
+                );
+            } else {
+                runtime.logs.push(
+                    "warn",
+                    "system",
+                    format!(
+                        "已通过 {} 升级 {} → {to}，正在重启",
+                        runtime.support.package, runtime.current
+                    ),
+                );
+            }
+            trigger_restart_later(runtime.restart.clone());
+        }
+        Err(error) => {
+            upgrade_set_cancel(&runtime, None);
+            upgrade_patch(&runtime, |state| {
+                if was_canceled {
+                    state.state = "canceled".to_owned();
+                    state.error.clear();
+                } else {
+                    state.state = "failed".to_owned();
+                    state.error = error.clone();
+                }
+            });
+            runtime
+                .upgrading
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if was_canceled {
+                runtime.logs.push("info", "system", "已取消在线升级");
+            } else {
+                runtime
+                    .logs
+                    .push("warn", "system", format!("在线升级失败: {error}"));
+            }
+        }
+    }
+}
+
+fn parse_upgrade_multipart(body: &[u8], boundary: &str) -> Result<Vec<u8>, String> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut cursor = 0;
+    let mut file = None;
+    let mut file_count = 0usize;
+    while let Some(found) = find_bytes(&body[cursor..], &delimiter) {
+        let mut start = cursor + found + delimiter.len();
+        if body.get(start..start + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(start..start + 2) == Some(b"\r\n") {
+            start += 2;
+        } else if body.get(start..start + 1) == Some(b"\n") {
+            start += 1;
+        }
+        let next = find_bytes(&body[start..], &delimiter)
+            .map(|offset| start + offset)
+            .unwrap_or(body.len());
+        let mut end = next;
+        if end >= 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        } else if end >= 1 && &body[end - 1..end] == b"\n" {
+            end -= 1;
+        }
+        let part = &body[start..end];
+        let (header_end, separator_len) = find_bytes(part, b"\r\n\r\n")
+            .map(|offset| (offset, 4))
+            .or_else(|| find_bytes(part, b"\n\n").map(|offset| (offset, 2)))
+            .ok_or_else(|| "读取上传文件失败: multipart 片段格式错误".to_owned())?;
+        let headers = String::from_utf8_lossy(&part[..header_end]);
+        let content = &part[header_end + separator_len..];
+        let disposition = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-disposition")
+                    .then_some(value.trim())
+            })
+            .unwrap_or("");
+        if disposition_param(disposition, "name").as_deref() == Some("file") {
+            file_count += 1;
+            if content.len() > UPGRADE_ARCHIVE_LIMIT {
+                return Err(format!("升级包超过 {} MB", UPGRADE_ARCHIVE_LIMIT >> 20));
+            }
+            file = Some(content.to_vec());
+        }
+        cursor = next;
+        if cursor >= body.len() {
+            break;
+        }
+    }
+    if file_count != 1 {
+        return Err("请上传一个升级包".to_owned());
+    }
+    file.ok_or_else(|| "请上传一个升级包".to_owned())
+}
+
+impl AppHandler {
+    fn upgrade_state_snapshot(&self) -> UpgradeStatus {
+        self.upgrade_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_upgrade_state(&self, change: impl FnOnce(&mut UpgradeStatus)) {
+        let mut state = self
+            .upgrade_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        change(&mut state);
+    }
+
+    fn upgrade_write_guard(&self) -> Option<Response> {
+        #[cfg(test)]
+        if *self
+            .upgrade_allow_default_password
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return None;
+        }
+        let issue = self.account_snapshot().password_issue;
+        if issue == "default" {
+            return Some(json_error(403, "当前仍在使用默认密码，请先修改管理员密码"));
+        }
+        if !issue.is_empty() {
+            return Some(json_error(403, "当前密码强度不足，请先修改管理员密码"));
+        }
+        None
+    }
+
+    fn begin_upgrade(&self, app: &App, online: bool) -> Result<UpgradeSupport, Response> {
+        let support = app.upgrade_support();
+        if !support.supported {
+            return Err(json_error(409, upgrade_reason_text(&support.reason)));
+        }
+        if online && support.custom {
+            return Err(json_error(409, upgrade_reason_text("custom")));
+        }
+        if !online && !support.package.is_empty() {
+            return Err(json_error(409, upgrade_reason_text("package")));
+        }
+        if self
+            .upgrading
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(json_error(409, "正在升级中，请稍候"));
+        }
+        Ok(support)
+    }
+
+    fn upgrade_runtime(&self, app: &App, support: UpgradeSupport) -> UpgradeRuntime {
+        let deps = self
+            .upgrade_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        UpgradeRuntime {
+            state: Arc::clone(&self.upgrade_state),
+            cancel: Arc::clone(&self.upgrade_cancel),
+            upgrading: Arc::clone(&self.upgrading),
+            deps,
+            proxy: app.settings().update_proxy.clone(),
+            logs: Arc::clone(&app.logs),
+            restart: self.restart.clone(),
+            support,
+            current: current_upgrade_version(),
+        }
+    }
+
+    /// `POST /api/system/upgrade`：立即返回 checking 快照，后台执行在线升级。
+    fn handle_upgrade(&self, app: &App) -> Response {
+        if let Some(response) = self.upgrade_write_guard() {
+            return response;
+        }
+        let support = match self.begin_upgrade(app, true) {
+            Ok(support) => support,
+            Err(response) => return response,
+        };
+        let deps = self
+            .upgrade_deps
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let runtime = self.upgrade_runtime(app, support);
+        let cancel = Arc::new(AtomicBool::new(false));
+        upgrade_set_cancel(&runtime, Some(Arc::clone(&cancel)));
+        let started = update_format_rfc3339((deps.now)());
+        self.set_upgrade_state(|state| {
+            *state = UpgradeStatus {
+                state: "checking".to_owned(),
+                from: current_upgrade_version(),
+                started_at: started,
+                ..UpgradeStatus::default()
+            };
+        });
+        let snapshot = self.upgrade_state_snapshot();
+        thread::spawn(move || run_upgrade(runtime, cancel));
+        Response::json(
+            202,
+            serde_json::to_string(&snapshot).expect("UpgradeStatus 序列化不会失败"),
+        )
+    }
+
+    /// `GET /api/system/upgrade/status`：返回在线升级进度快照。
+    fn handle_upgrade_status(&self) -> Response {
+        let state = self.upgrade_state_snapshot();
+        json_response(serde_json::to_value(state).expect("UpgradeStatus 序列化不会失败"))
+    }
+
+    /// `POST /api/system/upgrade/cancel`：只允许在替换可执行文件之前取消。
+    fn handle_upgrade_cancel(&self) -> Response {
+        let (state, cancel) = {
+            let state = self.upgrade_state_snapshot();
+            let cancel = self
+                .upgrade_cancel
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            (state.state, cancel)
+        };
+        match state.as_str() {
+            "checking" | "downloading" | "verifying" => {
+                if let Some(cancel) = cancel {
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                json_response(json!({"ok": true}))
+            }
+            "installing" | "restarting" => json_error(409, "正在安装新版本，无法取消"),
+            _ => json_error(409, "当前没有进行中的在线升级"),
+        }
+    }
+
+    /// `POST /api/system/upgrade/upload`：上传发布包或裸二进制，允许回退版本。
+    fn handle_upgrade_upload(&self, app: &App, request: &Request) -> Response {
+        if let Some(response) = self.upgrade_write_guard() {
+            return response;
+        }
+        let support = match self.begin_upgrade(app, false) {
+            Ok(support) => support,
+            Err(response) => return response,
+        };
+        let done = (|| -> Result<Response, Response> {
+            if request.body.len() > UPGRADE_BODY_LIMIT {
+                return Err(json_error(
+                    400,
+                    &format!("升级包超过 {} MB", UPGRADE_ARCHIVE_LIMIT >> 20),
+                ));
+            }
+            let content_type = request.header("content-type").unwrap_or("").to_owned();
+            let boundary = multipart_boundary(&content_type)
+                .ok_or_else(|| json_error(400, "读取上传文件失败: 缺少 multipart 边界"))?;
+            let archive = parse_upgrade_multipart(&request.body, &boundary)
+                .map_err(|error| json_error(400, &error))?;
+            let binary =
+                extract_upgrade_binary(&archive).map_err(|error| json_error(400, &error))?;
+            let deps = self
+                .upgrade_deps
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let exe = PathBuf::from(&support.executable);
+            let to = install_upgrade_binary(&deps, &exe, &binary)
+                .map_err(|error| json_error(400, &error))?;
+            app.logs.push(
+                "warn",
+                "system",
+                format!(
+                    "已升级 {} → {}，旧版本保留为 {}.old，正在重启",
+                    current_upgrade_version(),
+                    to,
+                    exe.display()
+                ),
+            );
+            let response = json_response(json!({
+                "from": current_upgrade_version(),
+                "to": to,
+                "executable": support.executable,
+                "previous": format!("{}.old", support.executable),
+            }));
+            Ok(response)
+        })();
+        match done {
+            Ok(response) => {
+                self.schedule_restart();
+                response
+            }
+            Err(response) => {
+                self.upgrading
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                response
+            }
+        }
     }
 }
 
@@ -8542,14 +9835,15 @@ mod tests {
         has_security_section, is_overlay_iface, listen_exposed, nat_checks, parse_advisories,
         parse_http_date, parse_probe_target, parse_releases, parse_version, port_result,
         public_ip_result, release_base, request_from_public, resolve_enabled, run_probe,
-        run_self_check, summary_has_issue, unix_calendar_parts, unix_now, validate_disabled,
-        version_parsed_in_range, AdvisoryRange, App, AppHandler, GhAdvisory, GhRelease, IfaceAddr,
-        IpFamily, NetTrafficClock, NetTrafficCounter, NetTrafficCounters, NetTrafficLocalParts,
-        NetTrafficRecorder, NetTrafficSource, OnboardingState, Options, PortBindState, ProbeDeps,
-        ProbeFailure, ProbeReason, ProbeTarget, PublicIPResult, ReleaseBrief, RouteStatus,
-        SecurityAdvisory, SelfCheckDeps, Snapshot, UpdateCache, UpdateDeps, ADVISORIES_API,
+        run_self_check, summary_has_issue, unix_calendar_parts, unix_now, upgrade_goarch,
+        upgrade_goos, validate_disabled, version_parsed_in_range, AdvisoryRange, App, AppHandler,
+        GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock, NetTrafficCounter,
+        NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder, NetTrafficSource,
+        OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
+        PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory, SelfCheckDeps, Snapshot,
+        UpdateCache, UpdateDeps, UpgradeDeps, UpgradeSupport, ADVISORIES_API,
         NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
-        UPDATE_CHECK_NAME,
+        UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
     };
     use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
@@ -8566,9 +9860,12 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
+    use std::fs;
     use std::net::IpAddr;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
+    use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn lifecycle_lock() -> MutexGuard<'static, ()> {
@@ -12835,7 +14132,8 @@ mod tests {
             body["advisories"][0]["url"],
             "https://github.com/wangwanjie/gately/security/advisories/GHSA-m6h7-mm5r-r53q"
         );
-        assert_eq!(body["selfUpgrade"], json!({"supported": false}));
+        assert!(body["selfUpgrade"].is_object());
+        assert!(body["selfUpgrade"]["supported"].is_boolean());
 
         let saved = store.load_raw(UPDATE_CHECK_NAME).unwrap().unwrap();
         let saved: Value = serde_json::from_slice(&saved).unwrap();
@@ -13839,5 +15137,359 @@ mod tests {
         assert_eq!(counter.rx, 1234);
         assert_eq!(counter.tx, 5678);
         assert!(super::parse_proc_net_dev_line("  eth0: 1 2").is_none());
+    }
+
+    // ---------- /api/system/upgrade ----------
+
+    struct UpgradeFixture {
+        handler: AppHandler,
+        session: String,
+        viewer: String,
+        token: String,
+        exe: PathBuf,
+        restarts: Arc<AtomicUsize>,
+    }
+
+    fn upgrade_fixture() -> UpgradeFixture {
+        let fixtures = auth_fixtures();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-upgrade-test-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("gately");
+        fs::write(&exe, b"old-binary").unwrap();
+        fixtures.handler.set_upgrade_support(UpgradeSupport {
+            supported: true,
+            executable: exe.to_string_lossy().into_owned(),
+            ..UpgradeSupport::default()
+        });
+        fixtures.handler.allow_upgrade_with_default_password(true);
+        let restarts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&restarts);
+        UpgradeFixture {
+            handler: fixtures.handler.with_restart(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+            session: fixtures.session,
+            viewer: fixtures.viewer,
+            token: fixtures.status_token,
+            exe,
+            restarts,
+        }
+    }
+
+    fn upgrade_release_body(tag: &str, asset_name: &str, size: usize) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "tag_name": tag,
+            "assets": [
+                {"name": asset_name, "browser_download_url": "https://example.test/pkg", "size": size},
+                {"name": "checksums.txt", "browser_download_url": "https://example.test/sums", "size": 64},
+                {"name": "checksums.txt.minisig", "browser_download_url": "https://example.test/sig", "size": 32},
+            ],
+        }))
+        .unwrap()
+    }
+
+    fn upgrade_deps_for(
+        release: Vec<u8>,
+        asset_name: String,
+        package: Vec<u8>,
+        version: &'static str,
+        release_delay: Duration,
+    ) -> UpgradeDeps {
+        let checksum = format!("{}  {asset_name}\n", super::sha256_hex(&package)).into_bytes();
+        let package = Arc::new(package);
+        UpgradeDeps {
+            fetch: Arc::new(move |url, _proxy| match url {
+                UPGRADE_RELEASE_API => {
+                    if !release_delay.is_zero() {
+                        thread::sleep(release_delay);
+                    }
+                    Ok((200, release.clone()))
+                }
+                "https://example.test/sums" => Ok((200, checksum.clone())),
+                "https://example.test/sig" => Ok((200, b"fake signature".to_vec())),
+                "https://example.test/pkg" => Ok((200, package.as_ref().clone())),
+                other => Err(format!("unexpected url: {other}")),
+            }),
+            probe: Arc::new(move |_path| Ok(version.to_owned())),
+            verify: Arc::new(|_checksums, _signature| Ok("512082B4037581F0".to_owned())),
+            install_package: Arc::new(|_manager, _data| Ok(())),
+            now: Arc::new(SystemTime::now),
+        }
+    }
+
+    fn wait_for_upgrade_state(handler: &AppHandler, session: &str, wanted: &[&str]) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let body =
+                json_body(&handler.handle(&bearer("GET", "/api/system/upgrade/status", session)));
+            let state = body["state"].as_str().unwrap_or("");
+            if wanted.contains(&state) {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待升级状态 {:?} 超时，当前状态 {state}",
+                wanted
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn upgrade_endpoints_reject_tokens_readonly_and_anonymous() {
+        let fixture = upgrade_fixture();
+        let initial = json_body(&fixture.handler.handle(&bearer(
+            "GET",
+            "/api/system/upgrade/status",
+            &fixture.session,
+        )));
+        assert_eq!(initial["state"], "");
+        assert_eq!(initial["downloaded"], 0);
+        assert_eq!(initial["total"], 0);
+        for path in [
+            "/api/system/upgrade",
+            "/api/system/upgrade/cancel",
+            "/api/system/upgrade/upload",
+        ] {
+            assert_eq!(
+                fixture.handler.handle(&Request::new("POST", path)).status,
+                401
+            );
+            assert_eq!(
+                fixture
+                    .handler
+                    .handle(&bearer("POST", path, &fixture.token))
+                    .status,
+                403
+            );
+            assert_eq!(
+                fixture
+                    .handler
+                    .handle(&bearer("POST", path, &fixture.viewer))
+                    .status,
+                403
+            );
+        }
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&Request::new("GET", "/api/system/upgrade/status"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/system/upgrade/status", &fixture.token))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer(
+                    "GET",
+                    "/api/system/upgrade/status",
+                    &fixture.viewer
+                ))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn upgrade_post_and_default_password_guard() {
+        let fixtures = auth_fixtures();
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixtures.session));
+        assert_eq!(response.status, 403);
+        assert!(json_body(&response)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("默认密码"));
+    }
+
+    #[test]
+    fn upgrade_online_downloads_verifies_installs_and_schedules_restart() {
+        let fixture = upgrade_fixture();
+        let package = b"new-binary".to_vec();
+        let asset = format!(
+            "gately_v0.2.0_{}_{}.tar.gz",
+            upgrade_goos(),
+            upgrade_goarch()
+        );
+        let release = upgrade_release_body("v0.2.0", &asset, package.len());
+        fixture.handler.set_upgrade_deps(upgrade_deps_for(
+            release,
+            asset,
+            package.clone(),
+            "v0.2.0",
+            Duration::ZERO,
+        ));
+        let accepted =
+            fixture
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixture.session));
+        assert_eq!(accepted.status, 202);
+        let initial = json_body(&accepted);
+        assert_eq!(initial["state"], "checking");
+        assert_eq!(initial["from"], "v0.1.0");
+        assert!(!initial["startedAt"].as_str().unwrap_or("").is_empty());
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixture.session))
+                .status,
+            409
+        );
+        let final_state = wait_for_upgrade_state(
+            &fixture.handler,
+            &fixture.session,
+            &["restarting", "failed", "canceled"],
+        );
+        assert_eq!(final_state["state"], "restarting");
+        assert_eq!(final_state["to"], "v0.2.0");
+        assert_eq!(final_state["downloaded"], package.len());
+        assert_eq!(final_state["total"], package.len());
+        assert_eq!(fs::read(&fixture.exe).unwrap(), package);
+        assert_eq!(
+            fs::read(format!("{}.old", fixture.exe.display())).unwrap(),
+            b"old-binary"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fixture.restarts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fixture.restarts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn upgrade_cancel_marks_canceled_and_releases_lock() {
+        let fixture = upgrade_fixture();
+        let package = b"new-binary".to_vec();
+        let asset = format!(
+            "gately_v0.2.0_{}_{}.tar.gz",
+            upgrade_goos(),
+            upgrade_goarch()
+        );
+        let release = upgrade_release_body("v0.2.0", &asset, package.len());
+        fixture.handler.set_upgrade_deps(upgrade_deps_for(
+            release,
+            asset,
+            package,
+            "v0.2.0",
+            Duration::from_millis(400),
+        ));
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixture.session))
+                .status,
+            202
+        );
+        let canceled = fixture.handler.handle(&bearer(
+            "POST",
+            "/api/system/upgrade/cancel",
+            &fixture.session,
+        ));
+        assert_eq!(canceled.status, 200);
+        assert_eq!(json_body(&canceled)["ok"], true);
+        let state = wait_for_upgrade_state(
+            &fixture.handler,
+            &fixture.session,
+            &["canceled", "failed", "restarting"],
+        );
+        assert_eq!(state["state"], "canceled");
+        assert_eq!(state["error"].as_str().unwrap_or(""), "");
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer(
+                    "POST",
+                    "/api/system/upgrade/cancel",
+                    &fixture.session
+                ))
+                .status,
+            409
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixture.session))
+                .status,
+            202
+        );
+    }
+
+    #[test]
+    fn upgrade_upload_accepts_bare_binary_and_allows_downgrade() {
+        let fixture = upgrade_fixture();
+        fixture.handler.set_upgrade_deps(UpgradeDeps {
+            fetch: Arc::new(|_url, _proxy| Err("上传升级不应访问网络".to_owned())),
+            probe: Arc::new(|_path| Ok("v0.0.9".to_owned())),
+            verify: Arc::new(|_checksums, _signature| Ok("512082B4037581F0".to_owned())),
+            install_package: Arc::new(|_manager, _data| Ok(())),
+            now: Arc::new(SystemTime::now),
+        });
+        let boundary = "----gately-upgrade-test";
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"gately\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(b"new-binary");
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut request = bearer("POST", "/api/system/upgrade/upload", &fixture.session);
+        request.headers.push((
+            "content-type".into(),
+            format!("multipart/form-data; boundary={boundary}"),
+        ));
+        request.body = body;
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["from"], "v0.1.0");
+        assert_eq!(body["to"], "v0.0.9");
+        assert_eq!(body["executable"], fixture.exe.to_string_lossy().as_ref());
+        assert_eq!(
+            body["previous"],
+            format!("{}.old", fixture.exe.to_string_lossy())
+        );
+        assert_eq!(fs::read(&fixture.exe).unwrap(), b"new-binary");
+    }
+
+    #[test]
+    fn upgrade_rejects_custom_build_and_package_upload() {
+        let fixture = upgrade_fixture();
+        fixture.handler.set_upgrade_support(UpgradeSupport {
+            supported: true,
+            executable: fixture.exe.to_string_lossy().into_owned(),
+            custom: true,
+            ..UpgradeSupport::default()
+        });
+        let response =
+            fixture
+                .handler
+                .handle(&bearer("POST", "/api/system/upgrade", &fixture.session));
+        assert_eq!(response.status, 409);
+        assert!(json_body(&response)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("build.gately.cn"));
+        fixture.handler.set_upgrade_support(UpgradeSupport {
+            supported: true,
+            executable: fixture.exe.to_string_lossy().into_owned(),
+            package: "opkg".to_owned(),
+            ..UpgradeSupport::default()
+        });
+        let response = fixture
+            .handler
+            .handle(&Request::new("POST", "/api/system/upgrade/upload"));
+        assert_eq!(response.status, 401);
     }
 }
