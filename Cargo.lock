@@ -342,6 +342,7 @@ dependencies = [
  "gately-banlist",
  "gately-config",
  "gately-core",
+ "gately-events",
  "gately-ftp",
  "gately-geoip",
  "gately-http",

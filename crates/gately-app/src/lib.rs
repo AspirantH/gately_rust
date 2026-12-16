@@ -465,7 +465,7 @@ impl AppHandler {
 
     /// 中心请求审计，对应 Go `audit.Log.Middleware`：只记经认证（有 identity）的 `/api/` 请求。
     /// 变更类方法与敏感读取才记，公开路由与 401/403 拒绝的请求天然不记。
-    /// 缺口：WebSocket 升级（101）走 `websocket()`，不经过这里，本版未记。
+    /// WebSocket 升级不经过这里，由 `websocket()` 在握手成功后按 101 单独记录。
     fn record_api_audit(&self, request: &Request, response: &Response) {
         let Some(identity) = request.identity.as_ref() else {
             return;
@@ -501,8 +501,32 @@ impl AppHandler {
         });
     }
 
+    /// WebSocket 升级审计：Go 的 statusWriter 在 Hijack 后把状态码固定为 101，
+    /// 中间件只对敏感 GET 路径记录。这里在确认拿到长连接后写同一条 access 记录。
+    fn record_websocket_audit(&self, request: &Request) {
+        let Some(identity) = request.identity.as_ref() else {
+            return;
+        };
+        let path = self.auth_path(request);
+        if !path.starts_with("/api/") || !audit_api::sensitive_read(&path) {
+            return;
+        }
+        self.audit.record(audit_api::AuditEntry {
+            time: String::new(),
+            actor: identity.user.clone(),
+            ip: access_remote_addr(request),
+            via: String::new(),
+            category: audit_api::CATEGORY_ACCESS.to_owned(),
+            module: audit_api::module_of(&path),
+            method: request.method.to_ascii_uppercase(),
+            path,
+            status: 101,
+            detail: String::new(),
+        });
+    }
+
     /// 显式登录/登出审计：这些是公开路由，中心链因没有 identity 不会重复记录。
-    /// 缺口：passkey / third / fnOS / gateway / cli 的显式登录点未接。
+    /// 缺口：third / fnOS / gateway / cli 的显式登录点尚无对应认证入口。
     fn record_login_audit(
         &self,
         actor: String,
@@ -1054,11 +1078,27 @@ impl AppHandler {
         };
         let session = match result {
             Ok(session) => session,
-            Err(error) if matches!(error, AuthError::Locked | AuthError::Busy) => {
-                return json_error(429, &error.to_string())
+            Err(error) => {
+                let throttled = matches!(&error, AuthError::Locked | AuthError::Busy);
+                let message = error.to_string();
+                // 与 Go 一致：429 响应仍以 401 写入审计，限流错误只改 HTTP 状态。
+                self.record_login_audit(
+                    username,
+                    401,
+                    &message,
+                    "/api/login/passkey/finish",
+                    request,
+                );
+                return json_error(if throttled { 429 } else { 401 }, &message);
             }
-            Err(error) => return json_error(401, &error.to_string()),
         };
+        self.record_login_audit(
+            username.clone(),
+            200,
+            "Passkey 登录",
+            "/api/login/passkey/finish",
+            request,
+        );
         let mut response = json_response(json!({
             "username": username,
             "expires": rfc3339_from_unix(session.expires),
@@ -2657,12 +2697,19 @@ impl Handler for AppHandler {
             let confirm = response.headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case(WEBSOCKET_HEADER) && value == "confirm"
             });
-            return confirm.then(|| one_shot_websocket(response.body));
+            if !confirm {
+                return None;
+            }
+            self.record_websocket_audit(&request);
+            return Some(one_shot_websocket(response.body));
         }
-        self.app
+        let connection = self
+            .app
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .websocket(&request)
+            .websocket(&request)?;
+        self.record_websocket_audit(&request);
+        Some(connection)
     }
 }
 
@@ -13832,6 +13879,91 @@ mod tests {
     }
 
     #[test]
+    fn audit_writer_records_passkey_login_success_and_failure() {
+        let fixtures = auth_fixtures();
+        let key = SoftKey::new();
+
+        let reg_begin = fixtures.handler.handle(&passkey_bearer(
+            "POST",
+            "/api/account/passkeys/begin",
+            &fixtures.session,
+        ));
+        assert_eq!(reg_begin.status, 200);
+        let reg_challenge = json_body(&reg_begin)["challenge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let credential = key.registration(&reg_challenge, PASSKEY_ORIGIN, PASSKEY_HOST);
+        let registered = fixtures.handler.handle(&passkey_bearer_json(
+            "POST",
+            "/api/account/passkeys",
+            &fixtures.session,
+            json!({
+                "name": "audit",
+                "password": DEFAULT_PASSWORD,
+                "challenge": reg_challenge,
+                "credential": credential,
+            }),
+        ));
+        assert_eq!(registered.status, 200);
+
+        let bad_begin = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(bad_begin.status, 200);
+        let bad_challenge = json_body(&bad_begin)["challenge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bad_finish = fixtures.handler.handle(&passkey_public_json(
+            "POST",
+            "/api/login/passkey/finish",
+            json!({"challenge": bad_challenge, "credential": {"id": "missing"}}),
+        ));
+        assert_eq!(bad_finish.status, 401);
+
+        let ok_begin = fixtures
+            .handler
+            .handle(&passkey_public("POST", "/api/login/passkey/begin"));
+        assert_eq!(ok_begin.status, 200);
+        let ok_challenge = json_body(&ok_begin)["challenge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let assertion = key.assertion(&ok_challenge, PASSKEY_ORIGIN, PASSKEY_HOST, 1);
+        let finished = fixtures.handler.handle(&passkey_public_json(
+            "POST",
+            "/api/login/passkey/finish",
+            json!({"challenge": ok_challenge, "credential": assertion}),
+        ));
+        assert_eq!(finished.status, 200);
+
+        let body = json_body(&fixtures.handler.handle(&audit_bearer_request(
+            "category=login&q=passkey&limit=10",
+            &fixtures.session,
+        )));
+        assert_eq!(body["total"], 2);
+        let entries = body["entries"].as_array().unwrap();
+        let failure = entries
+            .iter()
+            .find(|entry| entry["status"].as_i64() == Some(401))
+            .unwrap();
+        assert_eq!(failure["actor"], "admin");
+        assert_eq!(failure["ip"], "1.2.3.4");
+        assert_eq!(failure["path"], "/api/login/passkey/finish");
+        assert_eq!(failure["method"], "POST");
+        assert!(!failure["detail"].as_str().unwrap().is_empty());
+        let success = entries
+            .iter()
+            .find(|entry| entry["status"].as_i64() == Some(200))
+            .unwrap();
+        assert_eq!(success["actor"], "admin");
+        assert_eq!(success["detail"], "Passkey 登录");
+        assert_eq!(success["path"], "/api/login/passkey/finish");
+        assert_eq!(success["method"], "POST");
+    }
+
+    #[test]
     fn passkey_name_validation_and_challenge_limits() {
         let fixtures = auth_fixtures();
         let key = SoftKey::new();
@@ -19193,6 +19325,172 @@ mod tests {
         }
         let result = audit_search(&dir, &AuditQuery::default());
         assert_eq!(result.total, 100);
+    }
+
+    fn audit_notice_for_actor(
+        receiver: &std::sync::mpsc::Receiver<gately_events::Notice>,
+        actor: &str,
+    ) -> Option<gately_events::Notice> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match receiver.recv_timeout(remaining) {
+                Ok(notice) if notice.fields.get("actor").map(String::as_str) == Some(actor) => {
+                    return Some(notice)
+                }
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn audit_writer_publishes_change_and_access_notices_but_not_login() {
+        let dir = temp_config_dir("audit-write-notices");
+        let log = AuditLog::new(&dir);
+        let receiver = gately_events::subscribe_notices();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let stamp = "2026-12-16T01:02:03Z";
+
+        let change_actor = format!("notice-change-{nanos}");
+        log.record(AuditEntry {
+            time: stamp.to_owned(),
+            actor: change_actor.clone(),
+            ip: "1.2.3.4".to_owned(),
+            via: String::new(),
+            category: "change".to_owned(),
+            module: String::new(),
+            method: "POST".to_owned(),
+            path: "/api/tokens".to_owned(),
+            status: 200,
+            detail: String::new(),
+        });
+        let change = audit_notice_for_actor(&receiver, &change_actor).unwrap();
+        assert_eq!(change.typ, "audit.change");
+        assert_eq!(change.level, "info");
+        assert_eq!(change.title, "管理后台配置变更");
+        assert_eq!(change.source, "管理后台");
+        assert_eq!(change.time, stamp);
+        assert_eq!(
+            change.message,
+            format!("{change_actor} 从 1.2.3.4 执行 POST /api/tokens（状态 200）")
+        );
+        assert_eq!(change.fields["actor"], change_actor);
+        assert_eq!(change.fields["ip"], "1.2.3.4");
+        assert_eq!(change.fields["method"], "POST");
+        assert_eq!(change.fields["path"], "/api/tokens");
+
+        let access_actor = format!("notice-access-{nanos}");
+        log.record(AuditEntry {
+            time: stamp.to_owned(),
+            actor: access_actor.clone(),
+            ip: "5.6.7.8".to_owned(),
+            via: String::new(),
+            category: "access".to_owned(),
+            module: String::new(),
+            method: "GET".to_owned(),
+            path: "/api/system/backup".to_owned(),
+            status: 200,
+            detail: String::new(),
+        });
+        let access = audit_notice_for_actor(&receiver, &access_actor).unwrap();
+        assert_eq!(access.typ, "audit.access");
+        assert_eq!(access.level, "warn");
+        assert_eq!(access.title, "管理后台访问敏感内容");
+        assert_eq!(access.fields["path"], "/api/system/backup");
+
+        let login_actor = format!("notice-login-{nanos}");
+        log.record(AuditEntry {
+            time: stamp.to_owned(),
+            actor: login_actor.clone(),
+            ip: "9.10.11.12".to_owned(),
+            via: String::new(),
+            category: "login".to_owned(),
+            module: String::new(),
+            method: "POST".to_owned(),
+            path: "/api/login".to_owned(),
+            status: 200,
+            detail: "密码登录".to_owned(),
+        });
+        assert!(audit_notice_for_actor(&receiver, &login_actor).is_none());
+    }
+
+    struct AuditWebSocketModule;
+
+    impl Module for AuditWebSocketModule {
+        fn id(&self) -> &'static str {
+            "wsprobe"
+        }
+
+        fn title(&self) -> &'static str {
+            "wsprobe"
+        }
+
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn routes(&self) -> Vec<Route> {
+            vec![Route::new("GET", "ws")]
+        }
+
+        fn websocket(&self, _: &Request) -> Option<Arc<dyn gately_module::WebSocketConnection>> {
+            Some(gately_http::one_shot_websocket("probe"))
+        }
+    }
+
+    #[test]
+    fn audit_writer_records_successful_websocket_upgrade_only() {
+        let dir = temp_config_dir("audit-write-websocket");
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        let admin = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let tokens = TokenManager::open(store, &[]).unwrap();
+        let mut options = Options::new(dir);
+        options.modules = vec![Box::new(AuditWebSocketModule)];
+        let handler = AppHandler::with_managers(App::new(options).unwrap(), accounts, tokens);
+
+        let mut request = bearer("GET", "/api/wsprobe/ws", &admin);
+        request
+            .headers
+            .push(("x-forwarded-for".to_owned(), "5.6.7.8".to_owned()));
+        assert!(handler.websocket(&request).is_some());
+        assert!(handler
+            .websocket(&bearer("GET", "/api/wsprobe/missing", &admin))
+            .is_none());
+        assert!(handler
+            .websocket(&Request::new("GET", "/api/wsprobe/ws"))
+            .is_none());
+
+        let body = json_body(&handler.handle(&audit_bearer_request("limit=10", &admin)));
+        assert_eq!(body["total"], 1);
+        let entry = &body["entries"][0];
+        assert_eq!(entry["category"], "access");
+        assert_eq!(entry["actor"], "admin");
+        assert_eq!(entry["ip"], "5.6.7.8");
+        assert_eq!(entry["module"], "wsprobe");
+        assert_eq!(entry["method"], "GET");
+        assert_eq!(entry["path"], "/api/wsprobe/ws");
+        assert_eq!(entry["status"], 101);
     }
 
     // ---------- 批 H5：POST /api/import/lucky ----------

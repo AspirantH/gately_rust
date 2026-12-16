@@ -7,13 +7,15 @@
 //! 写入侧对应 Go `audit.Log.Record`：按 JSON Lines 追加到 `audit.log`，超过 5 MiB 轮转；
 //! 写入失败一律静默丢弃，绝不影响业务请求。分类与过滤规则与 Go 的 Middleware 一致。
 //!
-//! 本版缺口：gately-events 的 audit.change / audit.access 通知 hook 未接；WebSocket 升级
-//! 101 不经中心 handle，未记；passkey / third / fnOS / gateway / cli 的显式登录记录未接。
+//! 写盘后按 Go `publishAudit` 把 change/access 记录发布到 gately-events；login 类不发通知。
+//! 本版剩余缺口：third / fnOS / gateway / cli 的显式登录记录尚无对应认证入口。
 
 use super::{query_param, update_format_rfc3339, update_parse_rfc3339, App, AppHandler, Response};
+use gately_events::Notice;
 use gately_module::Request;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -53,6 +55,37 @@ pub(crate) const CATEGORY_LOGIN: &str = "login";
 pub(crate) const CATEGORY_CHANGE: &str = "change";
 pub(crate) const CATEGORY_ACCESS: &str = "access";
 
+/// 对应 Go `internal/app/audit.go` 的 `publishAudit`：只通知 change/access，login 不发布。
+fn publish_audit(entry: &AuditEntry) {
+    let (typ, level, title) = match entry.category.as_str() {
+        CATEGORY_CHANGE => ("audit.change", "info", "管理后台配置变更"),
+        CATEGORY_ACCESS => ("audit.access", "warn", "管理后台访问敏感内容"),
+        _ => return,
+    };
+    let message = if entry.method.is_empty() && !entry.detail.is_empty() {
+        entry.detail.clone()
+    } else {
+        format!(
+            "{} 从 {} 执行 {} {}（状态 {}）",
+            entry.actor, entry.ip, entry.method, entry.path, entry.status
+        )
+    };
+    let mut fields = HashMap::with_capacity(4);
+    fields.insert("actor".to_owned(), entry.actor.clone());
+    fields.insert("ip".to_owned(), entry.ip.clone());
+    fields.insert("method".to_owned(), entry.method.clone());
+    fields.insert("path".to_owned(), entry.path.clone());
+    gately_events::publish_notice(Notice {
+        typ: typ.to_owned(),
+        source: "管理后台".to_owned(),
+        level: level.to_owned(),
+        title: title.to_owned(),
+        message,
+        fields,
+        time: entry.time.clone(),
+    });
+}
+
 /// 审计日志写入句柄，对应 Go `audit.Log`。只用自己的 Mutex，不持有 App 全局锁。
 pub(crate) struct AuditLog {
     path: PathBuf,
@@ -86,19 +119,21 @@ impl AuditLog {
         };
         line.push('\n');
 
-        let _guard = self.mu.lock().unwrap_or_else(|error| error.into_inner());
-        self.rotate_locked();
-        let mut options = fs::OpenOptions::new();
-        options.append(true).create(true).write(true);
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let _guard = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            self.rotate_locked();
+            let mut options = fs::OpenOptions::new();
+            options.append(true).create(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            if let Ok(mut file) = options.open(&self.path) {
+                let _ = file.write_all(line.as_bytes());
+            }
         }
-        if let Ok(mut file) = options.open(&self.path) {
-            let _ = file.write_all(line.as_bytes());
-        }
-        // 缺口：Go 的 SetHook（audit.change / audit.access 通知）本版未接。
+        publish_audit(&entry);
     }
 
     /// 与主文件超限后依次后移：audit.log -> audit.log.1 -> .2 -> .3（保留 keep 份）。
