@@ -333,6 +333,7 @@ dependencies = [
 name = "gately-app"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "gately-apitoken",
  "gately-applyhold",
  "gately-auth",

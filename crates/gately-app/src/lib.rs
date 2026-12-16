@@ -444,6 +444,8 @@ impl AppHandler {
                         200,
                         third_login_secrets(&app.settings().third_login).to_string(),
                     )),
+                    "/api/system/backup" => Some(self.handle_backup(&app)),
+                    "/api/system/diagnostics" => Some(self.handle_diagnostics(&app, request)),
                     "/api/account/ui-theme" => match load_ui_theme(app.config_dir()) {
                         Ok(theme) => Some(json_response(serde_json::to_value(theme).unwrap())),
                         Err(error) => Some(json_error(500, &error.0)),
@@ -1024,6 +1026,7 @@ impl AppHandler {
             "/api/account/totp/enable" => Some(self.handle_totp_enable(request)),
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
+            "/api/system/restore" => Some(self.handle_restore(app, request)),
             "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
             "/api/system/selfcheck" => Some(self.handle_self_check(app)),
             "/api/system/public-ip" => Some(self.handle_public_ip_refresh(app)),
@@ -6432,6 +6435,1322 @@ impl AppHandler {
     }
 }
 
+// ---------- 系统备份、诊断与恢复（批 D） ----------
+
+const BACKUP_MAGIC: &[u8] = b"GATELYBK1";
+const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
+const MAX_UPLOAD_FILE: usize = 32 * 1024 * 1024;
+const MAX_RESTORE_TOTAL: usize = 128 * 1024 * 1024;
+const MAX_RESTORE_FILES: usize = 256;
+
+const DIAG_README: &str = "Gately diagnostics bundle / Gately 诊断包\n\
+=========================================\n\
+All files are plain text or JSON. Review them before attaching them to an issue.\n\
+所有文件均为纯文本或 JSON，提交 issue 前请先检查。\n\
+- summary.json: version, OS/arch, uptime and redacted config directory.\n\
+- modules.json: module ids, titles and enabled state.\n\
+- config/*.json: recursively redacted configuration structure.\n\
+- logs/*.log: recent redacted logs (unless ?logs=0 was requested).\n\
+Passwords, tokens, secrets, raw IPs, e-mails, Bearer/Cookie values and local paths are removed.\n\
+密码、令牌、密钥、原始 IP、邮箱、Bearer/Cookie 值与本地路径均会被移除。\n";
+
+const DIAG_SECRET_WORDS: &str = "password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?key|auth[-_]?key|private[-_]?key|authorization|cookie|credential|signature|salt|hash|otp|totp|auth|code|key";
+const DIAG_VERBATIM_KEYS: &[&str] = &[
+    "id",
+    "title",
+    "type",
+    "mode",
+    "protocol",
+    "protocols",
+    "proto",
+    "network",
+    "provider",
+    "kind",
+    "family",
+    "level",
+    "minLevel",
+    "tlsMode",
+    "minTls",
+    "lbPolicy",
+    "authType",
+    "keyType",
+    "method",
+    "format",
+    "countryMode",
+    "proxyMode",
+    "ipMode",
+    "channel",
+    "role",
+    "state",
+    "status",
+    "backendState",
+    "language",
+    "timeZone",
+    "schedule",
+    "repeat",
+    "version",
+    "os",
+    "arch",
+    "scope",
+    "scopes",
+    "tool",
+    "healthStatus",
+    "driver",
+    "contentType",
+    "acme",
+    "restart",
+    "tlsVersion",
+    "shell",
+];
+const DIAG_TIME_KEYS: &[&str] = &[
+    "createdAt",
+    "updatedAt",
+    "lastRun",
+    "nextRun",
+    "lastCheck",
+    "lastSync",
+    "lastAttempt",
+    "nextRetry",
+    "notBefore",
+    "notAfter",
+    "expiresAt",
+    "lastUsedAt",
+    "lastSeen",
+    "lastAction",
+    "lastActive",
+    "started",
+    "finished",
+    "startedAt",
+    "modTime",
+    "time",
+    "sampledAt",
+];
+const DIAG_ADDR_KEYS: &[&str] = &[
+    "listen",
+    "httpsListen",
+    "listenAddress",
+    "listenIp",
+    "bind",
+    "bindAddr",
+    "localAddr",
+    "localIp",
+    "target",
+    "targets",
+    "targetAddresses",
+    "to",
+    "from",
+    "dest",
+    "destination",
+    "upstreams",
+    "addr",
+    "addrs",
+    "serverAddr",
+    "server",
+    "publicAddr",
+    "stunServer",
+    "stunServers",
+    "keepAliveServers",
+    "checkAddr",
+    "upnpGateway",
+    "natpmpGateway",
+    "dashboardAddr",
+    "broadcastIps",
+    "ip",
+    "ips",
+    "ipv4",
+    "ipv6",
+    "lastUsedIP",
+    "ipList",
+    "resolvers",
+    "dnsServers",
+    "dns",
+    "curAddr",
+    "trustedProxies",
+    "realIPFrom",
+    "host",
+    "hostIp",
+    "upnpLocalHost",
+    "upnpControlUrl",
+    "publicHost",
+    "socks5",
+    "proxy",
+    "configDir",
+];
+const DIAG_TEXT_KEYS: &[&str] = &[
+    "error",
+    "lastError",
+    "ipError",
+    "message",
+    "reason",
+    "lastExit",
+    "warnings",
+    "errors",
+    "summary",
+];
+
+impl AppHandler {
+    /// `GET /api/system/backup`：把配置目录顶层 JSON 原样打包下载。
+    fn handle_backup(&self, app: &App) -> Response {
+        let now = unix_now();
+        let files = match collect_top_level_json(app.config_dir()) {
+            Ok(files) => files,
+            Err(error) => return json_error(500, &error),
+        };
+        let zip = match zip_build(files) {
+            Ok(zip) => zip,
+            Err(error) => return json_error(500, &error),
+        };
+        let label = backup_label();
+        let stamp = format_stamp(now, false);
+        let filename = if label.is_empty() {
+            format!("gately-backup-{stamp}.zip")
+        } else {
+            format!("gately-backup-{label}-{stamp}.zip")
+        };
+        let mut response = Response::new(200, zip);
+        response.headers.extend([
+            ("content-type".to_owned(), "application/zip".to_owned()),
+            (
+                "content-disposition".to_owned(),
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            ("cache-control".to_owned(), "no-store".to_owned()),
+        ]);
+        app.logs()
+            .push("info", "system", "已导出配置备份".to_owned());
+        response
+    }
+
+    /// `GET /api/system/diagnostics`：预览脱敏后的文件列表，或下载脱敏诊断包。
+    fn handle_diagnostics(&self, app: &App, request: &Request) -> Response {
+        let include_logs = query_param(&request.query, "logs").as_deref() != Some("0");
+        let preview = query_param(&request.query, "preview").as_deref() == Some("1");
+        let files = match build_diagnostics(app, include_logs) {
+            Ok(files) => files,
+            Err(error) => return json_error(500, &format!("生成诊断包失败: {error}")),
+        };
+        if preview {
+            let items: Vec<Value> = files
+                .iter()
+                .map(|(name, data)| {
+                    json!({
+                        "name": name,
+                        "size": data.len(),
+                        "content": String::from_utf8_lossy(data),
+                    })
+                })
+                .collect();
+            return json_response(json!({ "files": items }));
+        }
+        let zip = match zip_build(files) {
+            Ok(zip) => zip,
+            Err(error) => return json_error(500, &format!("生成诊断包失败: {error}")),
+        };
+        let filename = format!("gately-diagnostics-{}.zip", format_stamp(unix_now(), true));
+        let mut response = Response::new(200, zip);
+        response.headers.extend([
+            ("content-type".to_owned(), "application/zip".to_owned()),
+            (
+                "content-disposition".to_owned(),
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            ("cache-control".to_owned(), "no-store".to_owned()),
+        ]);
+        app.logs().push("info", "system", "已导出诊断包".to_owned());
+        response
+    }
+
+    /// `POST /api/system/restore`：解析 multipart 备份、限流校验后逐文件写回配置。
+    ///
+    /// 简化：加密备份只识别 magic 并返回固定错误，尚未实现 Go 版的 scrypt/AES-GCM 解密；
+    /// `storagePassword` 字段仅作解析，不重建加密挂载口令的本地密钥。
+    fn handle_restore(&self, app: &App, request: &Request) -> Response {
+        if request.body.len() > MAX_UPLOAD_BODY {
+            return json_error(400, "请求体过大");
+        }
+        let content_type = request.header("content-type").unwrap_or("");
+        let boundary = match multipart_boundary(content_type) {
+            Some(boundary) => boundary,
+            None => return json_error(400, "需要 multipart/form-data 请求"),
+        };
+        let form = match parse_multipart(&request.body, &boundary) {
+            Ok(form) => form,
+            Err(error) => return json_error(400, &error),
+        };
+        let mut restored = match parse_backup_zip(&form.file, &form.password) {
+            Ok(files) => files,
+            Err((status, error)) => return json_error(status, &error),
+        };
+        if form.keep_account {
+            restored.remove("account.json");
+            restored.remove("tokens.json");
+            restored.remove("apitoken.json");
+            if let Some(settings) = restored.get_mut("gately.json") {
+                let current = fs::read(app.config_dir().join("gately.json")).unwrap_or_default();
+                let current: Value = serde_json::from_slice(&current).unwrap_or(Value::Null);
+                if let Err(error) = preserve_admin_settings(settings, &current) {
+                    return json_error(400, &error);
+                }
+            }
+            if restored.is_empty() {
+                return json_error(400, "备份中没有可恢复的配置文件，不像是 Gately 的配置备份");
+            }
+        } else if !restored.contains_key("account.json") {
+            return json_error(400, "备份中缺少 account.json，不像是 Gately 的配置备份");
+        }
+        if let Some(account) = restored.get_mut("account.json") {
+            match rotate_session_secret(account) {
+                Ok(()) => {}
+                Err(error) => return json_error(400, &error),
+            }
+        }
+        let previous = match backup_current_config(app.config_dir()) {
+            Ok(path) => path,
+            Err(error) => return json_error(500, &error),
+        };
+        let store = match Store::open(app.config_dir()) {
+            Ok(store) => store,
+            Err(error) => return json_error(500, &error.0),
+        };
+        for (name, value) in &restored {
+            let stem = &name[..name.len() - ".json".len()];
+            let bytes = match serde_json::to_vec_pretty(value) {
+                Ok(bytes) => bytes,
+                Err(error) => return json_error(500, &error.to_string()),
+            };
+            if let Err(error) = store.save_raw(stem, &bytes) {
+                return json_error(500, &format!("写入 {name} 失败: {}", error.0));
+            }
+        }
+        let response = json_response(json!({
+            "restored": restored.len(),
+            "previous": previous.to_string_lossy(),
+        }));
+        app.logs().push(
+            "warn",
+            "system",
+            format!(
+                "已从备份恢复 {} 个配置文件，原配置保存在 {}",
+                restored.len(),
+                previous.to_string_lossy()
+            ),
+        );
+        self.schedule_restart();
+        response
+    }
+}
+
+#[derive(Clone)]
+struct ZipEntry {
+    name: String,
+    method: u16,
+    crc: u32,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    local_offset: usize,
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Result<u16, String> {
+    let bytes = data
+        .get(offset..offset + 2)
+        .ok_or_else(|| "ZIP 数据不完整".to_owned())?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32, String> {
+    let bytes = data
+        .get(offset..offset + 4)
+        .ok_or_else(|| "ZIP 数据不完整".to_owned())?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// 用 std 手写 ZIP 容器，数据区固定使用 deflate（method 8）。
+fn zip_build(files: Vec<(String, Vec<u8>)>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let count = files.len() as u16;
+    let (time, date) = zip_dos_datetime(unix_now());
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > u16::MAX as usize {
+            return Err("ZIP 文件名无效".to_owned());
+        }
+        if data.len() > u32::MAX as usize {
+            return Err("ZIP 文件过大".to_owned());
+        }
+        let crc = crc32(&data);
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&data)
+            .map_err(|error| format!("压缩 {name} 失败: {error}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|error| format!("压缩 {name} 失败: {error}"))?;
+        if compressed.len() > u32::MAX as usize {
+            return Err("ZIP 文件过大".to_owned());
+        }
+        let offset = u32::try_from(out.len()).map_err(|_| "ZIP 文件过大".to_owned())?;
+
+        push_u32(&mut out, 0x0403_4b50);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 8);
+        push_u16(&mut out, time);
+        push_u16(&mut out, date);
+        push_u32(&mut out, crc);
+        push_u32(&mut out, compressed.len() as u32);
+        push_u32(&mut out, data.len() as u32);
+        push_u16(&mut out, name_bytes.len() as u16);
+        push_u16(&mut out, 0);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+
+        push_u32(&mut central, 0x0201_4b50);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 8);
+        push_u16(&mut central, time);
+        push_u16(&mut central, date);
+        push_u32(&mut central, crc);
+        push_u32(&mut central, compressed.len() as u32);
+        push_u32(&mut central, data.len() as u32);
+        push_u16(&mut central, name_bytes.len() as u16);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, 0);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = u32::try_from(out.len()).map_err(|_| "ZIP 文件过大".to_owned())?;
+    out.extend_from_slice(&central);
+    push_u32(&mut out, 0x0605_4b50);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, count); // 调用方数量远小于 u16::MAX
+    push_u16(&mut out, count);
+    push_u32(&mut out, central.len() as u32);
+    push_u32(&mut out, central_offset);
+    push_u16(&mut out, 0);
+    Ok(out)
+}
+
+/// 从 EOCD 与 central directory 解析 ZIP；不依赖本地头中的大小，兼容 Go 写的数据描述符。
+fn zip_read_entries(data: &[u8]) -> Result<Vec<ZipEntry>, String> {
+    if data.len() < 22 {
+        return Err("不是有效的 zip 文件".to_owned());
+    }
+    let scan_start = data.len().saturating_sub(22 + 65_535);
+    let mut eocd = None;
+    for offset in (scan_start..=data.len() - 22).rev() {
+        if data[offset..offset + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd = Some(offset);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or_else(|| "不是有效的 zip 文件".to_owned())?;
+    let total = read_u16(data, eocd + 10)? as usize;
+    let central_size = read_u32(data, eocd + 12)? as usize;
+    let mut cursor = read_u32(data, eocd + 16)? as usize;
+    let central_end = cursor
+        .checked_add(central_size)
+        .ok_or_else(|| "ZIP central directory 无效".to_owned())?;
+    if central_end > eocd || total > MAX_RESTORE_FILES {
+        return Err("ZIP central directory 无效".to_owned());
+    }
+    let mut entries = Vec::with_capacity(total);
+    for _ in 0..total {
+        if read_u32(data, cursor)? != 0x0201_4b50 {
+            return Err("ZIP central directory 无效".to_owned());
+        }
+        let flags = read_u16(data, cursor + 8)?;
+        if flags & 1 != 0 {
+            return Err("不支持加密的 ZIP 条目".to_owned());
+        }
+        let method = read_u16(data, cursor + 10)?;
+        let crc = read_u32(data, cursor + 16)?;
+        let compressed_size = read_u32(data, cursor + 20)? as usize;
+        let uncompressed_size = read_u32(data, cursor + 24)? as usize;
+        let name_len = read_u16(data, cursor + 28)? as usize;
+        let extra_len = read_u16(data, cursor + 30)? as usize;
+        let comment_len = read_u16(data, cursor + 32)? as usize;
+        let local_offset = read_u32(data, cursor + 42)? as usize;
+        let name_start = cursor + 46;
+        let name_bytes = data
+            .get(name_start..name_start + name_len)
+            .ok_or_else(|| "ZIP 文件名不完整".to_owned())?;
+        let name = String::from_utf8(name_bytes.to_vec())
+            .map_err(|_| "ZIP 文件名不是 UTF-8".to_owned())?;
+        cursor = name_start
+            .checked_add(name_len + extra_len + comment_len)
+            .ok_or_else(|| "ZIP central directory 无效".to_owned())?;
+        entries.push(ZipEntry {
+            name,
+            method,
+            crc,
+            compressed_size,
+            uncompressed_size,
+            local_offset,
+        });
+    }
+    Ok(entries)
+}
+
+fn zip_entry_bytes<'a>(data: &'a [u8], entry: &ZipEntry) -> Result<&'a [u8], String> {
+    if read_u32(data, entry.local_offset)? != 0x0403_4b50 {
+        return Err("ZIP 本地文件头无效".to_owned());
+    }
+    let name_len = read_u16(data, entry.local_offset + 26)? as usize;
+    let extra_len = read_u16(data, entry.local_offset + 28)? as usize;
+    let start = entry
+        .local_offset
+        .checked_add(30 + name_len + extra_len)
+        .ok_or_else(|| "ZIP 本地文件头无效".to_owned())?;
+    let end = start
+        .checked_add(entry.compressed_size)
+        .ok_or_else(|| "ZIP 数据不完整".to_owned())?;
+    data.get(start..end)
+        .ok_or_else(|| "ZIP 数据不完整".to_owned())
+}
+
+fn zip_extract_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    let compressed = zip_entry_bytes(data, entry)?;
+    let mut out = Vec::with_capacity(entry.uncompressed_size.min(MAX_UPLOAD_FILE));
+    match entry.method {
+        0 => out.extend_from_slice(compressed),
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|error| format!("解压 {} 失败: {error}", entry.name))?;
+        }
+        _ => return Err(format!("不支持的 ZIP 压缩方式: {}", entry.method)),
+    }
+    if out.len() != entry.uncompressed_size || crc32(&out) != entry.crc {
+        return Err(format!("{} 校验失败", entry.name));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn zip_contents(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    for entry in zip_read_entries(data)? {
+        let bytes = zip_extract_entry(data, &entry)?;
+        out.push((entry.name, bytes));
+    }
+    Ok(out)
+}
+
+fn zip_dos_datetime(secs: i64) -> (u16, u16) {
+    let (year, month, day, hour, minute, second) = unix_calendar_parts(secs);
+    let year = year.clamp(1980, 2107) as u16;
+    let time = ((hour as u16) << 11) | ((minute as u16) << 5) | (second as u16 / 2);
+    let date = ((year - 1980) << 9) | ((month as u16) << 5) | day as u16;
+    (time, date)
+}
+
+fn unix_calendar_parts(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let seconds = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year as i32,
+        month as u32,
+        day as u32,
+        (seconds / 3600) as u32,
+        ((seconds % 3600) / 60) as u32,
+        (seconds % 60) as u32,
+    )
+}
+
+#[cfg(unix)]
+fn local_calendar_parts(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    unsafe {
+        let raw = secs as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&raw as *const libc::time_t, &mut tm).is_null() {
+            return unix_calendar_parts(secs);
+        }
+        (
+            tm.tm_year + 1900,
+            tm.tm_mon as u32 + 1,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+            tm.tm_sec as u32,
+        )
+    }
+}
+
+#[cfg(windows)]
+fn local_calendar_parts(_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    struct WinSystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(time: *mut WinSystemTime);
+    }
+    let mut time: WinSystemTime = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut time) };
+    (
+        time.year as i32,
+        time.month as u32,
+        time.day as u32,
+        time.hour as u32,
+        time.minute as u32,
+        time.second as u32,
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_calendar_parts(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    unix_calendar_parts(secs)
+}
+
+fn format_stamp(secs: i64, utc: bool) -> String {
+    let (year, month, day, hour, minute, second) = if utc {
+        unix_calendar_parts(secs)
+    } else {
+        local_calendar_parts(secs)
+    };
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn format_rfc3339_utc(secs: i64) -> String {
+    let (year, month, day, hour, minute, second) = unix_calendar_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn sanitize_backup_label(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    let mut label: String = lower
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '.' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while label.len() > 48 {
+        label.pop();
+    }
+    label.trim_matches(|ch| ch == '-' || ch == '.').to_owned()
+}
+
+fn backup_label() -> String {
+    let label = sanitize_backup_label(&server_name::get());
+    if !label.is_empty() {
+        return label;
+    }
+    sanitize_backup_label(&server_name::hostname())
+}
+
+fn collect_top_level_json(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = fs::read_dir(dir).map_err(|error| format!("读取配置目录失败: {error}"))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("读取配置目录失败: {error}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("读取配置目录失败: {error}"))?;
+        if !file_type.is_file() || entry.path().extension().and_then(|v| v.to_str()) != Some("json")
+        {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let data = fs::read(entry.path()).map_err(|error| format!("读取 {name} 失败: {error}"))?;
+        files.push((name, data));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = &input[index + 1..index + 3];
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    out.push(value);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (url_decode(name) == key).then(|| url_decode(value))
+    })
+}
+
+fn build_diagnostics(app: &App, include_logs: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let redactor = DiagRedactor::new(app.config_dir());
+    let now = unix_now();
+    let mut files = vec![("README.txt".to_owned(), DIAG_README.as_bytes().to_vec())];
+
+    let mut summary = json!({
+        "generatedAt": format_rfc3339_utc(now),
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "uptimeSec": now.saturating_sub(app.started_at),
+        "current": "gately",
+        "configDir": "<config-dir>",
+    });
+    redactor.sanitize_value(&mut summary, "");
+    files.push((
+        "summary.json".to_owned(),
+        serde_json::to_vec_pretty(&summary).map_err(|error| error.to_string())?,
+    ));
+
+    let mut modules: Vec<Value> = app
+        .modules()
+        .iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "title": entry.title,
+                "enabled": entry.enabled,
+            })
+        })
+        .collect();
+    for module in &mut modules {
+        redactor.sanitize_value(module, "");
+    }
+    files.push((
+        "modules.json".to_owned(),
+        serde_json::to_vec_pretty(&modules).map_err(|error| error.to_string())?,
+    ));
+
+    for (name, raw) in collect_top_level_json(app.config_dir())? {
+        let stem = name.trim_end_matches(".json");
+        if matches!(stem, "account" | "tokens" | "apitoken") {
+            continue;
+        }
+        let mut value: Value = match serde_json::from_slice(&raw) {
+            Ok(value) => value,
+            Err(_) => json!({"error": "config file is not valid JSON"}),
+        };
+        redactor.sanitize_value(&mut value, "");
+        let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+        files.push((format!("config/{name}"), bytes));
+    }
+
+    if include_logs {
+        files.push((
+            "logs/system.log".to_owned(),
+            format_diag_logs(&redactor, app.logs()),
+        ));
+        for entry in app.modules() {
+            files.push((
+                format!("logs/{}.log", entry.id),
+                format_diag_logs(&redactor, &entry.logs),
+            ));
+        }
+    }
+    Ok(files)
+}
+
+fn format_diag_logs(redactor: &DiagRedactor, buffer: &LogBuffer) -> Vec<u8> {
+    let entries = buffer.lines(usize::MAX);
+    let skip = entries.len().saturating_sub(1000);
+    let mut out = String::new();
+    for entry in entries.iter().skip(skip) {
+        let time = format_rfc3339_utc(entry.time / 1000);
+        let source = redactor.text(&entry.source);
+        let message = redactor.text(&entry.message).replace('\n', "\n    ");
+        if source.is_empty() {
+            out.push_str(&format!("{time} {} {message}\n", entry.level));
+        } else {
+            out.push_str(&format!("{time} {} [{source}] {message}\n", entry.level));
+        }
+    }
+    out.into_bytes()
+}
+
+struct DiagRegexes {
+    user_path: regex::Regex,
+    url: regex::Regex,
+    email: regex::Regex,
+    kv: regex::Regex,
+    header: regex::Regex,
+    bearer: regex::Regex,
+    basic: regex::Regex,
+    mac: regex::Regex,
+    ipv4: regex::Regex,
+    ipv6: regex::Regex,
+    domain: regex::Regex,
+    long_token: regex::Regex,
+    plain_key: regex::Regex,
+    digit_run: regex::Regex,
+    hex_like: regex::Regex,
+    number_only: regex::Regex,
+    sensitive_key: regex::Regex,
+}
+
+fn diag_regexes() -> &'static DiagRegexes {
+    static RE: OnceLock<DiagRegexes> = OnceLock::new();
+    RE.get_or_init(|| DiagRegexes {
+        user_path: regex::Regex::new(r"(?i)(/Users/|/home/|[A-Za-z]:\\Users\\)[^/\\\s]+")
+            .expect("内置正则不会失败"),
+        url: regex::Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]{1,15})://[^\s"'<>]+"#)
+            .expect("内置正则不会失败"),
+        email: regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+            .expect("内置正则不会失败"),
+        kv: regex::Regex::new(&format!(
+            r#"(?i)([A-Za-z0-9_.-]*(?:{DIAG_SECRET_WORDS})[A-Za-z0-9_-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)"#
+        ))
+        .expect("内置正则不会失败"),
+        header: regex::Regex::new(
+            r#"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie)\b(\s*[:=]\s*)([^\s"'][^\r\n]*)"#,
+        )
+        .expect("内置正则不会失败"),
+        bearer: regex::Regex::new(r"(?i)\bbearer\s+\S+").expect("内置正则不会失败"),
+        basic: regex::Regex::new(r"(?i)\b(basic|digest|negotiate|ntlm)(\s+)([A-Za-z0-9+/._~-]{8,}={0,2})")
+            .expect("内置正则不会失败"),
+        mac: regex::Regex::new(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b")
+            .expect("内置正则不会失败"),
+        ipv4: regex::Regex::new(r"\b\d{1,3}(?:\.\d{1,3}){3}\b").expect("内置正则不会失败"),
+        ipv6: regex::Regex::new(
+            r"[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9]+)?",
+        )
+        .expect("内置正则不会失败"),
+        domain: regex::Regex::new(
+            r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\b",
+        )
+        .expect("内置正则不会失败"),
+        long_token: regex::Regex::new(r"\b[A-Za-z0-9_-]{32,}\b").expect("内置正则不会失败"),
+        plain_key: regex::Regex::new(r"^[A-Za-z][A-Za-z0-9_]{0,39}$")
+            .expect("内置正则不会失败"),
+        digit_run: regex::Regex::new(r"\d{6,}").expect("内置正则不会失败"),
+        hex_like: regex::Regex::new(r"^[0-9a-fA-F]{12,}$").expect("内置正则不会失败"),
+        number_only: regex::Regex::new(r"^\d+$").expect("内置正则不会失败"),
+        sensitive_key: regex::Regex::new(&format!(r"(?i){DIAG_SECRET_WORDS}"))
+            .expect("内置正则不会失败"),
+    })
+}
+
+struct DiagRedactor {
+    literals: Vec<(String, &'static str)>,
+}
+
+impl DiagRedactor {
+    fn new(config_dir: &Path) -> Self {
+        let mut literals = Vec::new();
+        let mut add = |raw: String, replacement: &'static str| {
+            let raw = raw.trim().to_owned();
+            if raw.len() >= 3 {
+                literals.push((raw, replacement));
+            }
+        };
+        add(config_dir.to_string_lossy().into_owned(), "<config-dir>");
+        add(
+            absolute_path(config_dir).to_string_lossy().into_owned(),
+            "<config-dir>",
+        );
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            add(home, "<home>");
+        }
+        add(server_name::hostname(), "<hostname>");
+        add(server_name::custom(), "<server-name>");
+        add(backup_label(), "<server-name>");
+        literals.sort_by_key(|item| std::cmp::Reverse(item.0.len()));
+        Self { literals }
+    }
+
+    fn text(&self, input: &str) -> String {
+        let re = diag_regexes();
+        let mut out = self.replace_literals(input);
+        out = re.user_path.replace_all(&out, "${1}<user>").into_owned();
+        out = re.url.replace_all(&out, "${1}://<url>").into_owned();
+        out = re.email.replace_all(&out, "<email>").into_owned();
+        out = re
+            .header
+            .replace_all(&out, "${1}${2}<redacted>")
+            .into_owned();
+        out = re
+            .bearer
+            .replace_all(&out, "Bearer <redacted>")
+            .into_owned();
+        out = re
+            .basic
+            .replace_all(&out, |caps: &regex::Captures| {
+                if credential_like(&caps[3]) {
+                    format!("{}{}<redacted>", &caps[1], &caps[2])
+                } else {
+                    caps[0].to_owned()
+                }
+            })
+            .into_owned();
+        out = re.kv.replace_all(&out, "${1}${2}<redacted>").into_owned();
+        out = re.mac.replace_all(&out, "<mac>").into_owned();
+        out = re
+            .ipv6
+            .replace_all(&out, |caps: &regex::Captures| {
+                if caps[0].parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+                    "<ipv6>".to_owned()
+                } else {
+                    caps[0].to_owned()
+                }
+            })
+            .into_owned();
+        out = re
+            .ipv4
+            .replace_all(&out, |caps: &regex::Captures| {
+                if caps[0].parse::<IpAddr>().is_ok() {
+                    "<ipv4>".to_owned()
+                } else {
+                    caps[0].to_owned()
+                }
+            })
+            .into_owned();
+        out = re.domain.replace_all(&out, "<domain>").into_owned();
+        out = re.long_token.replace_all(&out, "<secret>").into_owned();
+        self.replace_literals(&out)
+    }
+
+    fn replace_literals(&self, input: &str) -> String {
+        let mut out = input.to_owned();
+        for (from, to) in &self.literals {
+            out = out.replace(from, to);
+        }
+        out
+    }
+
+    fn addr(&self, input: &str) -> String {
+        let raw = input.trim();
+        if raw.is_empty() || raw.parse::<f64>().is_ok() {
+            return self.text(raw);
+        }
+        let (scheme, rest) = match raw.find("://") {
+            Some(index) => (&raw[..index + 3], &raw[index + 3..]),
+            None => ("", raw),
+        };
+        let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        let rest = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|ch| ch.is_ascii_digit()) => {
+                (host, format!(":{port}"))
+            }
+            _ => (rest, String::new()),
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let placeholder = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => {
+                let class = if ip.is_loopback() {
+                    "loopback"
+                } else if ip.is_private() {
+                    "private"
+                } else if ip.is_link_local() {
+                    "linklocal"
+                } else if ip.is_multicast() {
+                    "multicast"
+                } else {
+                    "public"
+                };
+                format!("<ipv4:{class}>")
+            }
+            Ok(IpAddr::V6(_)) => "<ipv6>".to_owned(),
+            Err(_) if host.is_empty() => String::new(),
+            Err(_) => "<host>".to_owned(),
+        };
+        format!("{scheme}{placeholder}{port}")
+    }
+
+    fn sanitize_string(&self, input: &str, key: &str) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        let re = diag_regexes();
+        if key.eq_ignore_ascii_case("configDir") {
+            return "<config-dir>".to_owned();
+        }
+        if re.sensitive_key.is_match(key)
+            && !diag_key_in(DIAG_VERBATIM_KEYS, key)
+            && !diag_key_in(DIAG_TIME_KEYS, key)
+        {
+            return "<redacted>".to_owned();
+        }
+        if diag_key_in(DIAG_VERBATIM_KEYS, key) || diag_key_in(DIAG_TIME_KEYS, key) {
+            return self.text(input);
+        }
+        if diag_key_in(DIAG_ADDR_KEYS, key) {
+            return self.addr(input);
+        }
+        if diag_key_in(DIAG_TEXT_KEYS, key) {
+            return self.text(input);
+        }
+        "<redacted>".to_owned()
+    }
+
+    fn sanitize_value(&self, value: &mut Value, key: &str) {
+        match value {
+            Value::Object(map) => {
+                let mut next = serde_json::Map::new();
+                let mut anonymous = 0;
+                for (name, mut child) in std::mem::take(map) {
+                    let re = diag_regexes();
+                    let valid = re.plain_key.is_match(&name)
+                        && !re.digit_run.is_match(&name)
+                        && !re.hex_like.is_match(&name)
+                        && !re.number_only.is_match(&name);
+                    if valid {
+                        self.sanitize_value(&mut child, &name);
+                        next.insert(name, child);
+                    } else {
+                        anonymous += 1;
+                        self.sanitize_value(&mut child, "");
+                        next.insert(format!("<key-{anonymous}>"), child);
+                    }
+                }
+                *map = next;
+            }
+            Value::Array(items) => {
+                let total = items.len();
+                let mut next: Vec<Value> = std::mem::take(items)
+                    .into_iter()
+                    .take(100)
+                    .map(|mut item| {
+                        self.sanitize_value(&mut item, key);
+                        item
+                    })
+                    .collect();
+                if total > 100 {
+                    next.push(Value::String(format!(
+                        "<{} more items omitted>",
+                        total - 100
+                    )));
+                }
+                *items = next;
+            }
+            Value::String(text) => *text = self.sanitize_string(text, key),
+            Value::Number(_) => {
+                let re = diag_regexes();
+                if re.sensitive_key.is_match(key) && !diag_key_in(DIAG_VERBATIM_KEYS, key) {
+                    *value = Value::String("<redacted>".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn diag_key_in(keys: &[&str], key: &str) -> bool {
+    keys.iter()
+        .any(|candidate| key.eq_ignore_ascii_case(candidate))
+}
+
+fn credential_like(value: &str) -> bool {
+    value.chars().any(|ch| {
+        ch.is_ascii_digit() || ch.is_ascii_uppercase() || ch == '+' || ch == '/' || ch == '='
+    })
+}
+
+fn multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    if !parts
+        .next()?
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return None;
+    }
+    for part in parts {
+        let (name, value) = part.trim().split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        if value.is_empty() {
+            return None;
+        }
+        return Some(value.to_owned());
+    }
+    None
+}
+
+#[derive(Default)]
+struct UploadForm {
+    file: Vec<u8>,
+    password: String,
+    keep_account: bool,
+    storage_password: String,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn disposition_param(value: &str, key: &str) -> Option<String> {
+    for item in value.split(';').skip(1) {
+        let (name, raw) = item.trim().split_once('=')?;
+        if name.trim().eq_ignore_ascii_case(key) {
+            let raw = raw.trim();
+            let raw = raw
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(raw);
+            return Some(raw.replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+    }
+    None
+}
+
+fn parse_multipart(body: &[u8], boundary: &str) -> Result<UploadForm, String> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut cursor = 0;
+    let mut form = UploadForm::default();
+    let mut file_count = 0usize;
+    while let Some(found) = find_bytes(&body[cursor..], &delimiter) {
+        let mut start = cursor + found + delimiter.len();
+        if body.get(start..start + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(start..start + 2) == Some(b"\r\n") {
+            start += 2;
+        } else if body.get(start..start + 1) == Some(b"\n") {
+            start += 1;
+        }
+        let next = find_bytes(&body[start..], &delimiter)
+            .map(|offset| start + offset)
+            .unwrap_or(body.len());
+        let mut end = next;
+        if end >= 2 && &body[end - 2..end] == b"\r\n" {
+            end -= 2;
+        } else if end >= 1 && &body[end - 1..end] == b"\n" {
+            end -= 1;
+        }
+        let part = &body[start..end];
+        let (header_end, separator_len) = find_bytes(part, b"\r\n\r\n")
+            .map(|offset| (offset, 4))
+            .or_else(|| find_bytes(part, b"\n\n").map(|offset| (offset, 2)))
+            .ok_or_else(|| "multipart 片段格式错误".to_owned())?;
+        let headers = String::from_utf8_lossy(&part[..header_end]);
+        let content = &part[header_end + separator_len..];
+        let disposition = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-disposition")
+                    .then_some(value.trim())
+            })
+            .unwrap_or("");
+        let name = disposition_param(disposition, "name").unwrap_or_default();
+        match name.as_str() {
+            "file" => {
+                file_count += 1;
+                if content.len() > MAX_UPLOAD_FILE {
+                    return Err("备份文件超过 32MiB".to_owned());
+                }
+                form.file = content.to_vec();
+            }
+            "password" => form.password = String::from_utf8_lossy(content).into_owned(),
+            "keepAccount" => form.keep_account = String::from_utf8_lossy(content).trim() == "1",
+            "storagePassword" => {
+                form.storage_password = String::from_utf8_lossy(content).into_owned()
+            }
+            _ => {}
+        }
+        cursor = next;
+        if cursor >= body.len() {
+            break;
+        }
+    }
+    if file_count != 1 {
+        return Err("请上传一个备份文件".to_owned());
+    }
+    let _ = &form.storage_password;
+    Ok(form)
+}
+
+fn validate_restore_name(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || !name.ends_with(".json")
+        || name.len() <= ".json".len()
+    {
+        return Err(format!("备份中存在非法条目: {name}"));
+    }
+    let stem = &name[..name.len() - ".json".len()];
+    if !gately_config::valid_name(stem) {
+        return Err(format!("备份中存在非法条目: {name}"));
+    }
+    Ok(name.to_owned())
+}
+
+fn parse_backup_zip(
+    data: &[u8],
+    password: &str,
+) -> Result<std::collections::BTreeMap<String, Value>, (u16, String)> {
+    // 加密备份的明确简化：识别 magic 后不尝试 scrypt/AES 解密。
+    if data.starts_with(BACKUP_MAGIC) {
+        if password.is_empty() {
+            return Err((422, "备份已加密，需要提供备份口令".to_owned()));
+        }
+        return Err((400, "备份口令错误或文件已损坏".to_owned()));
+    }
+    let entries = zip_read_entries(data).map_err(|error| (400, error))?;
+    if entries.len() > MAX_RESTORE_FILES {
+        return Err((400, "备份文件数量过多".to_owned()));
+    }
+    let mut files = std::collections::BTreeMap::new();
+    let mut total = 0usize;
+    for entry in entries {
+        let name = validate_restore_name(&entry.name).map_err(|error| (400, error))?;
+        if files.contains_key(&name) {
+            return Err((400, format!("备份中存在重复条目: {name}")));
+        }
+        if entry.uncompressed_size > MAX_UPLOAD_FILE
+            || total.saturating_add(entry.uncompressed_size) > MAX_RESTORE_TOTAL
+        {
+            return Err((400, "备份解压后过大".to_owned()));
+        }
+        let bytes = zip_extract_entry(data, &entry).map_err(|error| (400, error))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).map_err(|_| (400, format!("{name} 不是有效的 JSON")))?;
+        if !value.is_object() {
+            return Err((400, format!("{name} 不是有效的 JSON")));
+        }
+        files.insert(name, value);
+        total = total.saturating_add(bytes.len());
+    }
+    Ok(files)
+}
+
+fn preserve_admin_settings(settings: &mut Value, current: &Value) -> Result<(), String> {
+    let object = settings
+        .as_object_mut()
+        .ok_or_else(|| "gately.json 格式错误: 不是 JSON 对象".to_owned())?;
+    let current_object = current.as_object();
+    for key in ["thirdLogin", "apiToken"] {
+        if let Some(value) = current_object.and_then(|map| map.get(key)) {
+            object.insert(key.to_owned(), value.clone());
+        } else {
+            object.remove(key);
+        }
+    }
+    Ok(())
+}
+
+fn rotate_session_secret(account: &mut Value) -> Result<(), String> {
+    let object = account
+        .as_object_mut()
+        .ok_or_else(|| "account.json 格式错误: 不是 JSON 对象".to_owned())?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|error| format!("生成会话密钥失败: {error}"))?;
+    let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    object.insert("sessionSecret".to_owned(), Value::String(secret));
+    object.remove("sessionEpoch");
+    object.remove("revoked");
+    Ok(())
+}
+
+fn backup_current_config(dir: &Path) -> Result<PathBuf, String> {
+    let previous = dir.join(format!("backup-{}", format_stamp(unix_now(), false)));
+    fs::create_dir_all(&previous).map_err(|error| format!("创建原配置备份目录失败: {error}"))?;
+    set_permissions_best_effort(&previous, false);
+    for (name, data) in collect_top_level_json(dir)? {
+        let destination = previous.join(&name);
+        fs::write(&destination, data).map_err(|error| format!("备份 {name} 失败: {error}"))?;
+        set_permissions_best_effort(&destination, true);
+    }
+    Ok(previous)
+}
+
+fn set_permissions_best_effort(path: &Path, file: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if file { 0o600 } else { 0o700 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, file);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -10780,5 +12099,435 @@ mod tests {
         let response = handler.handle(&Request::new("GET", "/api/system/update"));
         assert_eq!(response.status, 200);
         assert_eq!(*seen.lock().unwrap(), "http://proxy.example:8080");
+    }
+
+    fn zip_bytes(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+        super::zip_build(
+            files
+                .into_iter()
+                .map(|(name, data)| (name.to_owned(), data))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn multipart_request(archive: Vec<u8>, fields: &[(&str, &str)]) -> Request {
+        let boundary = "----gately-system-test";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"backup.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&archive);
+        body.extend_from_slice(b"\r\n");
+        for (name, value) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let mut request = Request::new("POST", "/api/system/restore");
+        request.headers.push((
+            "content-type".into(),
+            format!("multipart/form-data; boundary={boundary}"),
+        ));
+        request.body = body;
+        request
+    }
+
+    #[test]
+    fn backup_zip_contains_sorted_top_level_configs_and_download_headers() {
+        let dir = temp_config_dir("backup-zip");
+        std::fs::write(dir.join("zeta.json"), br#"{"zeta":true}"#).unwrap();
+        std::fs::write(dir.join("gately.json"), br#"{"gately":true}"#).unwrap();
+        std::fs::write(dir.join("alpha.json"), br#"{"alpha":true}"#).unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested").join("ignored.json"), b"{}").unwrap();
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let response = handler.handle(&Request::new("GET", "/api/system/backup"));
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response_header(&response, "content-type"),
+            Some("application/zip")
+        );
+        assert_eq!(
+            response_header(&response, "cache-control"),
+            Some("no-store")
+        );
+        let disposition = response_header(&response, "content-disposition").unwrap();
+        let name = regex::Regex::new(
+            r#"^attachment; filename="gately-backup-([a-z0-9.-]+-)?\d{8}-\d{6}\.zip"$"#,
+        )
+        .unwrap();
+        assert!(
+            name.is_match(disposition),
+            "unexpected header: {disposition}"
+        );
+
+        let files = super::zip_contents(&response.body).unwrap();
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["alpha.json", "gately.json", "zeta.json"]);
+        assert_eq!(files[0].1, br#"{"alpha":true}"#);
+        assert_eq!(files[1].1, br#"{"gately":true}"#);
+        assert_eq!(files[2].1, br#"{"zeta":true}"#);
+    }
+
+    #[test]
+    fn backup_label_normalizes_and_truncates_server_name() {
+        assert_eq!(super::sanitize_backup_label(" My/服务器! "), "my");
+        assert_eq!(
+            super::sanitize_backup_label(&"A".repeat(80)),
+            "a".repeat(48)
+        );
+        assert_eq!(super::sanitize_backup_label("!!!"), "");
+    }
+
+    #[test]
+    fn system_backup_diagnostics_restore_reject_tokens_and_readonly_accounts() {
+        let fixtures = auth_fixtures();
+        let routes = [
+            ("GET", "/api/system/backup"),
+            ("GET", "/api/system/diagnostics"),
+            ("POST", "/api/system/restore"),
+        ];
+        for (method, path) in routes {
+            assert_eq!(
+                fixtures.handler.handle(&Request::new(method, path)).status,
+                401,
+                "{method} {path} anonymous"
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer(method, path, "invalid"))
+                    .status,
+                401,
+                "{method} {path} invalid token"
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer(method, path, &fixtures.status_token))
+                    .status,
+                403,
+                "{method} {path} API token"
+            );
+            assert_eq!(
+                fixtures
+                    .handler
+                    .handle(&bearer(method, path, &fixtures.viewer))
+                    .status,
+                403,
+                "{method} {path} readonly"
+            );
+        }
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/backup", &fixtures.session))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/diagnostics", &fixtures.session))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/restore", &fixtures.session))
+                .status,
+            400
+        );
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("GET", "/api/system/restore", &fixtures.session))
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn diagnostics_preview_and_zip_redact_secrets_and_honor_logs_zero() {
+        let dir = temp_config_dir("diagnostics");
+        let config = json!({
+            "mode": "tcp",
+            "password": "plain-password-123",
+            "apiToken": "gtl-raw-token-123",
+            "note": "mail alice@example.com from 198.51.100.7",
+        });
+        std::fs::write(
+            dir.join("gately.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        for name in ["account.json", "tokens.json", "apitoken.json"] {
+            std::fs::write(dir.join(name), br#"{"password":"must-not-leak"}"#).unwrap();
+        }
+        let mut opts = Options::new(&dir);
+        opts.modules = vec![Box::new(PingModule)];
+        let app = App::new(opts).unwrap();
+        app.logs().push(
+            "info",
+            "system",
+            "client 203.0.113.9 Bearer abcdefghijklmnop Cookie: session=secret-value".to_owned(),
+        );
+        if let Some(buffer) = app.module_logs("ping") {
+            buffer.push("warn", "ping", "connect 192.0.2.44 from module".to_owned());
+        }
+        let handler = AppHandler::new(app);
+
+        let preview = handler.handle(&log_request("GET", "/api/system/diagnostics", "preview=1"));
+        assert_eq!(preview.status, 200);
+        let value = json_body(&preview);
+        let names: Vec<&str> = value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"README.txt"));
+        assert!(names.contains(&"summary.json"));
+        assert!(names.contains(&"modules.json"));
+        assert!(names.contains(&"config/gately.json"));
+        assert!(names.contains(&"logs/system.log"));
+        assert!(names.contains(&"logs/ping.log"));
+        assert!(!names.iter().any(|name| name.contains("account.json")));
+        assert!(!names.iter().any(|name| name.contains("tokens.json")));
+        assert!(!names.iter().any(|name| name.contains("apitoken.json")));
+
+        let body = String::from_utf8_lossy(&preview.body);
+        for secret in [
+            "plain-password-123",
+            "gtl-raw-token-123",
+            "alice@example.com",
+            "198.51.100.7",
+            "203.0.113.9",
+            "192.0.2.44",
+            "abcdefghijklmnop",
+            "secret-value",
+        ] {
+            assert!(!body.contains(secret), "preview leaked {secret}: {body}");
+        }
+        assert!(!body.contains(&dir.to_string_lossy().into_owned()));
+        assert!(
+            body.contains("<redacted>") || body.contains("<ipv4>"),
+            "preview should show redaction placeholders"
+        );
+
+        let without_logs = handler.handle(&log_request(
+            "GET",
+            "/api/system/diagnostics",
+            "logs=0&preview=1",
+        ));
+        let without_logs_body = json_body(&without_logs);
+        let names: Vec<&str> = without_logs_body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.iter().any(|name| name.starts_with("logs/")));
+        let non_exact = handler.handle(&log_request(
+            "GET",
+            "/api/system/diagnostics",
+            "logs=00&preview=1",
+        ));
+        let non_exact_body = json_body(&non_exact);
+        let names: Vec<&str> = non_exact_body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap())
+            .collect();
+        assert!(names.iter().any(|name| name.starts_with("logs/")));
+
+        let archive = handler.handle(&log_request("GET", "/api/system/diagnostics", ""));
+        assert_eq!(archive.status, 200);
+        assert_eq!(
+            response_header(&archive, "content-type"),
+            Some("application/zip")
+        );
+        assert_eq!(response_header(&archive, "cache-control"), Some("no-store"));
+        let disposition = response_header(&archive, "content-disposition").unwrap();
+        assert!(regex::Regex::new(
+            r#"^attachment; filename="gately-diagnostics-\d{8}-\d{6}\.zip"$"#
+        )
+        .unwrap()
+        .is_match(disposition));
+        let files = super::zip_contents(&archive.body).unwrap();
+        let summary = files
+            .iter()
+            .find(|(name, _)| name == "summary.json")
+            .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+            .unwrap();
+        let summary: Value = serde_json::from_str(&summary).unwrap();
+        for key in [
+            "generatedAt",
+            "version",
+            "os",
+            "arch",
+            "uptimeSec",
+            "current",
+            "configDir",
+        ] {
+            assert!(summary.get(key).is_some(), "summary missing {key}");
+        }
+        assert_eq!(summary["configDir"], "<config-dir>");
+        let all = files
+            .iter()
+            .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+            .collect::<String>();
+        for secret in ["plain-password-123", "alice@example.com", "203.0.113.9"] {
+            assert!(!all.contains(secret), "zip leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn restore_writes_backup_rotates_session_and_schedules_restart() {
+        let dir = temp_config_dir("restore-success");
+        std::fs::write(
+            dir.join("gately.json"),
+            br#"{"marker":"original","listen":":1234"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("other.json"), br#"{"marker":"keep-me"}"#).unwrap();
+        let account = json!({
+            "sessionSecret": "old-session-secret",
+            "sessionEpoch": 7,
+            "revoked": ["abc"],
+            "user": "admin",
+        });
+        let archive = zip_bytes(vec![
+            ("account.json", serde_json::to_vec(&account).unwrap()),
+            (
+                "gately.json",
+                br#"{"marker":"restored","listen":":5678"}"#.to_vec(),
+            ),
+            ("extra.json", br#"{"from":"backup"}"#.to_vec()),
+        ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler =
+            AppHandler::new(App::new(Options::new(&dir)).unwrap()).with_restart(move || {
+                let _ = tx.send(());
+            });
+
+        let response = handler.handle(&multipart_request(archive, &[]));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["restored"], 3);
+        let previous = std::path::PathBuf::from(json_body(&response)["previous"].as_str().unwrap());
+        assert!(previous.is_dir());
+        assert_eq!(
+            std::fs::read(previous.join("gately.json")).unwrap(),
+            br#"{"marker":"original","listen":":1234"}"#
+        );
+        assert_eq!(
+            std::fs::read(previous.join("other.json")).unwrap(),
+            br#"{"marker":"keep-me"}"#
+        );
+        assert_eq!(read_config(&dir, "gately")["marker"], "restored");
+        assert_eq!(read_config(&dir, "extra")["from"], "backup");
+        assert_eq!(read_config(&dir, "other")["marker"], "keep-me");
+        let restored_account = read_config(&dir, "account");
+        let secret = restored_account["sessionSecret"].as_str().unwrap();
+        assert_ne!(secret, "old-session-secret");
+        assert_eq!(secret.len(), 32);
+        assert!(restored_account.get("sessionEpoch").is_none());
+        assert!(restored_account.get("revoked").is_none());
+        assert_eq!(restored_account["user"], "admin");
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn restore_keep_account_preserves_admin_credentials_and_ignores_account_files() {
+        let dir = temp_config_dir("restore-keep-account");
+        let current_settings = json!({
+            "thirdLogin": {"current": true},
+            "apiToken": "current-token",
+            "other": "current",
+        });
+        std::fs::write(
+            dir.join("gately.json"),
+            serde_json::to_vec(&current_settings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("tokens.json"), br#"{"marker":"current"}"#).unwrap();
+        let backup_settings = json!({
+            "thirdLogin": {"backup": true},
+            "apiToken": "backup-token",
+            "other": "backup",
+        });
+        let archive = zip_bytes(vec![
+            ("gately.json", serde_json::to_vec(&backup_settings).unwrap()),
+            ("tokens.json", br#"{"marker":"backup"}"#.to_vec()),
+        ]);
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let keep = handler.handle(&multipart_request(archive, &[("keepAccount", "1")]));
+        assert_eq!(keep.status, 200);
+        assert_eq!(json_body(&keep)["restored"], 1);
+        let settings = read_config(&dir, "gately");
+        assert_eq!(settings["thirdLogin"], current_settings["thirdLogin"]);
+        assert_eq!(settings["apiToken"], "current-token");
+        assert_eq!(settings["other"], "backup");
+        assert_eq!(read_config(&dir, "tokens")["marker"], "current");
+        assert!(!dir.join("account.json").exists());
+
+        let archive = zip_bytes(vec![(
+            "gately.json",
+            br#"{"thirdLogin":{},"other":"backup"}"#.to_vec(),
+        )]);
+        let rejected = handler.handle(&multipart_request(archive, &[("keepAccount", "true")]));
+        assert_eq!(rejected.status, 400);
+    }
+
+    #[test]
+    fn restore_rejects_missing_account_illegal_entries_and_invalid_json() {
+        let dir = temp_config_dir("restore-invalid");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        let missing = zip_bytes(vec![("gately.json", b"{}".to_vec())]);
+        assert_eq!(handler.handle(&multipart_request(missing, &[])).status, 400);
+
+        for name in ["../evil.json", "sub/evil.json", ".hidden.json", "evil.txt"] {
+            let archive = zip_bytes(vec![
+                ("account.json", b"{}".to_vec()),
+                (name, b"{}".to_vec()),
+            ]);
+            let response = handler.handle(&multipart_request(archive, &[]));
+            assert_eq!(response.status, 400, "entry {name} must be rejected");
+        }
+
+        let archive = zip_bytes(vec![("account.json", b"not-json".to_vec())]);
+        let response = handler.handle(&multipart_request(archive, &[]));
+        assert_eq!(response.status, 400);
+        assert!(json_body(&response)["error"]
+            .as_str()
+            .unwrap()
+            .contains("JSON"));
+    }
+
+    #[test]
+    fn restore_encrypted_backup_reports_fixed_simplified_errors() {
+        let dir = temp_config_dir("restore-encrypted");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let archive = b"GATELYBK1salt-nonce-ciphertext".to_vec();
+
+        let missing = handler.handle(&multipart_request(archive.clone(), &[]));
+        assert_eq!(missing.status, 422);
+        assert_eq!(json_body(&missing)["error"], "备份已加密，需要提供备份口令");
+
+        let wrong = handler.handle(&multipart_request(archive, &[("password", "wrong")]));
+        assert_eq!(wrong.status, 400);
+        assert_eq!(json_body(&wrong)["error"], "备份口令错误或文件已损坏");
     }
 }

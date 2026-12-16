@@ -18,6 +18,7 @@ gately-module = { path = "../gately-module" }
 gately-openapi = { path = "../gately-openapi" }
 gately-openports = { path = "../gately-openports" }
 gately-servername = { path = "../gately-servername" }
+flate2 = "1"
 getrandom = "0.2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
