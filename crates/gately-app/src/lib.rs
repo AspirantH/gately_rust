@@ -2331,11 +2331,7 @@ fn parse_json_body(request: &Request) -> Result<Value, Response> {
 }
 
 fn readonly_allowed(request: &Request) -> bool {
-    if request.method.eq_ignore_ascii_case("GET")
-        && (request.path == "/api/account/ui-theme"
-            || request.path == "/api/tokens"
-            || request.path == "/api/tokens/scopes")
-    {
+    if request.method.eq_ignore_ascii_case("GET") && request.path == "/api/account/ui-theme" {
         return true;
     }
     let need = required_scope(&request.method, &request.path);
@@ -17558,14 +17554,14 @@ mod tests {
                 .handler
                 .handle(&bearer("GET", "/api/tokens", &viewer))
                 .status,
-            200
+            403
         );
         assert_eq!(
             fixture
                 .handler
                 .handle(&bearer("GET", "/api/tokens/scopes", &viewer))
                 .status,
-            200
+            403
         );
         assert_eq!(
             fixture
