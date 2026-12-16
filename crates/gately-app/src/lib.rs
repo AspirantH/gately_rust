@@ -6,7 +6,7 @@
 mod log_api;
 
 use gately_apitoken::{
-    matches_scopes, required_scope, Manager as TokenManager, ANY, DENIED, LEVEL_READ,
+    matches_scopes, required_scope, Manager as TokenManager, TokenError, ANY, DENIED, LEVEL_READ,
 };
 use gately_auth::{
     check_password_strength, new_totp_secret, token_from_request, totp_url, validate_totp,
@@ -243,12 +243,16 @@ impl AppHandler {
         accounts
             .ensure_initialized(None)
             .map_err(|error| AppError(error.to_string()))?;
-        let tokens = TokenManager::open(store, &[]).map_err(|error| AppError(error.to_string()))?;
+        let domains = scope_domain_ids(&app);
+        let tokens =
+            TokenManager::open(store, &domains).map_err(|error| AppError(error.to_string()))?;
         Ok(Self::with_managers(app, accounts, tokens))
     }
 
     pub fn with_managers(app: App, accounts: AccountManager, tokens: TokenManager) -> Self {
         let net_traffic = Self::new_net_traffic(&app);
+        let mut tokens = tokens;
+        tokens.set_domains(&scope_domain_ids(&app));
         Self {
             app: Arc::new(Mutex::new(app)),
             auth: Some(AuthState {
@@ -524,6 +528,8 @@ impl AppHandler {
                         Some(Response::json(200, gately_openapi::openapi_json()))
                     }
                     "/api/status" => Some(Response::json(200, app.status_view().to_string())),
+                    "/api/tokens" => Some(self.handle_token_list()),
+                    "/api/tokens/scopes" => Some(json_response(json!(scope_domains(&app)))),
                     "/api/system/info" => {
                         Some(Response::json(200, app.system_info_view().to_string()))
                     }
@@ -697,6 +703,12 @@ impl AppHandler {
             "/api/account" => Some(self.handle_account_put(request)),
             "/api/account/password-login" => Some(self.handle_password_login_put(request)),
             "/api/system/security/ack" => Some(self.handle_security_ack(&mut app, request)),
+            "/api/tokens/order" => Some(self.handle_token_order(request)),
+            "/api/tokens/group" => Some(self.handle_token_group(request)),
+            path if match_path("/api/tokens/{id}", path).is_some() => {
+                let params = match_path("/api/tokens/{id}", path).unwrap();
+                Some(self.handle_token_update(&app, request, &params[0].1))
+            }
             _ => match_path("/api/account/users/{name}", path.as_str())
                 .map(|params| self.handle_user_password(request, &params[0].1)),
         }
@@ -1144,6 +1156,11 @@ impl AppHandler {
             "/api/system/changeset/check" => Some(self.handle_changeset_check(app)),
             "/api/system/changeset/apply" => Some(self.handle_changeset_apply(app)),
             "/api/system/changeset/discard" => Some(self.handle_changeset_discard(app)),
+            "/api/tokens" => Some(self.handle_token_create(app, request)),
+            path if match_path("/api/tokens/{id}/regenerate", path).is_some() => {
+                let params = match_path("/api/tokens/{id}/regenerate", path).unwrap();
+                Some(self.handle_token_regenerate(app, &params[0].1))
+            }
             path if match_path("/api/history/{name}/{id}/restore", path).is_some() => {
                 let params = match_path("/api/history/{name}/{id}/restore", path).unwrap();
                 Some(self.handle_history_restore(app, &params[0].1, &params[1].1))
@@ -1164,8 +1181,167 @@ impl AppHandler {
         if let Some(params) = match_path("/api/account/passkeys/{id}", path) {
             return Some(self.handle_passkey_delete(request, &params[0].1));
         }
+        if let Some(params) = match_path("/api/tokens/{id}", path) {
+            return Some(self.handle_token_delete(app, &params[0].1));
+        }
         let params = match_path("/api/account/users/{name}", path)?;
         Some(self.handle_user_delete(&params[0].1))
+    }
+
+    /// 令牌管理器的访问入口；鉴权与 scope 检查已在 `authenticate` 完成。
+    fn token_manager(&self) -> Result<std::sync::MutexGuard<'_, TokenManager>, Response> {
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or_else(|| json_error(401, "未登录或登录已过期"))?;
+        Ok(auth
+            .tokens
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()))
+    }
+
+    fn token_error_response(error: TokenError) -> Response {
+        let status = if matches!(error, TokenError::NotFound) {
+            404
+        } else {
+            400
+        };
+        json_error(status, &error.to_string())
+    }
+
+    fn parse_token_input(request: &Request) -> Result<gately_apitoken::Input, Response> {
+        let mut body = parse_json_body(request)?;
+        // Go 的 encoding/json 对缺失字段使用零值；serde 需要显式补默认值。
+        if let Some(object) = body.as_object_mut() {
+            object.entry("expiresAt").or_insert(Value::Null);
+            object.entry("disabled").or_insert(Value::Bool(false));
+        }
+        serde_json::from_value(body).map_err(|error| json_error(400, &error.to_string()))
+    }
+
+    fn parse_token_keys(request: &Request) -> Result<TokenKeysRequest, Response> {
+        let body = parse_json_body(request)?;
+        serde_json::from_value(body).map_err(|error| json_error(400, &error.to_string()))
+    }
+
+    fn handle_token_list(&self) -> Response {
+        let Ok(tokens) = self.token_manager() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        json_response(json!(tokens.list()))
+    }
+
+    fn handle_token_create(&self, app: &App, request: &Request) -> Response {
+        let input = match Self::parse_token_input(request) {
+            Ok(input) => input,
+            Err(response) => return response,
+        };
+        let (view, secret) = {
+            let Ok(mut tokens) = self.token_manager() else {
+                return json_error(401, "未登录或登录已过期");
+            };
+            match tokens.create(input) {
+                Ok(result) => result,
+                Err(error) => return Self::token_error_response(error),
+            }
+        };
+        app.logs().push(
+            "info",
+            "token",
+            format!(
+                "已创建 API 令牌“{}”，权限: {}",
+                view.name,
+                view.scopes.join(", ")
+            ),
+        );
+        json_response(json!({"token": view, "secret": secret}))
+    }
+
+    fn handle_token_update(&self, app: &App, request: &Request, id: &str) -> Response {
+        let input = match Self::parse_token_input(request) {
+            Ok(input) => input,
+            Err(response) => return response,
+        };
+        let view = {
+            let Ok(mut tokens) = self.token_manager() else {
+                return json_error(401, "未登录或登录已过期");
+            };
+            match tokens.update(id, input) {
+                Ok(view) => view,
+                Err(error) => return Self::token_error_response(error),
+            }
+        };
+        app.logs().push(
+            "info",
+            "token",
+            format!(
+                "已修改 API 令牌“{}”，权限: {}",
+                view.name,
+                view.scopes.join(", ")
+            ),
+        );
+        json_response(json!(view))
+    }
+
+    fn handle_token_order(&self, request: &Request) -> Response {
+        let req = match Self::parse_token_keys(request) {
+            Ok(req) => req,
+            Err(response) => return response,
+        };
+        let Ok(mut tokens) = self.token_manager() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        match tokens.order(&req.keys) {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => Self::token_error_response(error),
+        }
+    }
+
+    fn handle_token_group(&self, request: &Request) -> Response {
+        let req = match Self::parse_token_keys(request) {
+            Ok(req) => req,
+            Err(response) => return response,
+        };
+        let Ok(mut tokens) = self.token_manager() else {
+            return json_error(401, "未登录或登录已过期");
+        };
+        match tokens.set_group(&req.keys, req.group) {
+            Ok(()) => json_response(json!({"ok": true})),
+            Err(error) => Self::token_error_response(error),
+        }
+    }
+
+    fn handle_token_regenerate(&self, app: &App, id: &str) -> Response {
+        let (view, secret) = {
+            let Ok(mut tokens) = self.token_manager() else {
+                return json_error(401, "未登录或登录已过期");
+            };
+            match tokens.regenerate(id) {
+                Ok(result) => result,
+                Err(error) => return Self::token_error_response(error),
+            }
+        };
+        app.logs().push(
+            "warn",
+            "token",
+            format!("已重新生成 API 令牌“{}”，旧值立即失效", view.name),
+        );
+        json_response(json!({"token": view, "secret": secret}))
+    }
+
+    fn handle_token_delete(&self, app: &App, id: &str) -> Response {
+        let name = {
+            let Ok(mut tokens) = self.token_manager() else {
+                return json_error(401, "未登录或登录已过期");
+            };
+            match tokens.delete(id) {
+                Ok(name) => name,
+                Err(error) => return Self::token_error_response(error),
+            }
+        };
+        app.logs()
+            .push("warn", "token", format!("已删除 API 令牌“{name}”"));
+        json_response(json!({"ok": true}))
     }
 
     fn handle_security_ack(&self, app: &mut App, request: &Request) -> Response {
@@ -2155,7 +2331,11 @@ fn parse_json_body(request: &Request) -> Result<Value, Response> {
 }
 
 fn readonly_allowed(request: &Request) -> bool {
-    if request.method.eq_ignore_ascii_case("GET") && request.path == "/api/account/ui-theme" {
+    if request.method.eq_ignore_ascii_case("GET")
+        && (request.path == "/api/account/ui-theme"
+            || request.path == "/api/tokens"
+            || request.path == "/api/tokens/scopes")
+    {
         return true;
     }
     let need = required_scope(&request.method, &request.path);
@@ -2402,6 +2582,127 @@ impl ModuleEntry {
     pub fn logs(&self) -> &Arc<LogBuffer> {
         &self.logs
     }
+}
+
+/// Go `scopeDomain`：可授权的权限域，false 标志按 `omitempty` 省略。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeDomain {
+    id: String,
+    title: String,
+    builtin: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    write_only: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    read_only: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    can_exec: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    can_files: bool,
+}
+
+/// Go `execDomains`：写权限可等同于 Gately 进程命令执行权限的模块。
+const EXEC_DOMAINS: &[&str] = &[
+    "ddns",
+    "cron",
+    "guard",
+    "stun",
+    "ssl",
+    "webterminal",
+    "docker",
+    "frp",
+    "filebrowser",
+    "cloudflared",
+    "tailscale",
+    "netbird",
+    "ntfy",
+];
+
+/// Go `fileDomains`：写权限可读取或修改服务器文件的模块。
+const FILE_DOMAINS: &[&str] = &["storage", "webservice", "webdav", "ftp", "smb", "backup"];
+
+/// Go `tokenKeysRequest`：排序与批量分组共用请求体。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenKeysRequest {
+    keys: Vec<String>,
+    #[serde(default)]
+    group: String,
+}
+
+/// Go `App.scopeDomains`：所有编译进来的模块（含被禁用的）加五个内置域。
+fn scope_domains(app: &App) -> Vec<ScopeDomain> {
+    let mut out: Vec<ScopeDomain> = app
+        .entries
+        .iter()
+        .map(|entry| ScopeDomain {
+            id: entry.id().to_owned(),
+            title: entry.title().to_owned(),
+            builtin: false,
+            write_only: false,
+            read_only: false,
+            can_exec: EXEC_DOMAINS.contains(&entry.id()),
+            can_files: FILE_DOMAINS.contains(&entry.id()),
+        })
+        .collect();
+    out.extend([
+        ScopeDomain {
+            id: gately_apitoken::DOMAIN_STATUS.to_owned(),
+            title: "系统状态".to_owned(),
+            builtin: true,
+            write_only: false,
+            read_only: true,
+            can_exec: false,
+            can_files: false,
+        },
+        ScopeDomain {
+            id: gately_apitoken::DOMAIN_LOGS.to_owned(),
+            title: "系统日志".to_owned(),
+            builtin: true,
+            write_only: false,
+            read_only: true,
+            can_exec: false,
+            can_files: false,
+        },
+        ScopeDomain {
+            id: gately_apitoken::DOMAIN_METRICS.to_owned(),
+            title: "监控指标（Prometheus）".to_owned(),
+            builtin: true,
+            write_only: false,
+            read_only: true,
+            can_exec: false,
+            can_files: false,
+        },
+        ScopeDomain {
+            id: gately_apitoken::DOMAIN_IMPORT.to_owned(),
+            title: "Lucky 配置导入".to_owned(),
+            builtin: true,
+            write_only: true,
+            read_only: false,
+            can_exec: false,
+            can_files: false,
+        },
+        ScopeDomain {
+            id: gately_apitoken::DOMAIN_FILE_USERS.to_owned(),
+            title: "文件服务共享用户".to_owned(),
+            builtin: true,
+            write_only: false,
+            read_only: false,
+            can_exec: false,
+            can_files: true,
+        },
+    ]);
+    out
+}
+
+/// Go `initTokens` 的权限域集合：可见域加未编译进来的模块 ID。
+fn scope_domain_ids(app: &App) -> Vec<String> {
+    let mut ids: Vec<String> = scope_domains(app)
+        .into_iter()
+        .map(|domain| domain.id)
+        .collect();
+    ids.extend(app.absent.iter().cloned());
+    ids
 }
 
 const LOG_MB: u64 = 1024 * 1024;
@@ -16833,5 +17134,555 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("默认密码"));
+    }
+
+    struct DomainModule {
+        id: &'static str,
+        title: &'static str,
+    }
+
+    impl Module for DomainModule {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn title(&self) -> &'static str {
+            self.title
+        }
+
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+
+        fn routes(&self) -> Vec<Route> {
+            vec![Route::new("GET", "")]
+        }
+
+        fn handle(&self, _: &Request) -> Option<Response> {
+            Some(Response::text(200, "ok"))
+        }
+    }
+
+    struct TokenFixture {
+        handler: AppHandler,
+        admin: String,
+    }
+
+    fn token_fixture() -> TokenFixture {
+        let dir = temp_config_dir("token-endpoints");
+        let mut opts = Options::new(&dir);
+        opts.modules = vec![
+            Box::new(DomainModule {
+                id: "ddns",
+                title: "动态域名",
+            }),
+            Box::new(DomainModule {
+                id: "storage",
+                title: "存储",
+            }),
+            Box::new(DomainModule {
+                id: "plain",
+                title: "普通模块",
+            }),
+        ];
+        opts.absent.insert("not-compiled".into());
+        opts.settings = Some(gately_core::Settings {
+            disabled_modules: vec!["ddns".into()],
+            ..gately_core::Settings::default()
+        });
+        let app = App::new(opts).unwrap();
+        let handler = AppHandler::with_auth(app, &dir).unwrap();
+        let mut login = Request::new("POST", "/api/login");
+        login.body = serde_json::to_vec(&json!({
+            "username": "admin",
+            "password": DEFAULT_PASSWORD,
+        }))
+        .unwrap();
+        let response = handler.handle(&login);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        TokenFixture {
+            admin: cookie_token(&response),
+            handler,
+        }
+    }
+
+    fn token_json(method: &str, path: &str, session: &str, value: Value) -> Request {
+        let mut request = bearer(method, path, session);
+        request.body = serde_json::to_vec(&value).unwrap();
+        request
+    }
+
+    #[test]
+    fn token_endpoints_crud_with_concrete_scopes() {
+        let fixture = token_fixture();
+        let created = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/tokens",
+            &fixture.admin,
+            json!({"name": "ci", "scopes": ["status:read"]}),
+        ));
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let created = json_body(&created);
+        assert_eq!(created["token"]["scopes"], json!(["status:read"]));
+        assert!(created["secret"].as_str().unwrap().starts_with("gtl_"));
+        assert!(created["token"].get("hash").is_none());
+        let id = created["token"]["id"].as_str().unwrap().to_owned();
+        let old_secret = created["secret"].as_str().unwrap().to_owned();
+
+        // 被禁用的编译模块仍是合法权限域。
+        let second = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/tokens",
+            &fixture.admin,
+            json!({"name": "ops", "scopes": ["ddns:write"]}),
+        ));
+        assert_eq!(
+            second.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&second.body)
+        );
+        let second_id = json_body(&second)["token"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let list = fixture
+            .handler
+            .handle(&bearer("GET", "/api/tokens", &fixture.admin));
+        assert_eq!(list.status, 200);
+        let items = json_body(&list).as_array().unwrap().clone();
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .all(|item| item.get("hash").is_none() && item.get("secret").is_none()));
+
+        let updated = fixture.handler.handle(&token_json(
+            "PUT",
+            &format!("/api/tokens/{id}"),
+            &fixture.admin,
+            json!({
+                "name": "ci-2",
+                "scopes": ["status:read", "logs:read"],
+                "expiresAt": null,
+                "disabled": false,
+            }),
+        ));
+        assert_eq!(
+            updated.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&updated.body)
+        );
+        assert_eq!(json_body(&updated)["name"], json!("ci-2"));
+        assert_eq!(
+            json_body(&updated)["scopes"],
+            json!(["logs:read", "status:read"])
+        );
+
+        let ordered = fixture.handler.handle(&token_json(
+            "PUT",
+            "/api/tokens/order",
+            &fixture.admin,
+            json!({"keys": [&second_id, &id]}),
+        ));
+        assert_eq!(ordered.status, 200);
+        assert_eq!(json_body(&ordered), json!({"ok": true}));
+        let list = fixture
+            .handler
+            .handle(&bearer("GET", "/api/tokens", &fixture.admin));
+        let body = json_body(&list);
+        let names: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["ops", "ci-2"]);
+
+        let grouped = fixture.handler.handle(&token_json(
+            "PUT",
+            "/api/tokens/group",
+            &fixture.admin,
+            json!({"keys": [&id], "group": "team"}),
+        ));
+        assert_eq!(grouped.status, 200);
+        let list = fixture
+            .handler
+            .handle(&bearer("GET", "/api/tokens", &fixture.admin));
+        let body = json_body(&list);
+        let grouped = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"].as_str() == Some(&id))
+            .unwrap();
+        assert_eq!(grouped["group"], json!("team"));
+
+        let regenerated = fixture.handler.handle(&bearer(
+            "POST",
+            &format!("/api/tokens/{id}/regenerate"),
+            &fixture.admin,
+        ));
+        assert_eq!(
+            regenerated.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&regenerated.body)
+        );
+        let regenerated = json_body(&regenerated);
+        let new_secret = regenerated["secret"].as_str().unwrap().to_owned();
+        assert_ne!(new_secret, old_secret);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/status", &old_secret))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/status", &new_secret))
+                .status,
+            200
+        );
+
+        let deleted = fixture.handler.handle(&bearer(
+            "DELETE",
+            &format!("/api/tokens/{id}"),
+            &fixture.admin,
+        ));
+        assert_eq!(deleted.status, 200);
+        assert_eq!(json_body(&deleted), json!({"ok": true}));
+        let list = fixture
+            .handler
+            .handle(&bearer("GET", "/api/tokens", &fixture.admin));
+        assert_eq!(json_body(&list).as_array().unwrap().len(), 1);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/status", &new_secret))
+                .status,
+            401
+        );
+
+        let messages: Vec<String> = {
+            let app_handle = fixture.handler.app();
+            let app = app_handle.lock().unwrap_or_else(|error| error.into_inner());
+            app.logs()
+                .lines(usize::MAX)
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect()
+        };
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("已创建 API 令牌“ci”，权限: status:read")));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message
+                    .contains("已修改 API 令牌“ci-2”，权限: logs:read, status:read"))
+        );
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("已重新生成 API 令牌“ci-2”，旧值立即失效")));
+        assert!(messages
+            .iter()
+            .any(|message| message.contains("已删除 API 令牌“ci-2”")));
+    }
+
+    #[test]
+    fn token_scopes_endpoint_matches_go_shape() {
+        let fixture = token_fixture();
+        let scopes = fixture
+            .handler
+            .handle(&bearer("GET", "/api/tokens/scopes", &fixture.admin));
+        assert_eq!(scopes.status, 200);
+        let scopes = json_body(&scopes).as_array().unwrap().clone();
+        assert_eq!(scopes.len(), 8);
+        let domain = |id: &str| {
+            scopes
+                .iter()
+                .find(|item| item["id"].as_str() == Some(id))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            domain("ddns"),
+            json!({"id": "ddns", "title": "动态域名", "builtin": false, "canExec": true})
+        );
+        assert_eq!(
+            domain("storage"),
+            json!({"id": "storage", "title": "存储", "builtin": false, "canFiles": true})
+        );
+        assert_eq!(
+            domain("plain"),
+            json!({"id": "plain", "title": "普通模块", "builtin": false})
+        );
+        assert_eq!(
+            domain("status"),
+            json!({"id": "status", "title": "系统状态", "builtin": true, "readOnly": true})
+        );
+        assert_eq!(
+            domain("logs"),
+            json!({"id": "logs", "title": "系统日志", "builtin": true, "readOnly": true})
+        );
+        assert_eq!(
+            domain("metrics"),
+            json!({"id": "metrics", "title": "监控指标（Prometheus）", "builtin": true, "readOnly": true})
+        );
+        assert_eq!(
+            domain("import"),
+            json!({"id": "import", "title": "Lucky 配置导入", "builtin": true, "writeOnly": true})
+        );
+        assert_eq!(
+            domain("fileusers"),
+            json!({"id": "fileusers", "title": "文件服务共享用户", "builtin": true, "canFiles": true})
+        );
+
+        // 未编译进来的模块仍是合法权限域。
+        let created = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/tokens",
+            &fixture.admin,
+            json!({"name": "legacy", "scopes": ["not-compiled:read"]}),
+        ));
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+    }
+
+    #[test]
+    fn token_endpoints_auth_matrix_and_error_mapping() {
+        let fixture = token_fixture();
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&Request::new("GET", "/api/tokens"))
+                .status,
+            401
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&Request::new("POST", "/api/tokens"))
+                .status,
+            401
+        );
+
+        let created = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/tokens",
+            &fixture.admin,
+            json!({"name": "status", "scopes": ["status:read"]}),
+        ));
+        assert_eq!(created.status, 200);
+        let status_secret = json_body(&created)["secret"].as_str().unwrap().to_owned();
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/tokens", &status_secret))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "POST",
+                    "/api/tokens",
+                    &status_secret,
+                    json!({"name": "x", "scopes": ["status:read"]}),
+                ))
+                .status,
+            403
+        );
+
+        let wildcard = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/tokens",
+            &fixture.admin,
+            json!({"name": "all", "scopes": ["*:write"]}),
+        ));
+        assert_eq!(wildcard.status, 200);
+        let wildcard_secret = json_body(&wildcard)["secret"].as_str().unwrap().to_owned();
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/tokens", &wildcard_secret))
+                .status,
+            403
+        );
+
+        let user = fixture.handler.handle(&token_json(
+            "POST",
+            "/api/account/users",
+            &fixture.admin,
+            json!({"username": "viewer", "password": "RiverBlue42!"}),
+        ));
+        assert_eq!(user.status, 200, "{}", String::from_utf8_lossy(&user.body));
+        let mut login = Request::new("POST", "/api/login");
+        login.body = serde_json::to_vec(&json!({
+            "username": "viewer",
+            "password": "RiverBlue42!",
+        }))
+        .unwrap();
+        let response = fixture.handler.handle(&login);
+        assert_eq!(response.status, 200);
+        let viewer = cookie_token(&response);
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/tokens", &viewer))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/tokens/scopes", &viewer))
+                .status,
+            200
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "POST",
+                    "/api/tokens",
+                    &viewer,
+                    json!({"name": "x", "scopes": ["status:read"]}),
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "PUT",
+                    "/api/tokens/order",
+                    &viewer,
+                    json!({"keys": []}),
+                ))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("DELETE", "/api/tokens/missing", &viewer))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("GET", "/api/tokens", &fixture.admin))
+                .status,
+            200
+        );
+
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "PUT",
+                    "/api/tokens/missing",
+                    &fixture.admin,
+                    json!({"name": "x", "scopes": ["status:read"]}),
+                ))
+                .status,
+            404
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer(
+                    "POST",
+                    "/api/tokens/missing/regenerate",
+                    &fixture.admin,
+                ))
+                .status,
+            404
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&bearer("DELETE", "/api/tokens/missing", &fixture.admin))
+                .status,
+            404
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "POST",
+                    "/api/tokens",
+                    &fixture.admin,
+                    json!({"name": "bad", "scopes": ["nope:read"]}),
+                ))
+                .status,
+            400
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "POST",
+                    "/api/tokens",
+                    &fixture.admin,
+                    json!({"name": "", "scopes": ["status:read"]}),
+                ))
+                .status,
+            400
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "PUT",
+                    "/api/tokens/order",
+                    &fixture.admin,
+                    json!({"keys": ["missing"]}),
+                ))
+                .status,
+            400
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&token_json(
+                    "PUT",
+                    "/api/tokens/group",
+                    &fixture.admin,
+                    json!({"keys": [], "group": "team"}),
+                ))
+                .status,
+            400
+        );
     }
 }
