@@ -19,9 +19,11 @@ gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
 gately-openapi = { path = "../gately-openapi" }
 gately-openports = { path = "../gately-openports" }
+gately-portforward = { path = "../gately-portforward" }
 gately-servername = { path = "../gately-servername" }
 gately-smb = { path = "../gately-smb" }
 gately-webdav = { path = "../gately-webdav" }
+gately-webservice = { path = "../gately-webservice" }
 flate2 = "1"
 getrandom = "0.2"
 regex = "1"

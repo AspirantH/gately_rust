@@ -6,6 +6,7 @@
 mod audit_api;
 mod fileusers;
 mod geoip_api;
+mod import_api;
 mod log_api;
 mod metrics_api;
 mod storage_api;
@@ -1158,6 +1159,7 @@ impl AppHandler {
             "/api/account/totp/enable" => Some(self.handle_totp_enable(request)),
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
+            "/api/import/lucky" => Some(import_api::handle(self, app, request)),
             "/api/system/restore" => Some(self.handle_restore(app, request)),
             "/api/system/access-path/check" => Some(self.handle_access_check(app, request)),
             "/api/system/upgrade" => Some(self.handle_upgrade(app)),
@@ -18661,5 +18663,503 @@ mod tests {
         let body = json_body(&cap_handler.handle(&audit_request("limit=2000")));
         assert_eq!(body["total"], 1005);
         assert_eq!(body["entries"].as_array().unwrap().len(), 1000);
+    }
+
+    // ---------- 批 H5：POST /api/import/lucky ----------
+
+    struct LuckyFixture {
+        handler: AppHandler,
+        admin: String,
+        viewer: String,
+        importer: String,
+        no_scope: String,
+        dir: std::path::PathBuf,
+    }
+
+    fn lucky_fixture(name: &str) -> LuckyFixture {
+        let dir = temp_config_dir(name);
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        accounts.add_user("viewer", "RiverBlue42!").unwrap();
+        let admin = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let viewer = accounts
+            .login("1.2.3.4", "viewer", "RiverBlue42!")
+            .unwrap()
+            .token;
+        let mut tokens = TokenManager::open(store, &["import".into(), "status".into()]).unwrap();
+        let importer = tokens
+            .create(Input::new("importer", vec!["import:write".into()]))
+            .unwrap()
+            .1;
+        let no_scope = tokens
+            .create(Input::new("nos", vec!["status:read".into()]))
+            .unwrap()
+            .1;
+        let app = App::new(Options::new(&dir)).unwrap();
+        LuckyFixture {
+            handler: AppHandler::with_managers(app, accounts, tokens),
+            admin,
+            viewer,
+            importer,
+            no_scope,
+            dir,
+        }
+    }
+
+    const LUCKY_BOUNDARY: &str = "gately-lucky-test-boundary";
+
+    fn lucky_multipart(files: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (field, filename, data) in files {
+            body.extend_from_slice(
+                format!(
+                    "--{LUCKY_BOUNDARY}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{LUCKY_BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    fn lucky_request(
+        path: &str,
+        query: &str,
+        token: Option<&str>,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Request {
+        let mut request = Request::new("POST", path);
+        request.query = query.to_owned();
+        request.body = body;
+        if let Some(value) = content_type {
+            request
+                .headers
+                .push(("content-type".into(), value.to_owned()));
+        }
+        if let Some(token) = token {
+            request
+                .headers
+                .push(("authorization".into(), format!("Bearer {token}")));
+        }
+        request
+    }
+
+    fn lucky_warnings(report: &Value) -> String {
+        report["warnings"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    }
+
+    fn lucky_doc() -> Value {
+        json!({
+            "PortForwardsRuleList": [{
+                "Name": "ssh",
+                "Enable": true,
+                "ForwardTypes": ["tcp", "udp"],
+                "ListenAddress": "0.0.0.0",
+                "ListenPorts": "2222",
+                "TargetAddressList": ["127.0.0.1"],
+                "TargetPorts": "22",
+                "Options": { "UDPSessionTimeout": 30000, "SingleProxyMaxTCPConnections": 256 }
+            }]
+        })
+    }
+
+    #[test]
+    fn lucky_import_auth_matrix_and_demo() {
+        let fixture = lucky_fixture("lucky-auth");
+        let ct = format!("multipart/form-data; boundary={LUCKY_BOUNDARY}");
+        let empty = lucky_multipart(&[]);
+        let anonymous = lucky_request("/api/import/lucky", "", None, Some(&ct), empty.clone());
+        assert_eq!(fixture.handler.handle(&anonymous).status, 401);
+        for token in [&fixture.viewer, &fixture.no_scope] {
+            let request = lucky_request(
+                "/api/import/lucky",
+                "",
+                Some(token),
+                Some(&ct),
+                empty.clone(),
+            );
+            assert_eq!(fixture.handler.handle(&request).status, 403);
+        }
+        for token in [&fixture.admin, &fixture.importer] {
+            let request = lucky_request(
+                "/api/import/lucky",
+                "",
+                Some(token),
+                Some(&ct),
+                empty.clone(),
+            );
+            let response = fixture.handler.handle(&request);
+            assert_eq!(response.status, 200);
+            assert_eq!(json_body(&response), json!([]));
+        }
+
+        static DEMO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DEMO_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        std::env::set_var("GATELY_DEMO", "1");
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&ct),
+            empty,
+        );
+        let response = fixture.handler.handle(&request);
+        std::env::remove_var("GATELY_DEMO");
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn lucky_import_rejects_bad_multipart_and_limits() {
+        let fixture = lucky_fixture("lucky-limits");
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some("application/json"),
+            Vec::new(),
+        );
+        assert_eq!(fixture.handler.handle(&request).status, 400);
+
+        let no_files = lucky_multipart(&[("other", "x.json", b"{}")]);
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&format!("multipart/form-data; boundary={LUCKY_BOUNDARY}")),
+            no_files,
+        );
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response), json!([]));
+
+        let files: Vec<(&str, &str, &[u8])> = (0..65)
+            .map(|_| ("files", "x.json", b"{}" as &[u8]))
+            .collect();
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&format!("multipart/form-data; boundary={LUCKY_BOUNDARY}")),
+            lucky_multipart(&files),
+        );
+        assert_eq!(fixture.handler.handle(&request).status, 400);
+
+        let oversized = vec![b'x'; super::MAX_UPLOAD_BODY + 1];
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&format!("multipart/form-data; boundary={LUCKY_BOUNDARY}")),
+            lucky_multipart(&[("files", "big.json", &oversized)]),
+        );
+        assert_eq!(fixture.handler.handle(&request).status, 400);
+    }
+
+    #[test]
+    fn lucky_import_archive_errors_and_traversal() {
+        let fixture = lucky_fixture("lucky-archive");
+        let ct = format!("multipart/form-data; boundary={LUCKY_BOUNDARY}");
+        let send = |name: &str, data: Vec<u8>| {
+            let request = lucky_request(
+                "/api/import/lucky",
+                "",
+                Some(&fixture.admin),
+                Some(&ct),
+                lucky_multipart(&[("files", name, &data)]),
+            );
+            let response = fixture.handler.handle(&request);
+            assert_eq!(response.status, 200);
+            json_body(&response)
+        };
+        let bad = send("bad.zip", b"not a zip".to_vec());
+        assert!(!bad[0]["error"].as_str().unwrap_or("").is_empty());
+        let empty_zip = super::zip_build(Vec::new()).unwrap();
+        let empty = send("empty.zip", empty_zip);
+        assert!(empty[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("没有找到"));
+
+        let doc = lucky_doc().to_string().into_bytes();
+        let archive = super::zip_build(vec![
+            ("../evil.lkcf".into(), doc.clone()),
+            ("/abs.lkcf".into(), doc.clone()),
+            ("..\\x.lkcf".into(), doc.clone()),
+            ("ok.lkcf".into(), doc),
+        ])
+        .unwrap();
+        let result = send("bundle.zip", archive);
+        assert_eq!(result[0]["file"], "bundle.zip/ok.lkcf");
+        assert!(result[0]["error"].is_null());
+        let warnings = lucky_warnings(&result[0]["reports"][0]);
+        assert!(warnings.contains("不安全"));
+        assert!(warnings.contains("../evil.lkcf"));
+        assert!(warnings.contains("/abs.lkcf"));
+        assert!(warnings.contains("..\\x.lkcf"));
+    }
+
+    #[test]
+    fn lucky_import_dry_run_and_enable_semantics() {
+        let fixture = lucky_fixture("lucky-enable");
+        let ct = format!("multipart/form-data; boundary={LUCKY_BOUNDARY}");
+        let doc = serde_json::to_vec(&lucky_doc()).unwrap();
+        let send = |query: &str, token: &str| {
+            let request = lucky_request(
+                "/api/import/lucky",
+                query,
+                Some(token),
+                Some(&ct),
+                lucky_multipart(&[("files", "lucky.json", &doc)]),
+            );
+            let response = fixture.handler.handle(&request);
+            assert_eq!(response.status, 200);
+            json_body(&response)
+        };
+
+        let cfg = Store::open(&fixture.dir).unwrap();
+        assert_eq!(
+            cfg.load_raw("portforward").unwrap(),
+            None,
+            "dryRun 前不应存在端口转发配置"
+        );
+        let preview = send("dryRun=1", &fixture.admin);
+        assert_eq!(preview[0]["reports"][0]["module"], "portforward");
+        assert_eq!(preview[0]["reports"][0]["found"], 1);
+        assert_eq!(preview[0]["reports"][0]["imported"], 1);
+        assert!(cfg.load_raw("portforward").unwrap().is_none());
+
+        send("", &fixture.admin);
+        let raw = Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("portforward")
+            .unwrap()
+            .expect("非 dryRun 应写入端口转发配置");
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["rules"][0]["name"], "ssh");
+        assert_eq!(saved["rules"][0]["enable"], false);
+
+        // 同名规则会跳过，先清空配置再验证 enable=1 的保留语义。
+        Store::open(&fixture.dir)
+            .unwrap()
+            .remove("portforward")
+            .unwrap();
+        send("enable=1", &fixture.admin);
+        let raw = Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("portforward")
+            .unwrap()
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        let enabled: Vec<&Value> = saved["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["name"] == "ssh" && rule["enable"] == true)
+            .collect();
+        assert_eq!(enabled.len(), 1);
+
+        // API 令牌即使带 enable=1 也必须强制停用。
+        Store::open(&fixture.dir)
+            .unwrap()
+            .remove("portforward")
+            .unwrap();
+        send("enable=1", &fixture.importer);
+        let raw = Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("portforward")
+            .unwrap()
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(saved["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|rule| rule["name"] != "ssh" || rule["enable"] == false));
+    }
+
+    #[test]
+    fn lucky_import_dispatches_webdav_webservice_and_encrypted_files() {
+        let fixture = lucky_fixture("lucky-modules");
+        let doc = json!({
+            "WebDavConf": {
+                "Enable": true,
+                "ListenIP": "0.0.0.0",
+                "ListenPort": 8081,
+                "Users": [{
+                    "Username": "alice",
+                    "Password": "secret",
+                    "MountList": [{
+                        "Type": "local",
+                        "Param": "/tmp/alice",
+                        "DisplayName": "alice",
+                        "Writable": true
+                    }]
+                }]
+            },
+            "ReverseProxyRuleList": [{
+                "RuleName": "web",
+                "Enable": true,
+                "ListenIP": "0.0.0.0",
+                "ListenPort": 8443,
+                "EnableTLS": true,
+                "ProxyList": [{
+                    "Remark": "app",
+                    "Enable": true,
+                    "Domains": "app.example.com",
+                    "Locations": ["http://127.0.0.1:8080"],
+                    "WebServiceType": "reverseproxy"
+                }]
+            }]
+        });
+        let body = lucky_multipart(&[("files", "site.lkcf", doc.to_string().as_bytes())]);
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&format!("multipart/form-data; boundary={LUCKY_BOUNDARY}")),
+            body,
+        );
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        let modules: Vec<&str> = body[0]["reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|report| report["module"].as_str().unwrap())
+            .collect();
+        assert!(modules.contains(&"webdav"));
+        assert!(modules.contains(&"webservice"));
+
+        let store = Store::open(&fixture.dir).unwrap();
+        let webdav: Value = serde_json::from_slice(
+            &store
+                .load_raw("webdav")
+                .unwrap()
+                .expect("WebDAV 配置未写入"),
+        )
+        .unwrap();
+        assert_eq!(webdav["users"][0]["name"], "alice");
+        let webservice: Value = serde_json::from_slice(
+            &store
+                .load_raw("webservice")
+                .unwrap()
+                .expect("Web 服务配置未写入"),
+        )
+        .unwrap();
+        assert_eq!(webservice["listeners"][0]["name"], "web");
+
+        // 非 `{` 开头视为加密配置。
+        let body = lucky_multipart(&[("files", "encrypted.lkcf", b"LKCF\x02encrypted")]);
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&format!("multipart/form-data; boundary={LUCKY_BOUNDARY}")),
+            body,
+        );
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert!(body[0]["error"].as_str().unwrap().contains("暂不支持加密"));
+    }
+
+    #[test]
+    fn lucky_import_bad_archive_result_and_overlong_file() {
+        let fixture = lucky_fixture("lucky-file-errors");
+        let ct = format!("multipart/form-data; boundary={LUCKY_BOUNDARY}");
+        let huge = vec![b'{'; super::MAX_UPLOAD_FILE + 1];
+        let request = lucky_request(
+            "/api/import/lucky",
+            "",
+            Some(&fixture.admin),
+            Some(&ct),
+            lucky_multipart(&[("files", "huge.json", &huge)]),
+        );
+        let response = fixture.handler.handle(&request);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body[0]["file"], "huge.json");
+        assert!(body[0]["error"].as_str().unwrap().contains("32MiB"));
+    }
+
+    #[test]
+    fn lucky_import_global_settings_and_token_guard() {
+        let fixture = lucky_fixture("lucky-settings");
+        let ct = format!("multipart/form-data; boundary={LUCKY_BOUNDARY}");
+        let doc = json!({
+            "AdminWebListenPort": 16680,
+            "MaxConsecutiveLoginFailures": 500,
+            "TimeZone": "Asia/Shanghai",
+            "CustomDNSList": "doh3@1.1.1.1/dns-query,default,bad dns",
+            "GCPercent": 120,
+            "SetGCPercent": true,
+            "EnableOpenToken": true
+        })
+        .to_string();
+        let send = |token: &str, query: &str| {
+            let request = lucky_request(
+                "/api/import/lucky",
+                query,
+                Some(token),
+                Some(&ct),
+                lucky_multipart(&[("files", "base.lkcf", doc.as_bytes())]),
+            );
+            let response = fixture.handler.handle(&request);
+            assert_eq!(response.status, 200);
+            json_body(&response)
+        };
+
+        let preview = send(&fixture.admin, "dryRun=1");
+        let report = &preview[0]["reports"][0];
+        assert_eq!(report["module"], "settings");
+        assert_eq!(report["imported"], 1);
+        assert!(Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("gately")
+            .unwrap()
+            .is_none());
+
+        let token_result = send(&fixture.importer, "");
+        let warnings = lucky_warnings(&token_result[0]["reports"][0]);
+        assert!(warnings.contains("API 令牌不能导入全局设置"));
+        assert!(Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("gately")
+            .unwrap()
+            .is_none());
+
+        let result = send(&fixture.admin, "");
+        let warnings = lucky_warnings(&result[0]["reports"][0]);
+        assert!(warnings.contains("手动配置"));
+        assert!(warnings.contains("OpenToken"));
+        assert!(warnings.contains("格式不支持"));
+        let raw = Store::open(&fixture.dir)
+            .unwrap()
+            .load_raw("gately")
+            .unwrap()
+            .expect("全局设置未写入");
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["maxLoginFailures"], 100);
+        assert_eq!(saved["timeZone"], "Asia/Shanghai");
+        assert_eq!(saved["dnsServers"], json!(["doh@1.1.1.1/dns-query"]));
+        assert_eq!(saved["gcPercent"], 120);
     }
 }
