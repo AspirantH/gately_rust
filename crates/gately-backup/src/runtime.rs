@@ -5,6 +5,9 @@ use crate::config::{
     backup_name, format_time, is_backup_name, pick, BackupResult, BackupStatus, LocalFile,
     Settings, Target, KIND_MAIL, LOCAL_DIR_NAME, MAX_MAIL_BYTES,
 };
+use gately_config::valid_name;
+use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,7 +35,8 @@ pub fn local_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(LOCAL_DIR_NAME)
 }
 
-/// 占位归档：记录配置目录文件清单。真实 tar/zip 压缩由上层打包器替换。
+/// 兼容旧调用的占位清单；真实归档见 [`build_archive`]。
+#[deprecated(note = "真实归档见 build_archive")]
 pub fn build_placeholder(config_dir: &Path, now: SystemTime) -> Vec<u8> {
     let mut lines = vec![
         "GATELY-CONFIG-BACKUP-PLACEHOLDER".to_owned(),
@@ -48,6 +52,167 @@ pub fn build_placeholder(config_dir: &Path, now: SystemTime) -> Vec<u8> {
         lines.extend(names);
     }
     lines.join("\n").into_bytes()
+}
+
+/// 收集配置目录顶层可被恢复的 JSON 配置，按文件名排序保证输出稳定。
+/// 目录项（含 `backups/`）不会被当作文件收集；其余不合格文件汇总为一条提示。
+fn collect_config_files(
+    config_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = fs::read_dir(config_dir).map_err(|error| format!("读取配置目录失败: {error}"))?;
+    let mut files = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                skipped.push(format!("<无法读取的目录项: {error}>"));
+                continue;
+            }
+        };
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                skipped.push(format!("<无法识别的目录项: {error}>"));
+                continue;
+            }
+        };
+        if !kind.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            skipped.push("<非 UTF-8 文件名>".into());
+            continue;
+        };
+        let path = entry.path();
+        let stem = path.file_stem().and_then(OsStr::to_str);
+        if path.extension() != Some(OsStr::new("json")) || !stem.is_some_and(valid_name) {
+            skipped.push(name);
+            continue;
+        }
+        let data = fs::read(&path).map_err(|error| format!("读取 {name} 失败: {error}"))?;
+        match serde_json::from_slice::<Value>(&data) {
+            Ok(value) if value.is_object() => files.push((name, data)),
+            _ => skipped.push(name),
+        }
+    }
+    if !skipped.is_empty() {
+        let mut shown: Vec<String> = skipped.iter().take(8).cloned().collect();
+        if skipped.len() > shown.len() {
+            shown.push("...".into());
+        }
+        warnings.push(format!(
+            "备份打包时跳过 {} 个非配置条目: {}",
+            skipped.len(),
+            shown.join(", ")
+        ));
+    }
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(files)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn push_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// 纯 std 手写 store-mode（method 0）ZIP：恢复侧支持 store 且校验 CRC32，
+/// 因此无须引入 flate2/zip 依赖。时间戳固定为 DOS 零点以保证相同内容输出稳定。
+fn zip_store(files: &[(String, Vec<u8>)], _now: SystemTime) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let count = u16::try_from(files.len()).map_err(|_| "备份文件数量超过 ZIP 上限".to_owned())?;
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > u16::MAX as usize {
+            return Err("ZIP 文件名无效".into());
+        }
+        let size = u32::try_from(data.len()).map_err(|_| "备份文件过大".to_owned())?;
+        let crc = crc32(data);
+        let offset = u32::try_from(out.len()).map_err(|_| "ZIP 文件过大".to_owned())?;
+
+        push_u32(&mut out, 0x0403_4b50);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0); // store
+        push_u16(&mut out, 0); // DOS time
+        push_u16(&mut out, 0); // DOS date
+        push_u32(&mut out, crc);
+        push_u32(&mut out, size);
+        push_u32(&mut out, size);
+        push_u16(&mut out, name_bytes.len() as u16);
+        push_u16(&mut out, 0);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        push_u32(&mut central, 0x0201_4b50);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, crc);
+        push_u32(&mut central, size);
+        push_u32(&mut central, size);
+        push_u16(&mut central, name_bytes.len() as u16);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, 0);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = u32::try_from(out.len()).map_err(|_| "ZIP 文件过大".to_owned())?;
+    out.extend_from_slice(&central);
+    push_u32(&mut out, 0x0605_4b50);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, count);
+    push_u16(&mut out, count);
+    push_u32(
+        &mut out,
+        u32::try_from(central.len()).map_err(|_| "ZIP 文件过大".to_owned())?,
+    );
+    push_u32(&mut out, central_offset);
+    push_u16(&mut out, 0);
+    Ok(out)
+}
+
+fn build_archive_with_warnings(
+    config_dir: &Path,
+    now: SystemTime,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u8>, String> {
+    let files = collect_config_files(config_dir, warnings)?;
+    zip_store(&files, now)
+}
+
+/// 生成可被 `/api/system/restore` 恢复的真实 ZIP 归档。
+/// 仅收集顶层合法 JSON 对象配置；空目录返回只有 EOCD 的合法空 ZIP。
+pub fn build_archive(config_dir: &Path, now: SystemTime) -> Result<Vec<u8>, String> {
+    let mut warnings = Vec::new();
+    build_archive_with_warnings(config_dir, now, &mut warnings)
 }
 
 /// 简化的下次执行时间：仅覆盖描述符与 `m h * * *`，其余情况留空由上层 cron 决定。
@@ -210,9 +375,38 @@ pub fn run_backup(
     now: SystemTime,
 ) -> BackupStatus {
     let encrypted = !settings.password.is_empty();
-    let data = build_placeholder(config_dir, now);
+    let mut warnings = Vec::new();
+    let data = match build_archive_with_warnings(config_dir, now, &mut warnings) {
+        Ok(data) => data,
+        Err(error) => {
+            return BackupStatus {
+                results: vec![BackupResult {
+                    target: "打包".into(),
+                    error,
+                    ..BackupResult::default()
+                }],
+                ..BackupStatus::default()
+            }
+        }
+    };
     let name = backup_name(label, now, encrypted);
-    let mut results = Vec::new();
+    let mut results: Vec<BackupResult> = warnings
+        .into_iter()
+        .map(|warning| BackupResult {
+            target: "打包".into(),
+            warning,
+            ..BackupResult::default()
+        })
+        .collect();
+    if encrypted {
+        // scrypt/AES-GCM 未在本 crate vendored，恢复侧也不解密：生成未加密归档，
+        // 但绝不把明文配置交给邮件目的地；文件名后缀仍按口令状态保持 .zip.enc。
+        results.push(BackupResult {
+            target: "加密降级".into(),
+            warning: "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送".into(),
+            ..BackupResult::default()
+        });
+    }
     if settings.local_enable {
         results.push(write_local(
             config_dir,
@@ -223,6 +417,9 @@ pub fn run_backup(
     }
     for target in targets.iter().filter(|target| target.enable) {
         if target.kind == KIND_MAIL {
+            if encrypted {
+                continue;
+            }
             results.push(write_mail(target, mail, label, &name, &data, encrypted));
         } else {
             results.push(write_target(
@@ -274,6 +471,89 @@ pub fn local_files(config_dir: &Path) -> Vec<LocalFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn zip_names(data: &[u8]) -> Vec<String> {
+        let eocd = data.len() - 22;
+        assert_eq!(&data[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
+        let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+        let mut cursor =
+            u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let mut names = Vec::new();
+        for _ in 0..total {
+            assert_eq!(&data[cursor..cursor + 4], &0x0201_4b50u32.to_le_bytes());
+            let name_len = u16::from_le_bytes([data[cursor + 28], data[cursor + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([data[cursor + 30], data[cursor + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([data[cursor + 32], data[cursor + 33]]) as usize;
+            let start = cursor + 46;
+            names.push(String::from_utf8(data[start..start + name_len].to_vec()).unwrap());
+            cursor = start + name_len + extra_len + comment_len;
+        }
+        names
+    }
+
+    #[test]
+    fn build_archive_collects_only_valid_json_objects() {
+        let dir =
+            std::env::temp_dir().join(format!("gately-backup-archive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("backups")).unwrap();
+        fs::write(dir.join("account.json"), br#"{"user":"admin"}"#).unwrap();
+        fs::write(dir.join("gately.json"), br#"{"listen":":80"}"#).unwrap();
+        fs::write(dir.join("list.json"), br#"["not","an","object"]"#).unwrap();
+        fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+        fs::write(dir.join("backups").join("old.json"), br#"{"old":true}"#).unwrap();
+
+        let bytes = build_archive(&dir, UNIX_EPOCH).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let names = zip_names(&bytes);
+        assert_eq!(names, vec!["account.json", "gately.json"]);
+        for name in &names {
+            assert!(name.ends_with(".json"));
+            assert!(valid_name(name.trim_end_matches(".json")));
+        }
+        assert!(!names
+            .iter()
+            .any(|name| name.contains('/') || name.contains('\\')));
+        let mut warnings = Vec::new();
+        let _ = build_archive_with_warnings(&dir, UNIX_EPOCH, &mut warnings).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("list.json"));
+        assert!(warnings[0].contains("notes.txt"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_archive_empty_dir_is_valid_empty_zip() {
+        let dir = std::env::temp_dir().join(format!("gately-backup-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bytes = build_archive(&dir, UNIX_EPOCH).unwrap();
+        assert_eq!(bytes.len(), 22);
+        assert!(zip_names(&bytes).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_backup_reports_pack_failure_and_writes_nothing() {
+        let base =
+            std::env::temp_dir().join(format!("gately-backup-failure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let config_file = base.join("not-a-directory");
+        fs::write(&config_file, b"{}").unwrap();
+        let settings = Settings {
+            local_enable: true,
+            ..Settings::default()
+        };
+        let status = run_backup(&config_file, &settings, &[], "", None, None, UNIX_EPOCH);
+        assert_eq!(status.results.len(), 1);
+        assert_eq!(status.results[0].target, "打包");
+        assert!(!status.results[0].ok);
+        assert!(!status.results[0].error.is_empty());
+        assert!(!local_dir(&config_file).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn local_write_prunes_and_lists() {
@@ -295,10 +575,11 @@ mod tests {
     }
 
     #[test]
-    fn mail_requires_encryption_and_port() {
+    fn mail_requires_encryption_and_is_skipped_when_password_set() {
         let dir = std::env::temp_dir().join(format!("gately-backup-mail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("account.json"), br#"{"user":"admin"}"#).unwrap();
         let target = Target {
             name: "mail".into(),
             enable: true,
@@ -306,12 +587,14 @@ mod tests {
             channel: "smtp1".into(),
             ..Target::default()
         };
-        struct Sender;
+        struct Sender(AtomicUsize);
         impl MailSender for Sender {
             fn send(&self, _: &str, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         }
+        let sender = Sender(AtomicUsize::new(0));
         let plain = Settings {
             local_enable: false,
             ..Settings::default()
@@ -322,11 +605,14 @@ mod tests {
             std::slice::from_ref(&target),
             "",
             None,
-            Some(&Sender),
+            Some(&sender),
             UNIX_EPOCH,
         );
         assert!(!status.results[0].ok);
-        let mut encrypted = plain.clone();
+        assert_eq!(sender.0.load(Ordering::SeqCst), 0);
+
+        let mut encrypted = plain;
+        encrypted.local_enable = true;
         encrypted.password = "secret".into();
         let status = run_backup(
             &dir,
@@ -334,10 +620,22 @@ mod tests {
             &[target],
             "",
             None,
-            Some(&Sender),
+            Some(&sender),
             UNIX_EPOCH,
         );
-        assert!(status.results[0].ok);
+        assert_eq!(sender.0.load(Ordering::SeqCst), 0, "明文配置不得发送邮件");
+        assert!(status.results.iter().any(|result| {
+            result.warning == "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送"
+        }));
+        let local = status
+            .results
+            .iter()
+            .find(|result| result.file.ends_with(".zip.enc"))
+            .expect("应保留 .zip.enc 文件名");
+        assert!(local.ok);
+        let bytes = fs::read(local_dir(&dir).join(&local.file)).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(!bytes.starts_with(b"GATELYBK1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

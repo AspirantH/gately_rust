@@ -11028,17 +11028,17 @@ mod tests {
     use super::{
         advisory_affects, check_result_json, clock_result, compute_security, extract_public_ip,
         has_security_section, is_overlay_iface, listen_exposed, nat_checks, parse_advisories,
-        parse_http_date, parse_probe_target, parse_releases, parse_version, port_result,
-        public_ip_result, release_base, request_from_public, resolve_enabled, run_probe,
-        run_self_check, summary_has_issue, unix_calendar_parts, unix_now, upgrade_goarch,
-        upgrade_goos, validate_disabled, version_parsed_in_range, AdvisoryRange, App, AppHandler,
-        GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock, NetTrafficCounter,
-        NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder, NetTrafficSource,
-        OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
-        PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory, SelfCheckDeps, Snapshot,
-        UpdateCache, UpdateDeps, UpgradeDeps, UpgradeSupport, ADVISORIES_API,
-        NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
-        UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
+        parse_backup_zip, parse_http_date, parse_probe_target, parse_releases, parse_version,
+        port_result, public_ip_result, release_base, request_from_public, resolve_enabled,
+        run_probe, run_self_check, summary_has_issue, unix_calendar_parts, unix_now,
+        upgrade_goarch, upgrade_goos, validate_disabled, version_parsed_in_range, AdvisoryRange,
+        App, AppHandler, GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock,
+        NetTrafficCounter, NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder,
+        NetTrafficSource, OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure,
+        ProbeReason, ProbeTarget, PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory,
+        SelfCheckDeps, Snapshot, UpdateCache, UpdateDeps, UpgradeDeps, UpgradeSupport,
+        ADVISORIES_API, BACKUP_MAGIC, NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME,
+        PROBE_MAX_INFLIGHT, RELEASES_API, UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
     };
     use crate::geoip_api::{parse_lookup_addr, query_values};
     use crate::log_api;
@@ -15811,6 +15811,85 @@ mod tests {
         let wrong = handler.handle(&multipart_request(archive, &[("password", "wrong")]));
         assert_eq!(wrong.status, 400);
         assert_eq!(json_body(&wrong)["error"], "备份口令错误或文件已损坏");
+    }
+
+    #[test]
+    fn backup_archive_round_trips_into_restore() {
+        let dir = temp_config_dir("backup-round-trip");
+        let account = json!({"sessionSecret": "old-session-secret", "user": "admin"});
+        fs::write(
+            dir.join("account.json"),
+            serde_json::to_vec(&account).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("gately.json"), br#"{"listen":":1234"}"#).unwrap();
+        fs::write(dir.join("notes.txt"), b"skip me").unwrap();
+
+        let bytes = gately_backup::build_archive(&dir, SystemTime::now()).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        let files = parse_backup_zip(&bytes, "").unwrap();
+        assert!(files.contains_key("account.json"));
+        assert!(files["account.json"].is_object());
+        assert!(files.contains_key("gately.json"));
+        assert!(!files.contains_key("notes.txt"));
+
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let response = handler.handle(&multipart_request(bytes, &[]));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["restored"], 2);
+        assert_eq!(read_config(&dir, "gately")["listen"], ":1234");
+    }
+
+    #[test]
+    fn backup_password_degradation_stays_restorable_and_skips_mail() {
+        let dir = temp_config_dir("backup-degrade");
+        let account = json!({"sessionSecret": "old-session-secret", "user": "admin"});
+        fs::write(
+            dir.join("account.json"),
+            serde_json::to_vec(&account).unwrap(),
+        )
+        .unwrap();
+        let settings = gately_backup::Settings {
+            password: "secret".into(),
+            local_enable: true,
+            ..gately_backup::Settings::default()
+        };
+        let target = gately_backup::Target {
+            name: "mail".into(),
+            enable: true,
+            kind: gately_backup::KIND_MAIL.into(),
+            channel: "smtp".into(),
+            ..gately_backup::Target::default()
+        };
+        struct NoMail;
+        impl gately_backup::MailSender for NoMail {
+            fn send(&self, _: &str, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
+                panic!("加密降级时不得发送明文配置")
+            }
+        }
+        let status = gately_backup::run_backup(
+            &dir,
+            &settings,
+            &[target],
+            "",
+            None,
+            Some(&NoMail),
+            SystemTime::now(),
+        );
+        assert!(status.results.iter().any(|result| {
+            result.warning == "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送"
+        }));
+        let local = status
+            .results
+            .iter()
+            .find(|result| result.file.ends_with(".zip.enc"))
+            .expect("口令非空时文件名仍为 .zip.enc");
+        assert!(local.ok);
+        let bytes = fs::read(gately_backup::local_dir(&dir).join(&local.file)).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(!bytes.starts_with(BACKUP_MAGIC));
+        let files = parse_backup_zip(&bytes, "").unwrap();
+        assert!(files["account.json"].is_object());
     }
 
     // ---------- /api/system/nettraffic ----------

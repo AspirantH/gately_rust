@@ -337,6 +337,7 @@ dependencies = [
  "gately-apitoken",
  "gately-applyhold",
  "gately-auth",
+ "gately-backup",
  "gately-banlist",
  "gately-config",
  "gately-core",

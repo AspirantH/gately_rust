@@ -169,6 +169,9 @@ pub struct BackupResult {
     pub file: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// 不影响本次备份结果的提示（例如 Rust 暂不支持加密时的降级说明）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub warning: String,
     #[serde(skip_serializing_if = "is_zero")]
     pub pruned: usize,
 }

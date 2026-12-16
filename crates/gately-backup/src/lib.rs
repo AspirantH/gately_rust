@@ -9,8 +9,10 @@ pub use config::{
     validate_schedule, BackupResult, BackupStatus, FileConfig, LocalFile, Settings, SettingsView,
     Target, DEFAULT_KEEP, DEFAULT_SCHEDULE, KIND_MAIL, KIND_MOUNT, MAX_KEEP, SECRET_MASK,
 };
+#[allow(deprecated)]
 pub use runtime::{
-    build_placeholder, local_dir, local_files, next_run, run_backup, MailSender, StorageBridge,
+    build_archive, build_placeholder, local_dir, local_files, next_run, run_backup, MailSender,
+    StorageBridge,
 };
 
 use gately_config::Store;
@@ -751,6 +753,10 @@ mod tests {
             .unwrap();
         assert_eq!(downloaded.status, 200);
         assert!(!downloaded.body.is_empty());
+        assert!(
+            downloaded.body.starts_with(b"PK"),
+            "下载到本地的备份必须是真实 ZIP 归档"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
