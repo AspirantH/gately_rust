@@ -155,6 +155,8 @@ struct SiteMoved {
 
 static BATCH_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const MAX_BATCH: usize = 500;
+
 fn new_batch_key() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,6 +164,67 @@ fn new_batch_key() -> String {
         .as_nanos();
     let sequence = BATCH_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("m{nanos:x}{sequence:x}")
+}
+
+/// 与 Go `crud.BatchKeys` 一致：先限制原始数量，再忽略空 key、去重并保序。
+fn batch_keys(keys: Vec<String>) -> Result<Vec<String>, String> {
+    if keys.len() > MAX_BATCH * 2 {
+        return Err(format!("一次最多操作 {MAX_BATCH} 个条目"));
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    let mut seen = HashSet::new();
+    for key in keys {
+        if !key.is_empty() && seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    if out.is_empty() {
+        return Err("请选择要操作的条目".into());
+    }
+    if out.len() > MAX_BATCH {
+        return Err(format!("一次最多操作 {MAX_BATCH} 个条目"));
+    }
+    Ok(out)
+}
+
+fn ports_overlap(a: &Listener, b: &Listener) -> bool {
+    if (a.network == "tcp4" && b.network == "tcp6") || (a.network == "tcp6" && b.network == "tcp4")
+    {
+        return false;
+    }
+    let wild = |ip: &str| ip.is_empty() || ip == "0.0.0.0" || ip == "::";
+    a.listen_ip == b.listen_ip || wild(&a.listen_ip) || wild(&b.listen_ip)
+}
+
+fn check_http_port_conflict(listener: &Listener, others: &[Listener]) -> Result<(), String> {
+    if !listener.enable {
+        return Ok(());
+    }
+    for other in others {
+        if other.key == listener.key || !other.enable || !ports_overlap(listener, other) {
+            continue;
+        }
+        let label = if other.name.is_empty() {
+            format!(":{}", other.port)
+        } else {
+            other.name.clone()
+        };
+        if listener.http_port > 0
+            && (listener.http_port == other.port || listener.http_port == other.http_port)
+        {
+            return Err(format!(
+                "HTTP 端口 {} 已被监听「{}」使用",
+                listener.http_port, label
+            ));
+        }
+        if other.http_port > 0 && other.http_port == listener.port {
+            return Err(format!(
+                "端口 {} 已被监听「{}」用作 HTTP 端口",
+                listener.port, label
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn last_index_of_group(sites: &[Site], group: &str) -> Option<usize> {
@@ -1577,7 +1640,7 @@ impl Module {
             return json_error(404, "条目不存在");
         };
         if let Err(error) = C::before_remove(&state, key) {
-            return json_error(400, error);
+            return json_error(409, error);
         }
         let old = C::items_mut(&mut state).remove(position);
         if let Err(error) = Self::save_locked(&state) {
@@ -1598,14 +1661,33 @@ impl Module {
             Err(response) => return response,
         };
         let mut state = Self::lock(&self.state);
-        let Some(item) = C::items_mut(&mut state)
-            .iter_mut()
-            .find(|item| C::key(item) == key)
-        else {
-            return json_error(404, "条目不存在");
+        let prev = {
+            let Some(item) = C::items_mut(&mut state)
+                .iter_mut()
+                .find(|item| C::key(item) == key)
+            else {
+                return json_error(404, "条目不存在");
+            };
+            let prev = C::enabled(item);
+            C::set_enabled(item, body.enable);
+            prev
         };
-        C::set_enabled(item, body.enable);
+        let restore = |state: &mut State| {
+            if let Some(item) = C::items_mut(state)
+                .iter_mut()
+                .find(|item| C::key(item) == key)
+            {
+                C::set_enabled(item, prev);
+            }
+        };
+        if body.enable {
+            if let Err(error) = C::check_enable(&state, key) {
+                restore(&mut state);
+                return json_error(400, error);
+            }
+        }
         if let Err(error) = Self::save_locked(&state) {
+            restore(&mut state);
             return json_error(500, format!("保存失败: {error}"));
         }
         let view = C::items(&state)
@@ -1623,27 +1705,33 @@ impl Module {
         struct Body {
             keys: Vec<String>,
         }
-        let body: Body = parse_body(request).unwrap_or_default();
-        if body.keys.is_empty() {
-            return json_error(400, "请选择要删除的条目");
-        }
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let keys = match batch_keys(body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, error),
+        };
         let mut state = Self::lock(&self.state);
-        let old = C::items(&state).clone();
-        for key in &body.keys {
+        for key in &keys {
+            if !C::items(&state).iter().any(|item| C::key(item) == key) {
+                return json_error(404, format!("条目 {key} 不存在"));
+            }
             if let Err(error) = C::before_remove(&state, key) {
-                return json_error(400, error);
+                return json_error(409, error);
             }
         }
-        C::items_mut(&mut state).retain(|item| !body.keys.iter().any(|key| key == C::key(item)));
-        let deleted = old.len() - C::items(&state).len();
+        let old = C::items(&state).clone();
+        C::items_mut(&mut state).retain(|item| !keys.iter().any(|key| key == C::key(item)));
         if let Err(error) = Self::save_locked(&state) {
             *C::items_mut(&mut state) = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        for key in &body.keys {
+        for key in &keys {
             C::on_remove(&mut state, key);
         }
-        json_response(json!({"deleted": deleted}))
+        json_response(json!({"deleted": keys.len()}))
     }
 
     fn crud_batch_enable<C: Collection>(&self, request: &Request) -> Response {
@@ -1653,22 +1741,63 @@ impl Module {
             keys: Vec<String>,
             enable: bool,
         }
-        let body: Body = parse_body(request).unwrap_or_default();
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let keys = match batch_keys(body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, error),
+        };
         let mut state = Self::lock(&self.state);
-        let mut changed = 0usize;
-        for item in C::items_mut(&mut state).iter_mut() {
-            if body.keys.iter().any(|key| key == C::key(item)) && C::enabled(item) != body.enable {
-                C::set_enabled(item, body.enable);
-                changed += 1;
+        for key in &keys {
+            if !C::items(&state).iter().any(|item| C::key(item) == key) {
+                return json_error(404, format!("条目 {key} 不存在"));
             }
         }
-        if let Err(error) = Self::save_locked(&state) {
-            return json_error(500, format!("保存失败: {error}"));
+        let mut changed = Vec::new();
+        let mut previous = Vec::new();
+        {
+            let items = C::items_mut(&mut state);
+            for key in &keys {
+                if let Some(item) = items.iter_mut().find(|item| C::key(item) == key) {
+                    let before = C::enabled(item);
+                    if before != body.enable {
+                        C::set_enabled(item, body.enable);
+                        changed.push(key.clone());
+                        previous.push(before);
+                    }
+                }
+            }
         }
-        for key in &body.keys {
-            C::on_change(&mut state, key);
+        let restore = |state: &mut State| {
+            for (key, value) in changed.iter().zip(previous.iter()) {
+                if let Some(item) = C::items_mut(state)
+                    .iter_mut()
+                    .find(|item| C::key(item) == key)
+                {
+                    C::set_enabled(item, *value);
+                }
+            }
+        };
+        if body.enable {
+            for key in &changed {
+                if let Err(error) = C::check_enable(&state, key) {
+                    restore(&mut state);
+                    return json_error(400, error);
+                }
+            }
         }
-        json_response(json!({"changed": changed}))
+        if !changed.is_empty() {
+            if let Err(error) = Self::save_locked(&state) {
+                restore(&mut state);
+                return json_error(500, format!("保存失败: {error}"));
+            }
+            for key in &changed {
+                C::on_change(&mut state, key);
+            }
+        }
+        json_response(json!({"changed": changed.len()}))
     }
 
     fn crud_order<C: Collection>(&self, request: &Request) -> Response {
@@ -1677,16 +1806,23 @@ impl Module {
         struct Body {
             keys: Vec<String>,
         }
-        let body: Body = parse_body(request).unwrap_or_default();
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
         let mut state = Self::lock(&self.state);
         let old = C::items(&state).clone();
         if body.keys.len() != old.len() {
             return json_error(400, "排序列表与条目数量不一致");
         }
         let mut ordered = Vec::with_capacity(old.len());
+        let mut seen = HashSet::new();
         for key in &body.keys {
+            if !seen.insert(key.clone()) {
+                return json_error(400, format!("排序列表包含未知或重复条目 {key}"));
+            }
             let Some(item) = old.iter().find(|item| C::key(item) == key) else {
-                return json_error(400, "排序列表包含不存在的条目");
+                return json_error(400, format!("排序列表包含未知或重复条目 {key}"));
             };
             ordered.push(item.clone());
         }
@@ -1705,18 +1841,35 @@ impl Module {
             keys: Vec<String>,
             group: String,
         }
-        let body: Body = parse_body(request).unwrap_or_default();
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let keys = match batch_keys(body.keys) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, error),
+        };
         let group = body.group.trim().to_owned();
         if group.chars().count() > 64 {
             return json_error(400, "分组名称不能超过 64 个字符");
         }
         let mut state = Self::lock(&self.state);
-        for item in C::items_mut(&mut state).iter_mut() {
-            if body.keys.iter().any(|key| key == C::key(item)) {
+        for key in &keys {
+            if !C::items(&state).iter().any(|item| C::key(item) == key) {
+                return json_error(404, format!("条目 {key} 不存在"));
+            }
+        }
+        let old = C::items(&state).clone();
+        for key in &keys {
+            if let Some(item) = C::items_mut(&mut state)
+                .iter_mut()
+                .find(|item| C::key(item) == key)
+            {
                 C::set_group(item, group.clone());
             }
         }
         if let Err(error) = Self::save_locked(&state) {
+            *C::items_mut(&mut state) = old;
             return json_error(500, format!("保存失败: {error}"));
         }
         json_response(json!({"ok": true}))
@@ -1732,6 +1885,9 @@ trait Collection {
     fn set_key(item: &mut Self::Item, key: String);
     fn enabled(item: &Self::Item) -> bool;
     fn set_enabled(item: &mut Self::Item, value: bool);
+    fn check_enable(_state: &State, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn set_group(item: &mut Self::Item, group: String);
     fn validate(item: &mut Self::Item, state: &State) -> Result<(), String>;
     fn merge(_old: &Self::Item, _updated: &mut Self::Item) {}
@@ -1766,6 +1922,12 @@ impl Collection for Listeners {
     }
     fn set_enabled(item: &mut Self::Item, value: bool) {
         item.enable = value;
+    }
+    fn check_enable(state: &State, key: &str) -> Result<(), String> {
+        let Some(listener) = state.cfg.listeners.iter().find(|item| item.key == key) else {
+            return Ok(());
+        };
+        check_http_port_conflict(listener, &state.cfg.listeners)
     }
     fn set_group(item: &mut Self::Item, group: String) {
         item.remark = group;
@@ -2467,6 +2629,17 @@ mod tests {
         serde_json::from_slice(&response.expect("响应为空").body).unwrap()
     }
 
+    fn break_save(module: &Module) {
+        let path = {
+            let state = Module::lock(&module.state);
+            state.store.as_ref().expect("store").path(ID).unwrap()
+        };
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+    }
+
     fn create_listener(module: &Module, name: &str, port: i64, sites: Value) -> Value {
         json_body(module.handle(&request(
             "POST",
@@ -2684,13 +2857,209 @@ mod tests {
             &format!("/api/webservice/panels/{key}"),
             json!({}),
         ));
-        assert_eq!(response.unwrap().status, 400);
+        assert_eq!(response.unwrap().status, 409);
         let group = module.handle(&request(
             "PUT",
             "/api/webservice/panels-group",
             json!({"keys": [key], "group": "apps"}),
         ));
         assert_eq!(group.unwrap().status, 200);
+    }
+
+    #[test]
+    fn batch_enable_validates_keys_and_rolls_back() {
+        let module = setup();
+        let create = |name: &str, enable: bool| {
+            let created = json_body(module.handle(&request(
+                "POST",
+                "/api/webservice/iplists",
+                json!({"name": name, "url": "https://example.com/list.txt", "enable": enable}),
+            )));
+            created["key"].as_str().unwrap().to_owned()
+        };
+        let a = create("a", false);
+        let b = create("b", true);
+        let status = |body: Value| {
+            module
+                .handle(&request("PUT", "/api/webservice/iplists-enable", body))
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(json!({"keys": [], "enable": true})), 400);
+        let many: Vec<String> = (0..501).map(|index| format!("k{index}")).collect();
+        assert_eq!(status(json!({"keys": many, "enable": true})), 400);
+        let raw: Vec<String> = (0..1001).map(|index| format!("k{index}")).collect();
+        assert_eq!(status(json!({"keys": raw, "enable": true})), 400);
+
+        let result = json_body(module.handle(&request(
+            "PUT",
+            "/api/webservice/iplists-enable",
+            json!({"keys": [a.clone(), a.clone(), b.clone()], "enable": true}),
+        )));
+        assert_eq!(result["changed"], 1);
+        assert!(Module::lock(&module.state)
+            .cfg
+            .ip_lists
+            .iter()
+            .all(|item| item.enable));
+
+        let snapshot = Module::lock(&module.state).cfg.ip_lists.clone();
+        assert_eq!(
+            status(json!({"keys": [a.clone(), "missing"], "enable": false})),
+            404
+        );
+        assert_eq!(Module::lock(&module.state).cfg.ip_lists, snapshot);
+
+        break_save(&module);
+        assert_eq!(status(json!({"keys": [a, b], "enable": false})), 500);
+        assert_eq!(Module::lock(&module.state).cfg.ip_lists, snapshot);
+    }
+
+    #[test]
+    fn batch_delete_requires_existing_keys_and_allows_only_unreferenced() {
+        let module = setup();
+        let main = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/panels",
+            json!({"name": "main", "enable": true}),
+        )));
+        let spare = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/panels",
+            json!({"name": "spare", "enable": true}),
+        )));
+        let main_key = main["key"].as_str().unwrap().to_owned();
+        let spare_key = spare["key"].as_str().unwrap().to_owned();
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "web", "port": 80, "sites": [{
+                "name": "nav", "enable": true, "type": "panel", "panel": main_key,
+                "domains": ["nav.example.com"]
+            }]}),
+        ));
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/panels-delete", body))
+                .unwrap()
+                .status
+        };
+
+        assert_eq!(status(json!({"keys": [spare_key.clone(), main_key]})), 409);
+        assert_eq!(Module::lock(&module.state).cfg.panels.len(), 2);
+        assert_eq!(status(json!({"keys": [spare_key.clone(), "missing"]})), 404);
+        assert_eq!(Module::lock(&module.state).cfg.panels.len(), 2);
+
+        break_save(&module);
+        assert_eq!(status(json!({"keys": [spare_key]})), 500);
+        assert_eq!(Module::lock(&module.state).cfg.panels.len(), 2);
+    }
+
+    #[test]
+    fn batch_group_validates_keys_and_rolls_back() {
+        let module = setup();
+        let create = |name: &str| {
+            let created = json_body(module.handle(&request(
+                "POST",
+                "/api/webservice/panels",
+                json!({"name": name, "enable": true}),
+            )));
+            created["key"].as_str().unwrap().to_owned()
+        };
+        let a = create("a");
+        let b = create("b");
+        let status = |body: Value| {
+            module
+                .handle(&request("PUT", "/api/webservice/panels-group", body))
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(json!({"keys": [], "group": "ops"})), 400);
+        assert_eq!(
+            status(json!({"keys": [a.clone(), b.clone()], "group": "x".repeat(65)})),
+            400
+        );
+        assert_eq!(
+            status(json!({"keys": [a.clone(), "missing"], "group": "ops"})),
+            404
+        );
+        assert_eq!(
+            status(json!({"keys": [a.clone(), b.clone()], "group": "ops"})),
+            200
+        );
+        {
+            let state = Module::lock(&module.state);
+            assert!(state.cfg.panels.iter().all(|item| item.group == "ops"));
+        }
+
+        break_save(&module);
+        assert_eq!(status(json!({"keys": [a, b], "group": "dev"})), 500);
+        let state = Module::lock(&module.state);
+        assert!(state.cfg.panels.iter().all(|item| item.group == "ops"));
+    }
+
+    #[test]
+    fn batch_enable_checks_listener_port_conflict() {
+        let module = setup();
+        let site = json!([{"name": "app", "enable": true, "domains": ["app.example.com"],
+                           "targets": ["http://127.0.0.1:3000"]}]);
+        module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "a", "enable": true, "port": 8443, "tls": true,
+                   "httpPort": 80, "sites": site.clone()}),
+        ));
+        let created = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": "b", "port": 8444, "tls": true,
+                   "httpPort": 80, "sites": site}),
+        )));
+        let key = created["key"].as_str().unwrap().to_owned();
+        let status = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/listeners-enable",
+                json!({"keys": [key], "enable": true}),
+            ))
+            .unwrap()
+            .status;
+        assert_eq!(status, 400);
+        assert!(!Module::lock(&module.state).cfg.listeners[1].enable);
+    }
+
+    #[test]
+    fn batch_order_rejects_duplicate_keys() {
+        let module = setup();
+        for name in ["a", "b"] {
+            module.handle(&request(
+                "POST",
+                "/api/webservice/iplists",
+                json!({"name": name, "url": "https://example.com/list.txt"}),
+            ));
+        }
+        let before: Vec<String> = Module::lock(&module.state)
+            .cfg
+            .ip_lists
+            .iter()
+            .map(|item| item.key.clone())
+            .collect();
+        let status = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/iplists-order",
+                json!({"keys": [before[0], before[0]]}),
+            ))
+            .unwrap()
+            .status;
+        assert_eq!(status, 400);
+        let after: Vec<String> = Module::lock(&module.state)
+            .cfg
+            .ip_lists
+            .iter()
+            .map(|item| item.key.clone())
+            .collect();
+        assert_eq!(after, before);
     }
 
     #[test]
