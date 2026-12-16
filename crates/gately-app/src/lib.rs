@@ -3,6 +3,7 @@
 //! HTTP 服务尚未接入；这里先把 `Init → enabled 解析 → Start(正序) → Stop(逆序)`、
 //! disabled 403 / absent 404 的状态判断和 GitHubToken 动态读取固定下来。
 
+mod audit_api;
 mod fileusers;
 mod geoip_api;
 mod log_api;
@@ -594,6 +595,7 @@ impl AppHandler {
                         }
                     }
                     "/api/history" => Some(self.handle_history_list(&app)),
+                    "/api/audit" => Some(self.handle_audit(&app, request)),
                     path if match_path("/api/history/{name}/{id}/diff", path).is_some() => {
                         let params = match_path("/api/history/{name}/{id}/diff", path).unwrap();
                         Some(self.handle_history_diff(&app, &params[0].1, &params[1].1))
@@ -18337,5 +18339,327 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    // ---------- 批 H4：GET /api/audit ----------
+
+    struct AuditFixture {
+        handler: AppHandler,
+        admin: String,
+        viewer: String,
+        wildcard: String,
+        metrics: String,
+        status: String,
+    }
+
+    fn audit_fixture(name: &str) -> AuditFixture {
+        let dir = temp_config_dir(name);
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        accounts.add_user("viewer", "RiverBlue42!").unwrap();
+        let admin = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let viewer = accounts
+            .login("1.2.3.4", "viewer", "RiverBlue42!")
+            .unwrap()
+            .token;
+        let mut tokens =
+            TokenManager::open(store, &["metrics".to_owned(), "status".to_owned()]).unwrap();
+        let wildcard = tokens
+            .create(Input::new("wildcard", vec!["*".into()]))
+            .unwrap()
+            .1;
+        let metrics = tokens
+            .create(Input::new("metrics", vec!["metrics:read".into()]))
+            .unwrap()
+            .1;
+        let status = tokens
+            .create(Input::new("status", vec!["status:read".into()]))
+            .unwrap()
+            .1;
+        let app = App::new(Options::new(dir)).unwrap();
+        AuditFixture {
+            handler: AppHandler::with_managers(app, accounts, tokens),
+            admin,
+            viewer,
+            wildcard,
+            metrics,
+            status,
+        }
+    }
+
+    fn audit_request(query: &str) -> Request {
+        let mut request = Request::new("GET", "/api/audit");
+        request.query = query.to_owned();
+        request
+    }
+
+    fn audit_bearer_request(query: &str, token: &str) -> Request {
+        let mut request = bearer("GET", "/api/audit", token);
+        request.query = query.to_owned();
+        request
+    }
+
+    #[test]
+    fn audit_auth_matrix() {
+        let fixture = audit_fixture("audit-auth");
+        assert_eq!(fixture.handler.handle(&audit_request("")).status, 401);
+        for token in [&fixture.wildcard, &fixture.metrics, &fixture.status] {
+            let response = fixture.handler.handle(&audit_bearer_request("", token));
+            assert_eq!(response.status, 403);
+            assert_eq!(
+                json_body(&response)["error"],
+                "该接口不允许使用 API 令牌访问，请使用登录会话"
+            );
+        }
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&audit_bearer_request("", &fixture.viewer))
+                .status,
+            403
+        );
+        assert_eq!(
+            fixture
+                .handler
+                .handle(&audit_bearer_request("", &fixture.admin))
+                .status,
+            200
+        );
+    }
+
+    #[test]
+    fn audit_filters_pagination_sort_and_omitempty() {
+        let dir = temp_config_dir("audit-filters");
+        let entry =
+            |time: &str, category: &str, actor: &str, ip: &str, extra: serde_json::Value| {
+                let mut value =
+                    json!({"time": time, "category": category, "actor": actor, "ip": ip});
+                if let (Some(map), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                    for (key, item) in extra {
+                        map.insert(key.clone(), item.clone());
+                    }
+                }
+                value
+            };
+        let lines = [
+            // 时间故意不按字典序排列：.1Z 的字符串大于 .12Z，但数值更小。
+            entry(
+                "2026-01-01T10:00:00Z",
+                "login",
+                "alice",
+                "10.0.0.1",
+                json!({"path": "/api/login", "method": "POST", "status": 200, "detail": "ok"}),
+            ),
+            entry(
+                "2026-01-01T11:00:00.12Z",
+                "access",
+                "carol",
+                "10.0.0.3",
+                json!({
+                    "module": "backup", "via": "proxy", "path": "/api/system/backup",
+                    "method": "GET", "status": 200, "detail": "download"
+                }),
+            ),
+            entry(
+                "2026-01-01T11:00:00.1Z",
+                "change",
+                "bob",
+                "10.0.0.2",
+                json!({
+                    "module": "system", "path": "/api/system/settings",
+                    "method": "PUT", "status": 200
+                }),
+            ),
+            entry(
+                "2026-01-01T12:00:00Z",
+                "change",
+                "alice",
+                "10.0.0.4",
+                json!({
+                    "module": "nettools", "path": "/api/nettools/probe",
+                    "method": "POST", "status": 500, "detail": "failed"
+                }),
+            ),
+            entry(
+                "2026-01-01T13:00:00Z",
+                "login",
+                "dave",
+                "10.0.0.5",
+                json!({"path": "/api/login", "method": "POST", "status": 401, "detail": "bad-pass"}),
+            ),
+            // 只有必填字段：其余字段应被 omitempty 省略。
+            entry(
+                "2026-01-01T09:00:00Z",
+                "login",
+                "eve",
+                "10.0.0.6",
+                json!({}),
+            ),
+            // 坏行：应跳过。
+            json!("not json"),
+        ];
+        let body = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("audit.log"), body).unwrap();
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        // 默认：全部命中按时间数值降序（13:00、12:00、.12Z、.1Z、10:00、09:00）。
+        let response = handler.handle(&audit_request(""));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["total"], 6);
+        let entries = body["entries"].as_array().unwrap();
+        let times: Vec<&str> = entries
+            .iter()
+            .map(|item| item["time"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            times,
+            vec![
+                "2026-01-01T13:00:00Z",
+                "2026-01-01T12:00:00Z",
+                "2026-01-01T11:00:00.12Z",
+                "2026-01-01T11:00:00.1Z",
+                "2026-01-01T10:00:00Z",
+                "2026-01-01T09:00:00Z",
+            ]
+        );
+
+        // omitempty：最后一条只有 time/actor/ip/category。
+        let minimal = &entries[5];
+        for key in ["via", "module", "method", "path", "status", "detail"] {
+            assert!(minimal.get(key).is_none(), "{key} 应被省略");
+        }
+        for key in ["time", "actor", "ip", "category"] {
+            assert!(minimal.get(key).is_some(), "{key} 应始终存在");
+        }
+        assert_eq!(entries[0]["status"], 401);
+
+        // category / module / actor 精确过滤。
+        let body = json_body(&handler.handle(&audit_request("category=login")));
+        assert_eq!(body["total"], 3);
+        for item in body["entries"].as_array().unwrap() {
+            assert_eq!(item["category"], "login");
+        }
+        let body = json_body(&handler.handle(&audit_request("module=system")));
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["entries"][0]["actor"], "bob");
+        let body = json_body(&handler.handle(&audit_request("actor=alice")));
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["entries"][0]["time"], "2026-01-01T12:00:00Z");
+
+        // q：大小写不敏感子串，覆盖 path/actor/ip/via/detail/method。
+        for query in [
+            "q=BOB",
+            "q=proxy",
+            "q=DOWNLOAD",
+            "q=failed",
+            "q=10.0.0.4",
+            "q=PUT",
+        ] {
+            assert_eq!(
+                json_body(&handler.handle(&audit_request(query)))["total"],
+                1,
+                "{query} 应命中一条"
+            );
+        }
+        assert_eq!(
+            json_body(&handler.handle(&audit_request("q=not-present")))["total"],
+            0
+        );
+
+        // limit 与 offset：total 不受分页影响，offset 跳过最新的命中项。
+        let body = json_body(&handler.handle(&audit_request("limit=2")));
+        assert_eq!(body["total"], 6);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(body["entries"][0]["time"], "2026-01-01T13:00:00Z");
+
+        let body = json_body(&handler.handle(&audit_request("limit=2&offset=1")));
+        assert_eq!(body["total"], 6);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(body["entries"][0]["time"], "2026-01-01T12:00:00Z");
+        assert_eq!(body["entries"][1]["time"], "2026-01-01T11:00:00.12Z");
+
+        // 非法 limit/offset 按 0 处理（limit→默认 100），不返回 400。
+        let body = json_body(&handler.handle(&audit_request("limit=abc&offset=xyz")));
+        assert_eq!(body["total"], 6);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn audit_limit_cap_rotated_files_and_empty_results() {
+        let dir = temp_config_dir("audit-cap");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+
+        // 文件不存在：entries=[] 且 total=0。
+        let response = handler.handle(&audit_request(""));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response), json!({"entries": [], "total": 0}));
+
+        // 空文件同样返回空结果。
+        std::fs::write(dir.join("audit.log"), "").unwrap();
+        assert_eq!(
+            json_body(&handler.handle(&audit_request(""))),
+            json!({"entries": [], "total": 0})
+        );
+
+        // 轮转文件参与搜索；坏行与不合法时间跳过。
+        let make = |time: &str, actor: &str| {
+            json!({"time": time, "actor": actor, "ip": "1.2.3.4", "category": "login"}).to_string()
+        };
+        let lines = [
+            make("2026-02-01T00:00:00Z", "main"),
+            "garbage line".to_owned(),
+            json!({"time": "bad-time", "actor": "x", "ip": "1.1.1.1", "category": "login"})
+                .to_string(),
+        ];
+        std::fs::write(dir.join("audit.log"), lines.join("\n")).unwrap();
+        for (suffix, time, actor) in [
+            (".1", "2026-01-31T00:00:00Z", "rot1"),
+            (".2", "2026-01-30T00:00:00Z", "rot2"),
+            (".3", "2026-01-29T00:00:00Z", "rot3"),
+        ] {
+            std::fs::write(dir.join(format!("audit.log{suffix}")), make(time, actor)).unwrap();
+        }
+        let body = json_body(&handler.handle(&audit_request("")));
+        assert_eq!(body["total"], 4);
+        let actors: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["actor"].as_str().unwrap())
+            .collect();
+        assert_eq!(actors, vec!["main", "rot1", "rot2", "rot3"]);
+
+        let body = json_body(&handler.handle(&audit_request("actor=rot2")));
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["entries"][0]["actor"], "rot2");
+
+        // limit > 1000 截断到 1000：写 1005 条，全部命中但只返回 1000 条。
+        let many: Vec<String> = (0..1005)
+            .map(|i| {
+                json!({
+                    "time": format!("2026-03-01T00:{:02}:{:02}Z", i / 60, i % 60),
+                    "actor": format!("user{i}"),
+                    "ip": "1.2.3.4",
+                    "category": "login",
+                })
+                .to_string()
+            })
+            .collect();
+        let cap_dir = temp_config_dir("audit-cap-1000");
+        std::fs::write(cap_dir.join("audit.log"), many.join("\n")).unwrap();
+        let cap_handler = AppHandler::new(App::new(Options::new(&cap_dir)).unwrap());
+        let body = json_body(&cap_handler.handle(&audit_request("limit=2000")));
+        assert_eq!(body["total"], 1005);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 1000);
     }
 }
