@@ -11,8 +11,8 @@ pub use lucky::{convert_lucky_document, LuckyDocument, LuckyProxy, LuckyReport};
 use gately_config::Store;
 use gately_logbuf::{LogBuffer, Logger};
 use gately_module::{
-    Env, LogSourcer, Module as ModuleTrait, ModuleError, Request as HttpRequest, Response, Route,
-    Runtime, Summarizer,
+    CheckResult, Env, LogSourcer, Module as ModuleTrait, ModuleError, Request as HttpRequest,
+    Response, Route, Runtime, SelfChecker, Summarizer, CHECK_OK, CHECK_WARN,
 };
 use gately_proc::{resolve, Spec, State, Supervisor};
 use serde::de::DeserializeOwned;
@@ -880,6 +880,14 @@ impl ModuleTrait for Module {
         Ok(())
     }
 
+    fn as_self_checker(&self) -> Option<&dyn SelfChecker> {
+        Some(self)
+    }
+
+    fn as_summarizer(&self) -> Option<&dyn Summarizer> {
+        Some(self)
+    }
+
     fn routes(&self) -> Vec<Route> {
         let mut routes = Vec::new();
         for path in ["clients", "servers", "proxies"] {
@@ -1527,6 +1535,75 @@ impl Summarizer for Module {
     }
 }
 
+impl SelfChecker for Module {
+    /// 检查同一启用客户端内的重名代理；日志冲突与 frpc 控制台状态检查依赖外部进程，
+    /// Rust 版暂未接入（见报告），因此仅保留可离线判定的重名检查与 frp.ok。
+    fn self_check(&self, _env: &gately_module::CheckEnv) -> Vec<CheckResult> {
+        let state = Self::lock(&self.state);
+        let client_on = state.cfg.clients.iter().any(|item| item.enable);
+        let server_on = state.cfg.servers.iter().any(|item| item.enable);
+        if !client_on && !server_on {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let multi = state.cfg.clients.iter().filter(|item| item.enable).count() > 1;
+        for client in state.cfg.clients.iter().filter(|item| item.enable) {
+            let mut names: Vec<&str> = state
+                .cfg
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.enable && proxy.client == client.key)
+                .map(|proxy| proxy.name.as_str())
+                .collect();
+            names.sort_unstable();
+            let mut position = 0;
+            while position < names.len() {
+                let name = names[position];
+                let mut count = 1;
+                while position + count < names.len() && names[position + count] == name {
+                    count += 1;
+                }
+                if count > 1 {
+                    let label = if multi {
+                        format!("{} / {}", client.name, name)
+                    } else {
+                        name.to_owned()
+                    };
+                    out.push(CheckResult::with_param(
+                        "frp.duplicate",
+                        CHECK_WARN,
+                        "proxy",
+                        label,
+                    ));
+                }
+                position += count;
+            }
+        }
+        if client_on && out.is_empty() {
+            let enabled = state
+                .cfg
+                .proxies
+                .iter()
+                .filter(|proxy| {
+                    proxy.enable
+                        && state
+                            .cfg
+                            .clients
+                            .iter()
+                            .any(|c| c.enable && c.key == proxy.client)
+                })
+                .count();
+            out.push(CheckResult::with_param(
+                "frp.ok",
+                CHECK_OK,
+                "count",
+                enabled.to_string(),
+            ));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ParsedImport {
     role: String,
@@ -1956,6 +2033,69 @@ mod tests {
         );
         assert_eq!(module.log_sources(), vec!["c".to_owned()]);
         assert_eq!(module.summary(), "客户端 0/1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selfcheck_reports_duplicate_proxy_names() {
+        let dir = temp_dir("selfcheck-dup");
+        let module = init_module(&dir);
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.clients.push(Client {
+                key: "c1".into(),
+                name: "客户端1".into(),
+                enable: true,
+                ..Client::default()
+            });
+            for key in ["p1", "p2"] {
+                state.cfg.proxies.push(Proxy {
+                    key: key.into(),
+                    name: "web".into(),
+                    enable: true,
+                    client: "c1".into(),
+                    ..Proxy::default()
+                });
+            }
+        }
+        let results = SelfChecker::self_check(&module, &gately_module::CheckEnv::default());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id(), "frp.duplicate");
+        assert_eq!(results[0].status(), CHECK_WARN);
+        assert_eq!(results[0].params().unwrap()["proxy"], "web");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selfcheck_reports_ok_and_skips_disabled_instances() {
+        let dir = temp_dir("selfcheck-ok");
+        let module = init_module(&dir);
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.clients.push(Client {
+                key: "c1".into(),
+                name: "客户端1".into(),
+                enable: true,
+                ..Client::default()
+            });
+            state.cfg.proxies.push(Proxy {
+                name: "web".into(),
+                enable: true,
+                client: "c1".into(),
+                ..Proxy::default()
+            });
+        }
+        let results = SelfChecker::self_check(&module, &gately_module::CheckEnv::default());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id(), "frp.ok");
+        assert_eq!(results[0].status(), CHECK_OK);
+        assert_eq!(results[0].params().unwrap()["count"], "1");
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.clients.clear();
+            state.cfg.proxies.clear();
+        }
+        assert!(SelfChecker::self_check(&module, &gately_module::CheckEnv::default()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

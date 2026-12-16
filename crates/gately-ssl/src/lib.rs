@@ -13,7 +13,8 @@ pub use config::{
 use gately_config::Store;
 use gately_logbuf::LogBuffer;
 use gately_module::{
-    Env, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime, Summarizer,
+    CheckResult, Env, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
+    SelfChecker, Summarizer, CHECK_FAIL, CHECK_OK, CHECK_WARN,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -585,6 +586,14 @@ impl ModuleTrait for Module {
         routes()
     }
 
+    fn as_self_checker(&self) -> Option<&dyn SelfChecker> {
+        Some(self)
+    }
+
+    fn as_summarizer(&self) -> Option<&dyn Summarizer> {
+        Some(self)
+    }
+
     fn handle(&self, request: &Request) -> Option<Response> {
         let path = request.path.strip_prefix("/api/ssl")?;
         let method = request.method.to_ascii_uppercase();
@@ -643,6 +652,182 @@ impl Summarizer for Module {
             format!("证书: {enabled}（签发中: {obtaining}）")
         }
     }
+}
+
+impl SelfChecker for Module {
+    /// 检查启用的证书是否已过期或即将过期，与 Go `ssl.SelfCheck` 一致。
+    fn self_check(&self, _env: &gately_module::CheckEnv) -> Vec<CheckResult> {
+        let state = Self::lock(&self.state);
+        let now = now_secs() as i64;
+        let mut out = Vec::new();
+        for cert in &state.cfg.certs {
+            if !cert.enable || cert.cert_pem.is_empty() {
+                continue;
+            }
+            let Some(not_after) = cert_not_after(&cert.cert_pem) else {
+                continue;
+            };
+            let days = (not_after - now) / 86400;
+            let mut params = HashMap::new();
+            params.insert("cert".to_owned(), cert_label(cert));
+            params.insert("days".to_owned(), days.to_string());
+            let (id, status) = if days < 0 {
+                ("cert.expired", CHECK_FAIL)
+            } else if days < 14 {
+                ("cert.expiring", CHECK_WARN)
+            } else {
+                ("cert.ok", CHECK_OK)
+            };
+            out.push(CheckResult::with_params(id, status, params));
+        }
+        out
+    }
+}
+
+fn cert_label(cert: &Cert) -> String {
+    if !cert.remark.is_empty() {
+        return cert.remark.clone();
+    }
+    if let Some(domain) = cert.acme.domains.first() {
+        return domain.clone();
+    }
+    cert.key.clone()
+}
+
+/// 从一个 DER 字节流中读取一个 ASN.1 TLV。
+struct Der<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Der<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_tlv(&mut self) -> Option<(u8, &'a [u8])> {
+        let tag = *self.data.get(self.pos)?;
+        self.pos += 1;
+        let first = *self.data.get(self.pos)?;
+        self.pos += 1;
+        let length = if first & 0x80 == 0 {
+            first as usize
+        } else {
+            let count = (first & 0x7f) as usize;
+            if count == 0 || count > 4 {
+                return None;
+            }
+            let mut length = 0usize;
+            for _ in 0..count {
+                length = (length << 8) | (*self.data.get(self.pos)? as usize);
+                self.pos += 1;
+            }
+            length
+        };
+        let value = self.data.get(self.pos..self.pos + length)?;
+        self.pos += length;
+        Some((tag, value))
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            byte if byte.is_ascii_whitespace() => continue,
+            _ => return None,
+        } as u32;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+            accumulator &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn asn1_time(tag: u8, value: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(value).ok()?;
+    let (year, rest) = match tag {
+        0x17 => {
+            // UTCTime: YYMMDDHHMMSSZ
+            let short: i64 = text.get(0..2)?.parse().ok()?;
+            (
+                if short >= 50 {
+                    1900 + short
+                } else {
+                    2000 + short
+                },
+                &text[2..],
+            )
+        }
+        0x18 => {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ
+            (text.get(0..4)?.parse().ok()?, &text[4..])
+        }
+        _ => return None,
+    };
+    let month: i64 = rest.get(0..2)?.parse().ok()?;
+    let day: i64 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let minute: i64 = rest.get(6..8)?.parse().ok()?;
+    let second: i64 = rest.get(8..10)?.parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// 从 PEM 中解析 X.509 证书的 notAfter（Unix 秒），无需引入完整 TLS 栈。
+/// 只读取 tbsCertificate 中第一对 Time 序列的第二个值。
+fn cert_not_after(pem: &str) -> Option<i64> {
+    let begin = "-----BEGIN CERTIFICATE-----";
+    let end = "-----END CERTIFICATE-----";
+    let body = pem.split_once(begin)?.1.split_once(end)?.0;
+    let der = decode_base64(body)?;
+    let mut root = Der::new(&der);
+    let (tag, certificate) = root.read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut certificate = Der::new(certificate);
+    let (tag, tbs) = certificate.read_tlv()?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut tbs = Der::new(tbs);
+    while let Some((tag, value)) = tbs.read_tlv() {
+        if tag != 0x30 {
+            continue;
+        }
+        let mut validity = Der::new(value);
+        let Some((before_tag, _)) = validity.read_tlv() else {
+            continue;
+        };
+        let Some((after_tag, not_after)) = validity.read_tlv() else {
+            continue;
+        };
+        if matches!(before_tag, 0x17 | 0x18) && matches!(after_tag, 0x17 | 0x18) {
+            return asn1_time(after_tag, not_after);
+        }
+    }
+    None
 }
 
 /// 路由表：与 Go `Routes()` 全文逐条对应。
@@ -1039,5 +1224,78 @@ mod tests {
         download.query = "type=crt".into();
         assert_eq!(module.handle(&download).unwrap().status, 200);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIDITCCAgmgAwIBAgIUVzRk3bLm5znrdIEcAhX2pE8o2fowDQYJKoZIhvcNAQEL\n\
+BQAwIDEeMBwGA1UEAwwVc2VsZmNoZWNrLmV4YW1wbGUuY29tMB4XDTI2MTIxNjAw\n\
+NDUzN1oXDTI3MTIxNjAwNDUzN1owIDEeMBwGA1UEAwwVc2VsZmNoZWNrLmV4YW1w\n\
+bGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyXTB0Qk9PXS3\n\
+Tow1k9rZfYU+yOypGVoQ6xTW3vwYqxOQNnZhdaWzR3j6of28pvOCahoT7wQHC9we\n\
++PmCT3RRiH6poJkDOM3Un5IUSeIKHWOdedHAmEXN0y+M/nU9vpMw/911eMPNZf1H\n\
+w92vCdXNnW3ckAkV3ULAJxVPeoiJvYX+S3NzSUzBPWD5A10RoMNmF9l9ioAf+fPH\n\
+7mgmdG7TNAYhnHtysFA3jRLjJtd0L0XT5WGOP3b+oPv6lbxhDUD4C9UYmkz0NHQS\n\
+YyxZQpUfIPjWGrJ4CJN08qr0jTTm7Y4AjkWB7BN0RA0UH5nhrOL2ceN+anjPJPG1\n\
+EkxVVyKfAQIDAQABo1MwUTAdBgNVHQ4EFgQUDWRkFbK4XSk9OKS5m3VRhTl+6o8w\n\
+HwYDVR0jBBgwFoAUDWRkFbK4XSk9OKS5m3VRhTl+6o8wDwYDVR0TAQH/BAUwAwEB\n\
+/zANBgkqhkiG9w0BAQsFAAOCAQEAD7qFmcaH7lPyonMsz7EftDrNoDLVkZiKTsU5\n\
+Juo7m1EVvYZOTjx26+BoYuedwD+VdXkNozh1+e5dqYeZr+1IqpNriOXSB+IRvPop\n\
+HOSDWbzZknMbf8wMVlndBaxQjHwvTTvUcpUJ6rrJKVuOgxxw015FqHv9CB083lar\n\
+G61KwpmOm3GLrVx8IJo6kjbOyKtZ+l88y6tvoaMiVR6r1esFbge+mtjLmq61F/RC\n\
+mAznHr+EFf+sq1HfOe2WWMcgV0d0HEwe02kXATU+zfMU9O8iU3f7mHQ42pJ+A+zV\n\
+iOXeZ4ujmqwkIvS0Z8nLKN4LVC+/O796J6M8+yVfkK/Tk5eCMA==\n\
+-----END CERTIFICATE-----";
+
+    #[test]
+    fn cert_not_after_is_parsed_from_pem() {
+        let not_after = cert_not_after(TEST_CERT).expect("测试证书必须能解析出 notAfter");
+        // 证书 notAfter 为 2027-12-16 00:45:37 UTC，用同一个日期函数构造期望值。
+        let expected = days_from_civil(2027, 12, 16) * 86400 + 45 * 60 + 37;
+        assert_eq!(not_after, expected);
+        assert!(cert_not_after("not a pem").is_none());
+    }
+
+    #[test]
+    fn self_check_reports_ok_for_fresh_certificate() {
+        let module = Module::new();
+        {
+            let mut state = Module::lock(&module.state);
+            let mut cert = Cert {
+                key: "cert1".into(),
+                remark: "主证书".into(),
+                enable: true,
+                cert_pem: TEST_CERT.into(),
+                ..Cert::default()
+            };
+            cert.acme.domains = vec!["selfcheck.example.com".into()];
+            state.cfg.certs.push(cert);
+        }
+        let results = SelfChecker::self_check(&module, &gately_module::CheckEnv::default());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id(), "cert.ok");
+        assert_eq!(results[0].status(), CHECK_OK);
+        assert_eq!(results[0].params().unwrap()["cert"], "主证书");
+        let days: i64 = results[0].params().unwrap()["days"].parse().unwrap();
+        assert!(days > 14, "测试证书有效期应大于 14 天");
+    }
+
+    #[test]
+    fn self_check_skips_disabled_and_unparseable_certs() {
+        let module = Module::new();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.certs.push(Cert {
+                enable: false,
+                cert_pem: TEST_CERT.into(),
+                ..Cert::default()
+            });
+            state.cfg.certs.push(Cert {
+                enable: true,
+                cert_pem: "garbage".into(),
+                ..Cert::default()
+            });
+        }
+        let results = SelfChecker::self_check(&module, &gately_module::CheckEnv::default());
+        assert!(results.is_empty());
     }
 }

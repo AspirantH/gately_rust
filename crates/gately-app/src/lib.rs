@@ -23,14 +23,18 @@ use gately_http::{
 };
 use gately_i18n::Lang;
 use gately_logbuf::LogBuffer;
-use gately_module::{Env, Identity, Module, Request, Response, Runtime};
+use gately_module::{
+    CheckEnv, CheckResult, Env, Identity, Module, Request, Response, Runtime, CHECK_FAIL,
+    CHECK_INFO, CHECK_OK, CHECK_WARN,
+};
 use gately_servername as server_name;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -986,6 +990,7 @@ impl AppHandler {
             "/api/account/totp/disable" => Some(self.handle_totp_disable(request)),
             "/api/account/users" => Some(self.handle_user_create(request)),
             "/api/system/confirm/rollback" => Some(self.handle_confirm_rollback(app)),
+            "/api/system/selfcheck" => Some(self.handle_self_check(app)),
             "/api/system/restart" => Some(self.handle_restart(app, request)),
             "/api/system/changeset/begin" => Some(self.handle_changeset_begin(app)),
             "/api/system/changeset/check" => Some(self.handle_changeset_check(app)),
@@ -1053,6 +1058,22 @@ impl AppHandler {
             Ok(false) => json_error(409, "没有待确认的配置变更"),
             Err(error) => json_error(500, &format!("回滚失败: {}", error.0)),
         }
+    }
+
+    /// `POST /api/system/selfcheck`：认证层已按 `!denied` 拒绝 API 令牌与只读账号。
+    fn handle_self_check(&self, app: &mut App) -> Response {
+        let results = run_self_check(app);
+        let results: Vec<Value> = results.iter().map(check_result_json).collect();
+        json_response(json!({ "results": results }))
+    }
+
+    /// 测试注入点：整组替换自检依赖，测试期间不会访问公网或监听特权端口。
+    #[cfg(test)]
+    fn set_selfcheck_deps(&self, deps: SelfCheckDeps) {
+        self.app
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .selfcheck_deps = deps;
     }
 
     fn handle_restart(&self, app: &mut App, request: &Request) -> Response {
@@ -2346,6 +2367,8 @@ pub struct App {
     token_provider: GitHubTokenProvider,
     logs: Arc<LogBuffer>,
     started_at: i64,
+    /// 自检依赖；生产为真实网络/本机探测，测试可整体替换，避免触碰公网。
+    selfcheck_deps: SelfCheckDeps,
 }
 
 impl App {
@@ -2449,6 +2472,7 @@ impl App {
             token_provider,
             logs,
             started_at: unix_now(),
+            selfcheck_deps: SelfCheckDeps::default(),
         })
     }
 
@@ -4061,11 +4085,612 @@ fn third_login_secrets(value: &Value) -> Value {
     Value::Object(out)
 }
 
+// ---------- 系统自检（Go internal/app/selfcheck.go） ----------
+//
+// 与 Go 版相同的四个框架检查（公网地址、NAT、时钟、80/443 端口）和模块专项检查。
+// 所有会访问公网/网卡/端口的操作都收拢在 `SelfCheckDeps` 里，生产用真实实现，
+// 测试注入假的闭包，因此单元测试不会发真实请求，也不会绑定特权端口。
+
+/// 公网 IP 查询地址，与 Go 的 `ipsource.DefaultIPv4URLs` / `DefaultIPv6URLs` 一致。
+const DEFAULT_IPV4_URLS: &[&str] = &[
+    "https://ipv4.ddnspod.com",
+    "https://api.ipify.org",
+    "https://ipv4.icanhazip.com",
+    "https://myip.ipip.net",
+];
+const DEFAULT_IPV6_URLS: &[&str] = &[
+    "https://ipv6.ddnspod.com",
+    "https://api6.ipify.org",
+    "https://ipv6.icanhazip.com",
+    "https://v6.ident.me",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+/// 一张网卡的名称与地址，对应 Go 的 `ifaceAddr`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfaceAddr {
+    pub name: String,
+    pub addrs: Vec<IpAddr>,
+}
+
+/// 端口监听尝试的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortBindState {
+    Ok,
+    InUse,
+    Denied,
+    Error(String),
+}
+
+pub type PublicIpLookup = dyn Fn(IpFamily) -> Result<IpAddr, String> + Send + Sync;
+pub type ClockProbe = dyn Fn() -> Option<i64> + Send + Sync;
+pub type PortProbe = dyn Fn(u16) -> PortBindState + Send + Sync;
+pub type InterfaceProbe = dyn Fn() -> Vec<IfaceAddr> + Send + Sync;
+
+/// 自检的外部依赖集合。生产使用 [`SelfCheckDeps::default`]，测试用结构体字面量替换。
+#[derive(Clone)]
+pub struct SelfCheckDeps {
+    pub lookup_ip: Arc<PublicIpLookup>,
+    pub clock_skew: Arc<ClockProbe>,
+    pub port_bind: Arc<PortProbe>,
+    pub interfaces: Arc<InterfaceProbe>,
+}
+
+impl Default for SelfCheckDeps {
+    fn default() -> Self {
+        Self {
+            lookup_ip: Arc::new(real_lookup_ip),
+            clock_skew: Arc::new(real_clock_skew),
+            port_bind: Arc::new(real_port_bind),
+            interfaces: Arc::new(real_interfaces),
+        }
+    }
+}
+
+/// 判断地址是否可用于公网解析（排除回环、链路本地、私有、ULA、CGNAT 等）。
+/// 该工具链的 `IpAddr::is_global()` 还在 unstable，故手工实现，语义对齐 Go 的 `ipsource.IsPublic`。
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224 {
+                return false;
+            }
+            if o[0] == 169 && o[1] == 254 {
+                return false;
+            }
+            if o[0] == 172 && (16..=31).contains(&o[1]) {
+                return false;
+            }
+            if o[0] == 192 && o[1] == 168 {
+                return false;
+            }
+            if o[0] == 100 && (o[1] & 0xc0) == 64 {
+                return false;
+            }
+            if o[0] == 192 && o[1] == 0 && o[2] == 2 {
+                return false;
+            }
+            if o[0] == 192 && o[1] == 88 && o[2] == 99 {
+                return false;
+            }
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let s = v6.segments();
+            if s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 {
+                return false;
+            }
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                return false;
+            }
+            if s[0] == 0x2001 && s[1] == 0x0db8 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// 从响应文本中抽取第一个“公网”地址，行为对齐 Go 的 `ipsource.Extract` + `pick`。
+fn extract_public_ip(text: &str, family: IpFamily) -> Option<IpAddr> {
+    let pattern = match family {
+        IpFamily::V4 => r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+        IpFamily::V6 => r"[0-9a-fA-F:]*:[0-9a-fA-F:.]+",
+    };
+    let re = regex::Regex::new(pattern).ok()?;
+    for found in re.find_iter(text) {
+        let raw = found.as_str();
+        let parsed = raw
+            .trim_matches(':')
+            .parse::<IpAddr>()
+            .or_else(|_| raw.parse::<IpAddr>());
+        if let Ok(ip) = parsed {
+            let family_ok = matches!(
+                (family, ip),
+                (IpFamily::V4, IpAddr::V4(_)) | (IpFamily::V6, IpAddr::V6(_))
+            );
+            if family_ok && is_public_ip(ip) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+fn split_http_response(raw: &str) -> (Option<String>, String) {
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .unwrap_or(("", raw));
+    let date = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("date") {
+            Some(value.trim().to_owned())
+        } else {
+            None
+        }
+    });
+    (date, body.to_owned())
+}
+
+/// 纯 std 的 HTTP GET（仅 http://）；https:// 借助系统 curl（Windows 10+ 自带）。
+/// 未使用 ureq：默认 TLS 依赖 ring 需要 C 编译器，native-tls 在 GNU 目标需要 dlltool，
+/// 当前工具链两者都不可用。单元测试通过 `SelfCheckDeps` 注入，不调用这里。
+fn http_get(
+    url: &str,
+    timeout_secs: u64,
+    depth: usize,
+) -> Result<(String, Option<String>), String> {
+    if depth > 3 {
+        return Err("重定向次数过多".to_owned());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let (authority, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let path = format!("/{tail}");
+        let timeout = Duration::from_secs(timeout_secs);
+        let addresses = authority
+            .to_socket_addrs()
+            .map_err(|error| error.to_string())?;
+        let mut last_error = "无法解析域名".to_owned();
+        for address in addresses {
+            let mut stream = match std::net::TcpStream::connect_timeout(&address, timeout) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last_error = error.to_string();
+                    continue;
+                }
+            };
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: curl/8.0 (Gately)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            );
+            if let Err(error) = stream.write_all(request.as_bytes()) {
+                last_error = error.to_string();
+                continue;
+            }
+            let mut raw = String::new();
+            if let Err(error) = stream.read_to_string(&mut raw) {
+                last_error = error.to_string();
+                continue;
+            }
+            let (date, body) = split_http_response(&raw);
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            if status.starts_with('3') {
+                if let Some(location) = raw.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("location") {
+                        Some(value.trim().to_owned())
+                    } else {
+                        None
+                    }
+                }) {
+                    return http_get(&location, timeout_secs, depth + 1);
+                }
+            }
+            return Ok((body, date));
+        }
+        Err(last_error)
+    } else if url.starts_with("https://") {
+        let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let output = Command::new(program)
+            .args([
+                "-sS",
+                "-L",
+                "--max-time",
+                &timeout_secs.to_string(),
+                "-A",
+                "curl/8.0 (Gately)",
+                "-D",
+                "-",
+                url,
+            ])
+            .output()
+            .map_err(|error| format!("调用 curl 失败: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+        let body = if let Some(index) = raw.rfind("\r\nHTTP/") {
+            let tail = &raw[index + 2..];
+            tail.split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_owned())
+                .unwrap_or_else(|| tail.to_owned())
+        } else {
+            split_http_response(&raw).1
+        };
+        let date = raw.lines().rev().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("date") {
+                Some(value.trim().to_owned())
+            } else {
+                None
+            }
+        });
+        Ok((body, date))
+    } else {
+        Err("不支持的 URL 协议".to_owned())
+    }
+}
+
+fn real_lookup_ip(family: IpFamily) -> Result<IpAddr, String> {
+    let urls: &[&str] = match family {
+        IpFamily::V4 => DEFAULT_IPV4_URLS,
+        IpFamily::V6 => DEFAULT_IPV6_URLS,
+    };
+    let mut errors = Vec::new();
+    for url in urls {
+        match http_get(url, 10, 0) {
+            Ok((body, _)) => {
+                if let Some(ip) = extract_public_ip(&body, family) {
+                    return Ok(ip);
+                }
+                errors.push(format!("{url}: 未找到公网地址"));
+            }
+            Err(error) => errors.push(format!("{url}: {error}")),
+        }
+    }
+    Err(format!("所有查询地址均失败: {}", errors.join("; ")))
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    months
+        .iter()
+        .position(|month| month.eq_ignore_ascii_case(name))
+        .map(|index| index as i64 + 1)
+}
+
+/// 公历日期转天数（Howard Hinnant 的算法），供 HTTP Date 解析使用。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 解析 HTTP Date 头（IMF-fixdate，如 `Sun, 06 Nov 1994 08:49:37 GMT`）为 Unix 秒。
+fn parse_http_date(value: &str) -> Option<i64> {
+    let (_, rest) = value.split_once(',')?;
+    let mut fields = rest.split_whitespace();
+    let day: i64 = fields.next()?.parse().ok()?;
+    let month = month_number(fields.next()?)?;
+    let year: i64 = fields.next()?.parse().ok()?;
+    let clock = fields.next()?;
+    if !fields
+        .next()
+        .is_some_and(|zone| zone.eq_ignore_ascii_case("GMT"))
+    {
+        return None;
+    }
+    let mut parts = clock.split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let second: i64 = parts.next()?.parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn as_millis(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// 用 IP 查询服务响应的 Date 头估算时钟偏差，取请求往返的中点作为本机时间。
+fn real_clock_skew() -> Option<i64> {
+    let urls = DEFAULT_IPV4_URLS.iter().chain(DEFAULT_IPV6_URLS.iter());
+    for url in urls {
+        let start = SystemTime::now();
+        let call = http_get(url, 8, 0);
+        let end = SystemTime::now();
+        let Ok((_, date)) = call else {
+            continue;
+        };
+        let Some(date) = date else {
+            continue;
+        };
+        let Some(remote) = parse_http_date(&date) else {
+            continue;
+        };
+        let local_millis = (as_millis(start) + as_millis(end)) / 2;
+        return Some(((local_millis / 1000) as i64 - remote).abs());
+    }
+    None
+}
+
+fn real_port_bind(port: u16) -> PortBindState {
+    match std::net::TcpListener::bind(("0.0.0.0", port)) {
+        Ok(listener) => {
+            drop(listener);
+            PortBindState::Ok
+        }
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::AddrInUse => PortBindState::InUse,
+            std::io::ErrorKind::PermissionDenied => PortBindState::Denied,
+            _ => PortBindState::Error(error.to_string()),
+        },
+    }
+}
+
+/// 稳定的 `std` 只提供 UDP connect 获取主出口地址（不发包）；
+/// 这是 Go `net.Interfaces()` 全量枚举的简化，完整枚举可通过注入的 `interfaces` 依赖获得。
+fn real_interfaces() -> Vec<IfaceAddr> {
+    fn primary(family: IpFamily, target: &str) -> Option<IpAddr> {
+        let bind = match family {
+            IpFamily::V4 => "0.0.0.0:0",
+            IpFamily::V6 => "[::]:0",
+        };
+        let socket = std::net::UdpSocket::bind(bind).ok()?;
+        socket.connect(target).ok()?;
+        socket.local_addr().ok().map(|address| address.ip())
+    }
+    let mut addrs = Vec::new();
+    if let Some(ip) = primary(IpFamily::V4, "8.8.8.8:80") {
+        addrs.push(ip);
+    }
+    if let Some(ip) = primary(IpFamily::V6, "[2001:4860:4860::8888]:80") {
+        addrs.push(ip);
+    }
+    if addrs.is_empty() {
+        Vec::new()
+    } else {
+        vec![IfaceAddr {
+            name: "primary".to_owned(),
+            addrs,
+        }]
+    }
+}
+
+/// Tailscale 分配的 IPv6 ULA 段 `fd7a:115c:a1e0::/48`。
+fn is_tailscale_ula(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+        _ => false,
+    }
+}
+
+fn is_overlay_iface(iface: &IfaceAddr) -> bool {
+    let prefixes = ["tailscale", "ts", "utun", "zt", "wt", "CloudflareWARP"];
+    if prefixes.iter().any(|prefix| iface.name.starts_with(prefix)) {
+        return true;
+    }
+    iface.addrs.iter().any(is_tailscale_ula)
+}
+
+fn nat_checks(ifaces: &[IfaceAddr], public_v4: &str, public_v6: &str) -> Vec<CheckResult> {
+    let mut direct4 = false;
+    let mut direct6 = false;
+    let mut cgnat = String::new();
+    for iface in ifaces {
+        let overlay = is_overlay_iface(iface);
+        for ip in &iface.addrs {
+            let text = ip.to_string();
+            if !public_v4.is_empty() && text == public_v4 {
+                direct4 = true;
+            }
+            if !public_v6.is_empty() && text == public_v6 {
+                direct6 = true;
+            }
+            if let IpAddr::V4(v4) = ip {
+                let octets = v4.octets();
+                if octets[0] == 100 && (octets[1] & 0xc0) == 64 && !overlay {
+                    cgnat = text;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if direct6 {
+        out.push(CheckResult::with_param(
+            "net.direct6",
+            CHECK_OK,
+            "ip",
+            public_v6,
+        ));
+    }
+    if public_v4.is_empty() {
+        return out;
+    }
+    if direct4 {
+        out.push(CheckResult::with_param(
+            "net.direct",
+            CHECK_OK,
+            "ip",
+            public_v4,
+        ));
+    } else if !cgnat.is_empty() {
+        out.push(CheckResult::info("net.behindNat"));
+        out.push(CheckResult::with_param(
+            "net.cgnat",
+            CHECK_WARN,
+            "ip",
+            &cgnat,
+        ));
+    } else {
+        out.push(CheckResult::with_param(
+            "net.behindNat",
+            CHECK_INFO,
+            "ip",
+            public_v4,
+        ));
+    }
+    out
+}
+
+fn clock_result(skew: Option<i64>) -> CheckResult {
+    match skew {
+        Some(seconds) => {
+            let status = if seconds > 60 { CHECK_WARN } else { CHECK_OK };
+            CheckResult::with_param("time.clock", status, "seconds", seconds.to_string())
+        }
+        None => CheckResult::info("time.clock"),
+    }
+}
+
+fn port_result(port: u16, state: PortBindState) -> CheckResult {
+    let id = format!("port.{port}");
+    match state {
+        PortBindState::Ok => CheckResult::ok(id),
+        PortBindState::InUse => CheckResult::with_param(id, CHECK_INFO, "state", "inuse"),
+        PortBindState::Denied => CheckResult::with_param(id, CHECK_WARN, "state", "denied"),
+        PortBindState::Error(message) => {
+            let mut params = HashMap::new();
+            params.insert("state".to_owned(), "error".to_owned());
+            params.insert("error".to_owned(), message);
+            CheckResult::with_params(id, CHECK_WARN, params)
+        }
+    }
+}
+
+/// Rust 的 `Summarizer::summary()` 只返回一段字符串，没有 Go 的 `[]SummaryItem` 等级信息。
+/// 这里做一个简化：出现“失败/异常/错误/未生效/不可用/warn/error”等字样时提示一条 warn。
+fn summary_has_issue(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    ["失败", "异常", "错误", "未生效", "不可用", "warn", "error"]
+        .iter()
+        .any(|keyword| summary.contains(keyword) || lower.contains(keyword))
+}
+
+/// `CheckResult` 的字段与前端 JSON 键同名，按 camelCase 显式序列化（`params` 省略空值）。
+fn check_result_json(result: &CheckResult) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("id".to_owned(), json!(result.id()));
+    object.insert("status".to_owned(), json!(result.status()));
+    if let Some(params) = result.params() {
+        object.insert("params".to_owned(), json!(params));
+    }
+    Value::Object(object)
+}
+
+/// 执行完整自检；框架检查先行，随后是启用模块的专项检查与摘要提示。
+fn run_self_check(app: &App) -> Vec<CheckResult> {
+    let deps = &app.selfcheck_deps;
+    let mut out = Vec::new();
+
+    let ipv4 = match (deps.lookup_ip)(IpFamily::V4) {
+        Ok(ip) => {
+            let text = ip.to_string();
+            out.push(CheckResult::with_param(
+                "net.publicIPv4",
+                CHECK_OK,
+                "ip",
+                &text,
+            ));
+            text
+        }
+        Err(error) => {
+            out.push(CheckResult::with_param(
+                "net.publicIPv4",
+                CHECK_FAIL,
+                "error",
+                error,
+            ));
+            String::new()
+        }
+    };
+    let ipv6 = match (deps.lookup_ip)(IpFamily::V6) {
+        Ok(ip) => {
+            let text = ip.to_string();
+            out.push(CheckResult::with_param(
+                "net.publicIPv6",
+                CHECK_OK,
+                "ip",
+                &text,
+            ));
+            text
+        }
+        Err(_) => {
+            out.push(CheckResult::info("net.publicIPv6"));
+            String::new()
+        }
+    };
+
+    let env = CheckEnv::new(ipv4.clone(), ipv6.clone());
+    out.extend(nat_checks(&(deps.interfaces)(), &ipv4, &ipv6));
+    out.push(clock_result((deps.clock_skew)()));
+    out.push(port_result(80, (deps.port_bind)(80)));
+    out.push(port_result(443, (deps.port_bind)(443)));
+
+    for entry in &app.entries {
+        if entry.enabled {
+            if let Some(checker) = entry.module.as_self_checker() {
+                out.extend(checker.self_check(&env));
+            }
+        }
+    }
+    for entry in &app.entries {
+        if !entry.enabled {
+            continue;
+        }
+        if let Some(summarizer) = entry.module.as_summarizer() {
+            let text = summarizer.summary();
+            if summary_has_issue(&text) {
+                let mut params = HashMap::new();
+                params.insert("module".to_owned(), entry.title.to_owned());
+                params.insert("summary".to_owned(), text);
+                out.push(CheckResult::with_params(
+                    "module.summary",
+                    CHECK_WARN,
+                    params,
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_security, listen_exposed, request_from_public, resolve_enabled, unix_now,
-        validate_disabled, App, AppHandler, Options, RouteStatus, Snapshot,
+        check_result_json, clock_result, compute_security, extract_public_ip, is_overlay_iface,
+        listen_exposed, nat_checks, parse_http_date, port_result, request_from_public,
+        resolve_enabled, run_self_check, summary_has_issue, unix_now, validate_disabled, App,
+        AppHandler, IfaceAddr, IpFamily, Options, PortBindState, RouteStatus, SelfCheckDeps,
+        Snapshot,
     };
     use crate::log_api;
     use gately_apitoken::{Input, Manager as TokenManager};
@@ -4076,10 +4701,13 @@ mod tests {
     use gately_config::Store;
     use gately_http::Handler;
     use gately_module::{
-        Identity, LogSourcer, Module, ModuleError, PublicRouter, Request, Response, Route, Runtime,
+        CheckEnv, CheckResult, Identity, LogSourcer, Module, ModuleError, PublicRouter, Request,
+        Response, Route, Runtime, SelfChecker, Summarizer, CHECK_FAIL, CHECK_INFO, CHECK_OK,
+        CHECK_WARN,
     };
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
+    use std::net::IpAddr;
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6822,6 +7450,418 @@ mod tests {
                 ))
                 .status,
             200
+        );
+    }
+
+    // ---------- 自检端点测试：全部通过注入依赖完成，不发公网请求、不绑定特权端口 ----------
+
+    fn fake_deps() -> SelfCheckDeps {
+        SelfCheckDeps {
+            lookup_ip: Arc::new(|family| match family {
+                IpFamily::V4 => Ok("203.0.113.7".parse().unwrap()),
+                IpFamily::V6 => Err("ipv6 查询失败".to_owned()),
+            }),
+            clock_skew: Arc::new(|| Some(3)),
+            port_bind: Arc::new(|_| PortBindState::Ok),
+            interfaces: Arc::new(Vec::new),
+        }
+    }
+
+    fn deps_with(
+        v4: Result<IpAddr, String>,
+        v6: Result<IpAddr, String>,
+        skew: Option<i64>,
+        ports: PortBindState,
+        ifaces: Vec<IfaceAddr>,
+    ) -> SelfCheckDeps {
+        SelfCheckDeps {
+            lookup_ip: Arc::new(move |family| match family {
+                IpFamily::V4 => v4.clone(),
+                IpFamily::V6 => v6.clone(),
+            }),
+            clock_skew: Arc::new(move || skew),
+            port_bind: Arc::new(move |_| ports.clone()),
+            interfaces: Arc::new(move || ifaces.clone()),
+        }
+    }
+
+    #[test]
+    fn selfcheck_result_serializes_as_camel_case_json() {
+        let result = CheckResult::with_param("port.80", CHECK_INFO, "state", "inuse");
+        let json = check_result_json(&result);
+        assert_eq!(json["id"], "port.80");
+        assert_eq!(json["status"], "info");
+        assert_eq!(json["params"]["state"], "inuse");
+        let omitted = check_result_json(&CheckResult::ok("net.direct"));
+        assert!(omitted.get("params").is_none());
+    }
+
+    #[test]
+    fn selfcheck_public_ip_ok_and_missing_ipv6() {
+        let app = App::new(Options::new(temp_config_dir("selfcheck-ips"))).unwrap();
+        let mut app = app;
+        app.selfcheck_deps = fake_deps();
+        let results = run_self_check(&app);
+        let v4 = results
+            .iter()
+            .find(|item| item.id() == "net.publicIPv4")
+            .unwrap();
+        assert_eq!(v4.status(), CHECK_OK);
+        assert_eq!(v4.params().unwrap()["ip"], "203.0.113.7");
+        let v6 = results
+            .iter()
+            .find(|item| item.id() == "net.publicIPv6")
+            .unwrap();
+        assert_eq!(v6.status(), CHECK_INFO);
+        assert!(v6.params().is_none());
+    }
+
+    #[test]
+    fn selfcheck_public_ip_failure_is_fail() {
+        let mut app = App::new(Options::new(temp_config_dir("selfcheck-ipfail"))).unwrap();
+        app.selfcheck_deps = deps_with(
+            Err("查询失败".to_owned()),
+            Err("无 IPv6".to_owned()),
+            None,
+            PortBindState::Ok,
+            Vec::new(),
+        );
+        let results = run_self_check(&app);
+        let v4 = results
+            .iter()
+            .find(|item| item.id() == "net.publicIPv4")
+            .unwrap();
+        assert_eq!(v4.status(), CHECK_FAIL);
+        assert_eq!(v4.params().unwrap()["error"], "查询失败");
+        assert_eq!(
+            results
+                .iter()
+                .find(|item| item.id() == "net.publicIPv6")
+                .unwrap()
+                .status(),
+            CHECK_INFO
+        );
+    }
+
+    fn iface(name: &str, addrs: &[&str]) -> IfaceAddr {
+        IfaceAddr {
+            name: name.to_owned(),
+            addrs: addrs.iter().map(|addr| addr.parse().unwrap()).collect(),
+        }
+    }
+
+    #[test]
+    fn selfcheck_nat_direct_and_direct6() {
+        let ifaces = vec![iface("eth0", &["203.0.113.7", "2001:db8::1"])];
+        let results = nat_checks(&ifaces, "203.0.113.7", "2001:db8::1");
+        assert!(results
+            .iter()
+            .any(|item| item.id() == "net.direct" && item.status() == CHECK_OK));
+        assert!(results
+            .iter()
+            .any(|item| item.id() == "net.direct6" && item.status() == CHECK_OK));
+        assert!(!results.iter().any(|item| item.id() == "net.behindNat"));
+    }
+
+    #[test]
+    fn selfcheck_nat_cgnat_is_warn() {
+        let ifaces = vec![iface("eth0", &["100.64.3.9", "10.0.0.2"])];
+        let results = nat_checks(&ifaces, "198.51.100.8", "");
+        assert!(results
+            .iter()
+            .any(|item| item.id() == "net.behindNat" && item.status() == CHECK_INFO));
+        let cgnat = results
+            .iter()
+            .find(|item| item.id() == "net.cgnat")
+            .unwrap();
+        assert_eq!(cgnat.status(), CHECK_WARN);
+        assert_eq!(cgnat.params().unwrap()["ip"], "100.64.3.9");
+    }
+
+    #[test]
+    fn selfcheck_nat_overlay_interfaces_are_ignored() {
+        assert!(is_overlay_iface(&iface("tailscale0", &["100.64.0.1"])));
+        assert!(is_overlay_iface(&iface("zt0", &["100.100.0.1"])));
+        assert!(is_overlay_iface(&iface("utun3", &[])));
+        assert!(is_overlay_iface(&iface("eth9", &["fd7a:115c:a1e0::1"])));
+        assert!(!is_overlay_iface(&iface("eth0", &["100.64.0.1"])));
+        let results = nat_checks(&[iface("tailscale0", &["100.64.0.1"])], "198.51.100.8", "");
+        assert!(!results.iter().any(|item| item.id() == "net.cgnat"));
+        assert!(results.iter().any(|item| item.id() == "net.behindNat"));
+    }
+
+    #[test]
+    fn selfcheck_nat_behind_nat_without_cgnat() {
+        let results = nat_checks(&[iface("eth0", &["192.168.1.20"])], "198.51.100.8", "");
+        let nat = results
+            .iter()
+            .find(|item| item.id() == "net.behindNat")
+            .unwrap();
+        assert_eq!(nat.status(), CHECK_INFO);
+        assert_eq!(nat.params().unwrap()["ip"], "198.51.100.8");
+        assert!(nat_checks(&[], "", "").is_empty());
+    }
+
+    #[test]
+    fn selfcheck_clock_status_boundary() {
+        let ok = clock_result(Some(60));
+        assert_eq!(ok.status(), CHECK_OK);
+        assert_eq!(ok.params().unwrap()["seconds"], "60");
+        let warn = clock_result(Some(61));
+        assert_eq!(warn.status(), CHECK_WARN);
+        assert_eq!(clock_result(None).status(), CHECK_INFO);
+    }
+
+    #[test]
+    fn selfcheck_http_date_parsing() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(parse_http_date("not a date"), None);
+        assert_eq!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"), None);
+    }
+
+    #[test]
+    fn selfcheck_extract_public_ip_from_response_body() {
+        let body = "ip=<html>203.0.113.9</html> 10.0.0.4";
+        assert_eq!(
+            extract_public_ip(body, IpFamily::V4),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(
+            extract_public_ip("2001:db8::5 2606:4700::1111", IpFamily::V6),
+            Some("2606:4700::1111".parse().unwrap())
+        );
+        assert_eq!(extract_public_ip("garbage", IpFamily::V4), None);
+    }
+
+    #[test]
+    fn selfcheck_port_states() {
+        assert_eq!(port_result(80, PortBindState::Ok).status(), CHECK_OK);
+        let inuse = port_result(80, PortBindState::InUse);
+        assert_eq!(inuse.status(), CHECK_INFO);
+        assert_eq!(inuse.params().unwrap()["state"], "inuse");
+        let denied = port_result(443, PortBindState::Denied);
+        assert_eq!(denied.status(), CHECK_WARN);
+        assert_eq!(denied.params().unwrap()["state"], "denied");
+        let error = port_result(443, PortBindState::Error("oops".to_owned()));
+        assert_eq!(error.status(), CHECK_WARN);
+        assert_eq!(error.params().unwrap()["error"], "oops");
+    }
+
+    #[test]
+    fn selfcheck_summary_keyword_detection() {
+        assert!(summary_has_issue("防火墙 未生效"));
+        assert!(summary_has_issue("规则异常: 2"));
+        assert!(summary_has_issue("签发失败"));
+        assert!(summary_has_issue("WARN: something"));
+        assert!(!summary_has_issue("证书: 3"));
+    }
+
+    struct SelfCheckModule {
+        seen: Arc<Mutex<Vec<String>>>,
+        summary: String,
+    }
+
+    impl Module for SelfCheckModule {
+        fn id(&self) -> &'static str {
+            "testcheck"
+        }
+        fn title(&self) -> &'static str {
+            "测试模块"
+        }
+        fn init(&mut self, _: &gately_module::Env) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn start(&mut self, _: &Runtime) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), ModuleError> {
+            Ok(())
+        }
+        fn as_self_checker(&self) -> Option<&dyn SelfChecker> {
+            Some(self)
+        }
+        fn as_summarizer(&self) -> Option<&dyn Summarizer> {
+            Some(self)
+        }
+    }
+
+    impl SelfChecker for SelfCheckModule {
+        fn self_check(&self, env: &CheckEnv) -> Vec<CheckResult> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("{}|{}", env.public_ipv4(), env.public_ipv6()));
+            vec![CheckResult::with_param(
+                "test.module",
+                CHECK_OK,
+                "ip",
+                env.public_ipv4(),
+            )]
+        }
+    }
+
+    impl Summarizer for SelfCheckModule {
+        fn summary(&self) -> String {
+            self.summary.clone()
+        }
+    }
+
+    fn module_app(summary: &str, disabled: bool) -> (App, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut opts = Options::new(temp_config_dir("selfcheck-module"));
+        if disabled {
+            opts.settings = Some(gately_core::Settings {
+                disabled_modules: vec!["testcheck".to_owned()],
+                ..gately_core::Settings::default()
+            });
+        }
+        opts.modules = vec![Box::new(SelfCheckModule {
+            seen: Arc::clone(&seen),
+            summary: summary.to_owned(),
+        })];
+        let mut app = App::new(opts).unwrap();
+        app.selfcheck_deps = deps_with(
+            Ok("203.0.113.7".parse().unwrap()),
+            Err(String::new()),
+            Some(0),
+            PortBindState::Ok,
+            Vec::new(),
+        );
+        (app, seen)
+    }
+
+    #[test]
+    fn selfcheck_aggregates_module_checker_and_summary() {
+        let (app, seen) = module_app("防火墙 未生效", false);
+        let results = run_self_check(&app);
+        let module = results
+            .iter()
+            .find(|item| item.id() == "test.module")
+            .unwrap();
+        assert_eq!(module.status(), CHECK_OK);
+        assert_eq!(module.params().unwrap()["ip"], "203.0.113.7");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &["203.0.113.7|".to_owned()]
+        );
+        let summary = results
+            .iter()
+            .find(|item| item.id() == "module.summary")
+            .unwrap();
+        assert_eq!(summary.status(), CHECK_WARN);
+        assert_eq!(summary.params().unwrap()["module"], "测试模块");
+        assert_eq!(summary.params().unwrap()["summary"], "防火墙 未生效");
+    }
+
+    #[test]
+    fn selfcheck_skips_disabled_modules() {
+        let (app, seen) = module_app("未生效", true);
+        let results = run_self_check(&app);
+        assert!(!results.iter().any(|item| item.id() == "test.module"));
+        assert!(!results.iter().any(|item| item.id() == "module.summary"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn selfcheck_endpoint_requires_login_session() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.set_selfcheck_deps(fake_deps());
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&Request::new("POST", "/api/system/selfcheck"))
+                .status,
+            401
+        );
+        let denied = fixtures.handler.handle(&bearer(
+            "POST",
+            "/api/system/selfcheck",
+            &fixtures.status_token,
+        ));
+        assert_eq!(denied.status, 403);
+        assert!(String::from_utf8_lossy(&denied.body).contains("登录会话"));
+        assert_eq!(
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/selfcheck", &fixtures.viewer))
+                .status,
+            403
+        );
+        let ok =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/selfcheck", &fixtures.session));
+        assert_eq!(ok.status, 200);
+    }
+
+    #[test]
+    fn selfcheck_endpoint_returns_results_array() {
+        let fixtures = auth_fixtures();
+        fixtures.handler.set_selfcheck_deps(fake_deps());
+        let response =
+            fixtures
+                .handler
+                .handle(&bearer("POST", "/api/system/selfcheck", &fixtures.session));
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        let results = body["results"].as_array().unwrap();
+        // 公网 IPv4 + IPv6 + behindNat + 时钟 + 两个端口 = 6 项框架检查。
+        assert_eq!(results.len(), 6);
+        assert_eq!(results[0]["id"], "net.publicIPv4");
+        assert_eq!(results[0]["status"], "ok");
+        assert_eq!(results[0]["params"]["ip"], "203.0.113.7");
+        assert_eq!(results[1]["id"], "net.publicIPv6");
+        assert_eq!(results[1]["status"], "info");
+        assert!(results[1].get("params").is_none());
+        assert!(results
+            .iter()
+            .any(|item| item["id"] == "time.clock" && item["status"] == "ok"));
+        assert!(results
+            .iter()
+            .any(|item| item["id"] == "port.80" && item["status"] == "ok"));
+        assert!(results
+            .iter()
+            .any(|item| item["id"] == "port.443" && item["status"] == "ok"));
+    }
+
+    #[test]
+    fn selfcheck_end_to_end_result_shapes_with_injected_states() {
+        let mut app = App::new(Options::new(temp_config_dir("selfcheck-shapes"))).unwrap();
+        app.selfcheck_deps = deps_with(
+            Ok("198.51.100.8".parse().unwrap()),
+            Ok("2001:db8::1".parse().unwrap()),
+            Some(120),
+            PortBindState::InUse,
+            vec![iface("eth0", &["100.64.2.3"])],
+        );
+        let results = run_self_check(&app);
+        assert!(results
+            .iter()
+            .any(|item| item.id() == "net.cgnat" && item.status() == CHECK_WARN));
+        assert!(results
+            .iter()
+            .any(|item| item.id() == "time.clock" && item.status() == CHECK_WARN));
+        assert_eq!(
+            results
+                .iter()
+                .find(|item| item.id() == "port.80")
+                .unwrap()
+                .params()
+                .unwrap()["state"],
+            "inuse"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .find(|item| item.id() == "port.443")
+                .unwrap()
+                .params()
+                .unwrap()["state"],
+            "inuse"
         );
     }
 }

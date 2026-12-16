@@ -1657,6 +1657,10 @@ impl ModuleTrait for Module {
         Ok(())
     }
 
+    fn as_summarizer(&self) -> Option<&dyn Summarizer> {
+        Some(self)
+    }
+
     fn routes(&self) -> Vec<Route> {
         let read = |path: &str| Route::new("GET", path).scoped("webservice:read");
         let write =

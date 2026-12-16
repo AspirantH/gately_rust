@@ -4,6 +4,7 @@
 //! 后续由 HTTP crate 映射为真实处理器与 OpenAPI 文档。
 
 use gately_logbuf::LogBuffer;
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -217,6 +218,114 @@ pub trait WebSocketConnection: Send + Sync {
     fn on_close(&self) -> Vec<WebSocketFrame>;
 }
 
+/// 自检结果状态，取值与 Go 版 `module.Check*` 常量一致。
+pub const CHECK_OK: &str = "ok";
+pub const CHECK_INFO: &str = "info";
+pub const CHECK_WARN: &str = "warn";
+pub const CHECK_FAIL: &str = "fail";
+
+/// 一项自检结果。字段名与前端 `CheckResult` 的 camelCase 键完全一致
+/// （`id` / `status` / `params` 都是单词，无需重命名），HTTP 层按这些名字序列化。
+/// ID 与 Params 由前端翻译成可读说明，后端不拼接面向人的文案。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckResult {
+    id: String,
+    status: String,
+    params: Option<HashMap<String, String>>,
+}
+
+impl CheckResult {
+    pub fn new(id: impl Into<String>, status: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            status: status.into(),
+            params: None,
+        }
+    }
+
+    /// 带完整参数表的构造器。
+    pub fn with_params(
+        id: impl Into<String>,
+        status: impl Into<String>,
+        params: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            status: status.into(),
+            params: Some(params),
+        }
+    }
+
+    /// 只带一个参数的便捷构造器。
+    pub fn with_param(
+        id: impl Into<String>,
+        status: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let mut params = HashMap::new();
+        params.insert(key.into(), value.into());
+        Self::with_params(id, status, params)
+    }
+
+    pub fn ok(id: impl Into<String>) -> Self {
+        Self::new(id, CHECK_OK)
+    }
+
+    pub fn info(id: impl Into<String>) -> Self {
+        Self::new(id, CHECK_INFO)
+    }
+
+    pub fn warn(id: impl Into<String>) -> Self {
+        Self::new(id, CHECK_WARN)
+    }
+
+    pub fn fail(id: impl Into<String>) -> Self {
+        Self::new(id, CHECK_FAIL)
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn params(&self) -> Option<&HashMap<String, String>> {
+        self.params.as_ref()
+    }
+}
+
+/// 自检时由框架提供的公共信息，对应 Go 的 `module.CheckEnv`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckEnv {
+    public_ipv4: String,
+    public_ipv6: String,
+}
+
+impl CheckEnv {
+    pub fn new(public_ipv4: impl Into<String>, public_ipv6: impl Into<String>) -> Self {
+        Self {
+            public_ipv4: public_ipv4.into(),
+            public_ipv6: public_ipv6.into(),
+        }
+    }
+
+    pub fn public_ipv4(&self) -> &str {
+        &self.public_ipv4
+    }
+
+    pub fn public_ipv6(&self) -> &str {
+        &self.public_ipv6
+    }
+}
+
+/// 能够检查自身配置与外部环境的模块实现此接口。
+pub trait SelfChecker: Module {
+    fn self_check(&self, env: &CheckEnv) -> Vec<CheckResult>;
+}
+
 /// Go 版 `module.Module` 的 Rust 等价契约。
 pub trait Module: Send + Sync {
     fn id(&self) -> &'static str;
@@ -245,6 +354,17 @@ pub trait Module: Send + Sync {
 
     /// 可选接口：免登录路由（Go 的 `module.PublicRouter`）。
     fn as_public_router(&self) -> Option<&dyn PublicRouter> {
+        None
+    }
+
+    /// 可选接口：模块专项自检（Go 的 `module.SelfChecker`）。
+    fn as_self_checker(&self) -> Option<&dyn SelfChecker> {
+        None
+    }
+
+    /// 可选接口：模块摘要（Go 的 `module.Summarizer`）。Rust 的 `summary()` 返回
+    /// 一个字符串，自检只能从字符串中提取简单的问题提示。
+    fn as_summarizer(&self) -> Option<&dyn Summarizer> {
         None
     }
 
@@ -288,7 +408,7 @@ impl Info {
 
 #[cfg(test)]
 mod tests {
-    use super::{Route, Runtime};
+    use super::{CheckEnv, CheckResult, Route, Runtime, CHECK_FAIL, CHECK_OK, CHECK_WARN};
 
     #[test]
     fn route_describes_scope() {
@@ -302,5 +422,24 @@ mod tests {
         assert!(!runtime.is_cancelled());
         runtime.cancel();
         assert!(runtime.is_cancelled());
+    }
+
+    #[test]
+    fn check_result_constructors_carry_status_and_params() {
+        assert_eq!(CheckResult::ok("a").status(), CHECK_OK);
+        assert_eq!(CheckResult::warn("b").status(), CHECK_WARN);
+        assert_eq!(CheckResult::fail("c").status(), CHECK_FAIL);
+        let result = CheckResult::with_param("port.80", "info", "state", "inuse");
+        assert_eq!(result.id(), "port.80");
+        assert_eq!(result.params().unwrap()["state"], "inuse");
+        assert!(CheckResult::new("x", "y").params().is_none());
+    }
+
+    #[test]
+    fn check_env_exposes_both_families() {
+        let env = CheckEnv::new("203.0.113.1", "2001:db8::1");
+        assert_eq!(env.public_ipv4(), "203.0.113.1");
+        assert_eq!(env.public_ipv6(), "2001:db8::1");
+        assert_eq!(CheckEnv::default().public_ipv4(), "");
     }
 }
