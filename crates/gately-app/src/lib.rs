@@ -1943,7 +1943,15 @@ impl AppHandler {
 
     /// `GET /api/system/nettraffic`：鉴权层已按 `status:read` 放行，日期边界按本地时区。
     fn handle_nettraffic(&self, app: &App, request: &Request) -> Response {
-        let query = request.query.as_str();
+        self.nettraffic_response(app, request.query.as_str(), demo_enabled())
+    }
+
+    /// 查询实现；`demo` 显式传入以便在不改环境变量的情况下测试演示分支。
+    /// 演示模式的响应在鉴权之后由这里合成，对应 Go `demoOverlay` 的 `demoFull` 拦截。
+    fn nettraffic_response(&self, app: &App, query: &str, demo: bool) -> Response {
+        if demo {
+            return json_response(demo_net_traffic_response(query, unix_now()));
+        }
         let nic = query_param(query, "nic")
             .unwrap_or_default()
             .trim()
@@ -9778,6 +9786,95 @@ fn clamp_net_traffic_days(days: i32) -> usize {
     }
 }
 
+/// 一年中的第几天（Go `time.Time.YearDay`），用于演示数据按日期生成稳定波动。
+fn net_traffic_year_day(year: i32, month: u32, day: u32) -> i64 {
+    days_from_civil(year as i64, month as i64, day as i64) - days_from_civil(year as i64, 1, 1) + 1
+}
+
+/// 演示模式的网流量合成响应，对应 Go `demo_overlay.go:60` 与 `nettraffic.go:111-151`。
+/// 演示实例不启动采样器，也不暴露真实网卡计数；数值由日期种子确定性推出，同一天多次查询一致。
+/// 查询校验在本函数内按 Go 的宽松语义处理：非法 date 退化为当天，非法 days 退化为 30，均不报错。
+fn demo_net_traffic_response(query: &str, now: i64) -> Value {
+    use std::f64::consts::PI;
+
+    let nic = query_param(query, "nic").unwrap_or_default();
+    let nic = nic.trim().to_owned();
+    let local = system_net_traffic_local_parts(now);
+    let today = NetTrafficDate {
+        year: local.year,
+        month: local.month,
+        day: local.day,
+    };
+    let today_day = days_from_civil(today.year as i64, today.month as i64, today.day as i64);
+
+    // wave 对应 Go 的闭包：base * (0.55 + 0.45*|sin(seed*1.7)|)。
+    let wave = |seed: i64, base: f64| -> u64 {
+        (base * (0.55 + 0.45 * ((seed as f64) * 1.7).sin().abs())) as u64
+    };
+
+    let mut points = Vec::new();
+    let mut mode = "daily".to_owned();
+    let mut date_label: Option<String> = None;
+
+    if let Some(raw_date) = query_param(query, "date").filter(|raw| !raw.trim().is_empty()) {
+        // Go 解析失败时退化为 now，不返回 400。
+        let day = parse_net_traffic_date(raw_date.trim()).unwrap_or(today);
+        mode = "hourly".to_owned();
+        date_label = Some(day.label());
+        let seed_day = net_traffic_year_day(day.year, day.month, day.day);
+        for hour in 0..24i64 {
+            let load = 0.35 + 0.65 * (((hour - 6) as f64 / 24.0) * 2.0 * PI * 1.1).sin().max(0.0);
+            let rx = wave(seed_day * 24 + hour, 3.2e9 * load);
+            points.push(json!({"label": format!("{hour:02}"), "rx": rx, "tx": rx / 5}));
+        }
+    } else {
+        let days = query_param(query, "days")
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .filter(|days| (1..=NET_TRAFFIC_MAX_DAYS as i64).contains(days))
+            .unwrap_or(NET_TRAFFIC_QUERY_DEFAULT_DAYS as i64);
+        for offset in (0..days).rev() {
+            let ordinal = today_day - offset;
+            let (year, month, day) = civil_from_days(ordinal);
+            let rx = wave(
+                net_traffic_year_day(year as i32, month as u32, day as u32),
+                48e9,
+            );
+            points.push(json!({
+                "label": format!("{year:04}-{month:02}-{day:02}"),
+                "rx": rx,
+                "tx": rx / 4,
+            }));
+        }
+    }
+
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for point in &points {
+        rx_total = rx_total.saturating_add(point["rx"].as_u64().unwrap_or_default());
+        tx_total = tx_total.saturating_add(point["tx"].as_u64().unwrap_or_default());
+    }
+
+    let mut body = json!({
+        "enabled": true,
+        "supported": true,
+        "days": NET_TRAFFIC_DEFAULT_DAYS,
+        "fileBytes": 0,
+        "mode": mode,
+        "points": points,
+        "rx": rx_total,
+        "tx": tx_total,
+        "nics": [{"name": "eth0", "rx": rx_total, "tx": tx_total}],
+        "since": now - 60 * 86400,
+    });
+    if let Some(label) = date_label {
+        body["date"] = json!(label);
+    }
+    if !nic.is_empty() {
+        body["nic"] = json!(nic);
+    }
+    body
+}
+
 fn net_floor_hour(secs: i64) -> i64 {
     secs - secs.rem_euclid(NET_TRAFFIC_HOUR_SECONDS)
 }
@@ -15920,6 +16017,81 @@ mod tests {
         assert!(body["nics"].as_array().unwrap().is_empty());
         assert!(body.get("since").is_none());
         assert!(body.get("error").is_none());
+    }
+
+    #[test]
+    fn nettraffic_demo_synthesizes_daily_points_and_sums() {
+        let now = net_at("2026-12-16 12:00");
+        let body = super::demo_net_traffic_response("days=7&nic=eth9", now);
+        assert_eq!(body["enabled"], json!(true));
+        assert_eq!(body["supported"], json!(true));
+        assert_eq!(body["days"], json!(super::NET_TRAFFIC_DEFAULT_DAYS));
+        assert_eq!(body["fileBytes"], json!(0));
+        assert_eq!(body["mode"], json!("daily"));
+        assert_eq!(body["nic"], json!("eth9"));
+        assert!(body.get("date").is_none());
+        let points = body["points"].as_array().unwrap();
+        assert_eq!(points.len(), 7);
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        for point in points {
+            let rx_value = point["rx"].as_u64().unwrap();
+            assert_eq!(point["tx"], json!(rx_value / 4));
+            assert_eq!(point["label"].as_str().unwrap().len(), 10);
+            rx += rx_value;
+            tx += point["tx"].as_u64().unwrap();
+        }
+        assert_eq!(body["rx"], json!(rx));
+        assert_eq!(body["tx"], json!(tx));
+        let nics = body["nics"].as_array().unwrap();
+        assert_eq!(nics.len(), 1);
+        assert_eq!(nics[0]["name"], json!("eth0"));
+        assert_eq!(nics[0]["rx"], json!(rx));
+        assert_eq!(nics[0]["tx"], json!(tx));
+        assert_eq!(body["since"], json!(now - 60 * 86400));
+        // 同一时刻、同一查询得到完全相同的结果。
+        assert_eq!(
+            body,
+            super::demo_net_traffic_response("days=7&nic=eth9", now)
+        );
+    }
+
+    #[test]
+    fn nettraffic_demo_hourly_invalid_inputs_and_handler_branch() {
+        let now = net_at("2026-12-16 12:00");
+        let hourly = super::demo_net_traffic_response("date=2026-11-27", now);
+        assert_eq!(hourly["mode"], json!("hourly"));
+        assert_eq!(hourly["date"], json!("2026-11-27"));
+        assert!(hourly.get("nic").is_none());
+        let points = hourly["points"].as_array().unwrap();
+        assert_eq!(points.len(), 24);
+        for (hour, point) in points.iter().enumerate() {
+            assert_eq!(point["label"], json!(format!("{hour:02}")));
+            let rx = point["rx"].as_u64().unwrap();
+            assert_eq!(point["tx"], json!(rx / 5));
+        }
+        // Go 语义：非法 days 退化为 30、非法 date 退化为当天，均不报错。
+        assert_eq!(
+            super::demo_net_traffic_response("days=oops", now)["points"]
+                .as_array()
+                .unwrap()
+                .len(),
+            super::NET_TRAFFIC_QUERY_DEFAULT_DAYS
+        );
+        assert_eq!(
+            super::demo_net_traffic_response("date=bad-date", now)["date"],
+            json!("2026-12-16")
+        );
+        // 演示分支通过 handler 注入 demo=true 生效，无需改环境变量。
+        let (fixtures, _, _) = net_fixture(&[], now, 0, 90);
+        let app = fixtures.handler.app();
+        let app = app.lock().unwrap_or_else(|error| error.into_inner());
+        let response = fixtures.handler.nettraffic_response(&app, "days=2", true);
+        assert_eq!(response.status, 200);
+        let body = json_body(&response);
+        assert_eq!(body["enabled"], json!(true));
+        assert_eq!(body["supported"], json!(true));
+        assert_eq!(body["points"].as_array().unwrap().len(), 2);
     }
 
     #[test]
