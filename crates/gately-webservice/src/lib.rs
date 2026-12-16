@@ -51,6 +51,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ID: &str = "webservice";
 const TITLE: &str = "Web 服务";
@@ -114,6 +115,135 @@ impl Default for Module {
             key_counter: Arc::new(AtomicU64::new(0)),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct BatchRef {
+    listener: String,
+    site: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct MoveTarget {
+    listener: String,
+    group: Option<String>,
+    before: String,
+    after: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Batch {
+    sites: Vec<BatchRef>,
+    action: String,
+    domains: Vec<String>,
+    from: String,
+    to: String,
+    options: Option<Value>,
+    #[serde(rename = "move")]
+    move_: Option<MoveTarget>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SiteMoved {
+    from: BatchRef,
+    to: BatchRef,
+}
+
+static BATCH_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn new_batch_key() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = BATCH_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("m{nanos:x}{sequence:x}")
+}
+
+fn last_index_of_group(sites: &[Site], group: &str) -> Option<usize> {
+    sites.iter().rposition(|site| site.group == group)
+}
+
+fn check_domain_conflicts(listener: &Listener, added: &HashSet<String>) -> Result<(), String> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let mut owner: HashMap<String, String> = HashMap::new();
+    for site in &listener.sites {
+        for domain in &site.domains {
+            if !added.contains(domain) {
+                continue;
+            }
+            let label = format!("{}/{}", listener.key, site.label());
+            if let Some(previous) = owner.get(domain) {
+                return Err(format!(
+                    "域名 {domain} 同时出现在站点 {previous} 与 {label} 中，同一监听器内只有第一个站点生效"
+                ));
+            }
+            owner.insert(domain.clone(), label);
+        }
+    }
+    Ok(())
+}
+
+fn place_moved_sites(
+    listener: &mut Listener,
+    moving: &[Site],
+    target: &MoveTarget,
+) -> Result<Vec<String>, String> {
+    let mut used: HashSet<String> = listener.sites.iter().map(|site| site.key.clone()).collect();
+    let mut keys = Vec::with_capacity(moving.len());
+    let mut incoming = Vec::with_capacity(moving.len());
+    for site in moving {
+        let mut site = site.clone();
+        while site.key.is_empty() || site.key == "default" || used.contains(&site.key) {
+            site.key = new_batch_key();
+        }
+        used.insert(site.key.clone());
+        keys.push(site.key.clone());
+        incoming.push(site);
+    }
+
+    let mut at = listener.sites.len();
+    let mut group = target.group.clone();
+    let anchor = if !target.before.is_empty() {
+        Some((target.before.as_str(), false))
+    } else if !target.after.is_empty() {
+        Some((target.after.as_str(), true))
+    } else {
+        None
+    };
+    if let Some((key, after)) = anchor {
+        let index = listener
+            .sites
+            .iter()
+            .position(|site| site.key == key)
+            .ok_or_else(|| format!("目标监听中的站点 {key} 不存在"))?;
+        at = if after { index + 1 } else { index };
+        // 锚点分组覆盖显式 group，与 Go placeMovedSites 一致。
+        group = Some(listener.sites[index].group.clone());
+    } else if let Some(name) = &group {
+        if let Some(index) = last_index_of_group(&listener.sites, name) {
+            at = index + 1;
+        } else if !name.is_empty() {
+            if let Some(index) = listener.sites.iter().position(|site| site.group.is_empty()) {
+                at = index;
+            }
+        }
+    }
+    if let Some(name) = &group {
+        for site in &mut incoming {
+            site.group = name.clone();
+        }
+    }
+    for (offset, site) in incoming.into_iter().enumerate() {
+        listener.sites.insert(at + offset, site);
+    }
+    Ok(keys)
 }
 
 impl Module {
@@ -980,34 +1110,154 @@ impl Module {
         json_response(json!({"imported": accepted.len(), "listeners": accepted}))
     }
 
-    fn handle_sites_batch(&self, request: &Request) -> Response {
-        #[derive(serde::Deserialize, Default)]
-        #[serde(rename_all = "camelCase", default)]
-        struct Ref {
-            listener: String,
-            site: String,
+    fn handle_sites_move(&self, refs: &[BatchRef], target: Option<MoveTarget>) -> Response {
+        let Some(mut target) = target else {
+            return json_error(400, "请选择目标监听");
+        };
+        if target.listener.is_empty() {
+            return json_error(400, "请选择目标监听");
         }
-        #[derive(serde::Deserialize, Default)]
-        #[serde(rename_all = "camelCase", default)]
-        struct Batch {
-            sites: Vec<Ref>,
-            action: String,
-            domains: Vec<String>,
-            from: String,
-            to: String,
-            options: Option<Value>,
-            #[serde(rename = "move")]
-            move_: Option<Value>,
+        if !target.before.is_empty() && !target.after.is_empty() {
+            return json_error(400, "插入位置只能指定一个");
         }
-        impl Batch {
-            fn move_target(&self) -> Option<&Value> {
-                self.move_.as_ref()
+        if let Some(group) = target.group.as_mut() {
+            *group = group.trim().to_owned();
+            if group.chars().count() > 64 {
+                return json_error(400, "分组名称不能超过 64 个字符");
             }
         }
+        if refs.len() > 1000 {
+            return json_error(400, "一次最多操作 500 个站点");
+        }
+        let mut unique: Vec<BatchRef> = Vec::new();
+        let mut seen = HashSet::new();
+        for reference in refs {
+            if seen.insert((reference.listener.clone(), reference.site.clone())) {
+                unique.push(reference.clone());
+            }
+        }
+        if unique.is_empty() {
+            return json_error(400, "请选择要操作的站点");
+        }
+        if unique.len() > 500 {
+            return json_error(400, "一次最多操作 500 个站点");
+        }
+
+        let mut state = Self::lock(&self.state);
+        let old_listeners = state.cfg.listeners.clone();
+        let mut listeners = old_listeners.clone();
+        let Some(target_index) = listeners
+            .iter()
+            .position(|listener| listener.key == target.listener)
+        else {
+            return json_error(404, format!("目标监听 {} 不存在", target.listener));
+        };
+
+        let mut touched = HashSet::new();
+        let mut drop: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut moving: Vec<Site> = Vec::new();
+        let mut moved_from: Vec<String> = Vec::new();
+        let mut changed = 0usize;
+        let mut unchanged = 0usize;
+        for reference in &unique {
+            let Some(source_index) = listeners
+                .iter()
+                .position(|listener| listener.key == reference.listener)
+            else {
+                return json_error(404, format!("监听器 {} 不存在", reference.listener));
+            };
+            if reference.site == "default" {
+                return json_error(400, "默认站点属于所在监听，不能移到其他监听");
+            }
+            let Some(site) = listeners[source_index]
+                .sites
+                .iter()
+                .find(|site| site.key == reference.site)
+                .cloned()
+            else {
+                return json_error(404, format!("站点 {} 不存在", reference.site));
+            };
+            if source_index == target_index {
+                unchanged += 1;
+                continue;
+            }
+            drop.entry(reference.listener.clone())
+                .or_default()
+                .insert(site.key.clone());
+            moving.push(site);
+            moved_from.push(reference.listener.clone());
+            touched.insert(reference.listener.clone());
+            changed += 1;
+        }
+        if moving.is_empty() {
+            return json_response(json!({"changed": changed, "unchanged": unchanged, "moved": []}));
+        }
+
+        let target_key = listeners[target_index].key.clone();
+        let keys = match place_moved_sites(&mut listeners[target_index], &moving, &target) {
+            Ok(keys) => keys,
+            Err(error) => return json_error(400, error),
+        };
+        touched.insert(target_key.clone());
+        let introduced: HashSet<String> = moving
+            .iter()
+            .flat_map(|site| site.domains.iter().cloned())
+            .collect();
+
+        for listener in &mut listeners {
+            if let Some(keys) = drop.get(&listener.key) {
+                listener.sites.retain(|site| !keys.contains(&site.key));
+            }
+        }
+        let empty_domains = HashSet::new();
+        for listener in &mut listeners {
+            if !touched.contains(&listener.key) {
+                continue;
+            }
+            if let Err(error) = listener.validate() {
+                return json_error(400, error);
+            }
+            let added = if listener.key == target_key {
+                &introduced
+            } else {
+                &empty_domains
+            };
+            if let Err(error) = check_domain_conflicts(listener, added) {
+                return json_error(400, error);
+            }
+        }
+
+        let moved: Vec<SiteMoved> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| SiteMoved {
+                from: BatchRef {
+                    listener: moved_from[index].clone(),
+                    site: moving[index].key.clone(),
+                },
+                to: BatchRef {
+                    listener: target_key.clone(),
+                    site: key,
+                },
+            })
+            .collect();
+        state.cfg.listeners = listeners;
+        if let Err(error) = Self::save_locked(&state) {
+            state.cfg.listeners = old_listeners;
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        Self::publish_locked(&state);
+        json_response(json!({"changed": changed, "unchanged": unchanged, "moved": moved}))
+    }
+
+    fn handle_sites_batch(&self, request: &Request) -> Response {
         let batch: Batch = match parse_body(request) {
             Ok(value) => value,
             Err(response) => return response,
         };
+        if batch.action == "move" {
+            return self.handle_sites_move(&batch.sites, batch.move_);
+        }
         let mut state = Self::lock(&self.state);
         let mut changed = 0usize;
         let mut unchanged = 0usize;
@@ -1081,12 +1331,6 @@ impl Module {
                             site.waf = value.to_owned();
                         }
                     }
-                }
-                "move" => {
-                    if batch.move_target().is_none() {
-                        return json_error(400, "move 动作需要提供目标监听器");
-                    }
-                    return placeholder("sites/batch move");
                 }
                 other => return json_error(400, format!("未知的批量操作 {other:?}")),
             }
@@ -2223,6 +2467,44 @@ mod tests {
         serde_json::from_slice(&response.expect("响应为空").body).unwrap()
     }
 
+    fn create_listener(module: &Module, name: &str, port: i64, sites: Value) -> Value {
+        json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/listeners",
+            json!({"name": name, "port": port, "sites": sites}),
+        )))
+    }
+
+    fn listeners_view(module: &Module) -> Value {
+        json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")))
+    }
+
+    fn find_listener<'a>(view: &'a Value, key: &str) -> &'a Value {
+        view.as_array()
+            .unwrap()
+            .iter()
+            .find(|listener| listener["key"] == key)
+            .unwrap()
+    }
+
+    fn site_keys(listener: &Value) -> Vec<&str> {
+        listener["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["key"].as_str().unwrap())
+            .collect()
+    }
+
+    fn find_site<'a>(listener: &'a Value, key: &str) -> &'a Value {
+        listener["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|site| site["key"] == key)
+            .unwrap()
+    }
+
     #[test]
     fn module_contract_and_routes() {
         let module = Module::new();
@@ -2488,6 +2770,281 @@ mod tests {
         assert_eq!(result["changed"], 1);
         let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
         assert_eq!(list[0]["sites"][0]["domains"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_site_move_basic_and_same_listener_unchanged() {
+        let module = setup();
+        let source = create_listener(
+            &module,
+            "source",
+            80,
+            json!([{"key": "a", "name": "a", "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let target = create_listener(
+            &module,
+            "target",
+            81,
+            json!([{"key": "b", "name": "b", "domains": ["b.example.com"],
+                    "targets": ["http://127.0.0.1:8081"]}]),
+        );
+        let source_key = source["key"].as_str().unwrap().to_owned();
+        let target_key = target["key"].as_str().unwrap().to_owned();
+        let site_key = source["sites"][0]["key"].as_str().unwrap().to_owned();
+        let body = json!({
+            "sites": [{"listener": source_key, "site": site_key}],
+            "action": "move",
+            "move": {"listener": target_key}
+        });
+
+        let result = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            body.clone(),
+        )));
+        assert_eq!(result["changed"], 1);
+        assert_eq!(result["unchanged"], 0);
+        assert_eq!(result["moved"][0]["from"]["listener"], source_key);
+        assert_eq!(result["moved"][0]["from"]["site"], site_key);
+        assert_eq!(result["moved"][0]["to"]["listener"], target_key);
+        assert_eq!(result["moved"][0]["to"]["site"], site_key);
+
+        let view = listeners_view(&module);
+        assert!(find_listener(&view, &source_key)["sites"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            site_keys(find_listener(&view, &target_key)),
+            vec!["b", site_key.as_str()]
+        );
+
+        let again = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": target_key.clone(), "site": site_key}],
+                "action": "move",
+                "move": {"listener": target_key}
+            }),
+        )));
+        assert_eq!(again["changed"], 0);
+        assert_eq!(again["unchanged"], 1);
+        assert_eq!(again["moved"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn batch_site_move_group_and_anchor_positions() {
+        let module = setup();
+        let target = create_listener(
+            &module,
+            "target",
+            90,
+            json!([
+                {"key": "g1", "name": "g1", "group": "G", "domains": ["g1.example.com"],
+                 "targets": ["http://127.0.0.1:8080"]},
+                {"key": "u1", "name": "u1", "domains": ["u1.example.com"],
+                 "targets": ["http://127.0.0.1:8081"]},
+                {"key": "g2", "name": "g2", "group": "G", "domains": ["g2.example.com"],
+                 "targets": ["http://127.0.0.1:8082"]},
+            ]),
+        );
+        let target_key = target["key"].as_str().unwrap().to_owned();
+        let sources = [
+            ("m1", "m1.example.com", 91),
+            ("m2", "m2.example.com", 92),
+            ("m3", "m3.example.com", 93),
+        ];
+        let mut source_keys = Vec::new();
+        for (key, domain, port) in sources {
+            let source = create_listener(
+                &module,
+                key,
+                port,
+                json!([{"key": key, "name": key, "domains": [domain],
+                        "targets": ["http://127.0.0.1:8080"]}]),
+            );
+            source_keys.push(source["key"].as_str().unwrap().to_owned());
+        }
+        let move_one = |index: usize, mut extra: Value| {
+            extra["listener"] = json!(target_key.clone());
+            json_body(module.handle(&request(
+                "POST",
+                "/api/webservice/sites/batch",
+                json!({
+                    "sites": [{"listener": source_keys[index], "site": sources[index].0}],
+                    "action": "move",
+                    "move": extra
+                }),
+            )))
+        };
+
+        assert_eq!(move_one(0, json!({"group": "H"}))["changed"], 1);
+        assert_eq!(
+            move_one(1, json!({"before": "u1", "group": "IGNORED"}))["changed"],
+            1
+        );
+        assert_eq!(move_one(2, json!({"after": "g1"}))["changed"], 1);
+
+        let view = listeners_view(&module);
+        let target = find_listener(&view, &target_key);
+        assert_eq!(site_keys(target), vec!["g1", "m3", "m1", "m2", "u1", "g2"]);
+        assert_eq!(find_site(target, "m1")["group"], "H");
+        assert_eq!(find_site(target, "m2")["group"], "");
+        assert_eq!(find_site(target, "m3")["group"], "G");
+    }
+
+    #[test]
+    fn batch_site_move_key_conflict_gets_new_key() {
+        let module = setup();
+        let source = create_listener(
+            &module,
+            "source",
+            100,
+            json!([{"key": "dup", "name": "source", "domains": ["s.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let target = create_listener(
+            &module,
+            "target",
+            101,
+            json!([{"key": "dup", "name": "target", "domains": ["t.example.com"],
+                    "targets": ["http://127.0.0.1:8081"]}]),
+        );
+        let result = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": source["key"], "site": "dup"}],
+                "action": "move",
+                "move": {"listener": target["key"]}
+            }),
+        )));
+        let moved_key = result["moved"][0]["to"]["site"].as_str().unwrap();
+        assert_ne!(moved_key, "dup");
+        assert_ne!(moved_key, "default");
+        assert!(!moved_key.is_empty());
+
+        let view = listeners_view(&module);
+        let target = find_listener(&view, target["key"].as_str().unwrap());
+        let keys = site_keys(target);
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&"dup"));
+        assert!(keys.contains(&moved_key));
+        assert_eq!(find_site(target, "dup")["name"], "target");
+    }
+
+    #[test]
+    fn batch_site_move_rejects_domain_conflict_without_changes() {
+        let module = setup();
+        let source = create_listener(
+            &module,
+            "source",
+            110,
+            json!([{"key": "a", "name": "a", "domains": ["same.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let target = create_listener(
+            &module,
+            "target",
+            111,
+            json!([{"key": "b", "name": "b", "domains": ["same.example.com"],
+                    "targets": ["http://127.0.0.1:8081"]}]),
+        );
+        let response = module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": source["key"], "site": "a"}],
+                "action": "move",
+                "move": {"listener": target["key"]}
+            }),
+        ));
+        assert_eq!(response.unwrap().status, 400);
+        let view = listeners_view(&module);
+        assert_eq!(
+            site_keys(find_listener(&view, source["key"].as_str().unwrap())),
+            vec!["a"]
+        );
+        assert_eq!(
+            site_keys(find_listener(&view, target["key"].as_str().unwrap())),
+            vec!["b"]
+        );
+    }
+
+    #[test]
+    fn batch_site_move_rejects_invalid_targets() {
+        let module = setup();
+        let source = create_listener(
+            &module,
+            "source",
+            120,
+            json!([{"key": "a", "name": "a", "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let target = create_listener(
+            &module,
+            "target",
+            121,
+            json!([{"key": "b", "name": "b", "domains": ["b.example.com"],
+                    "targets": ["http://127.0.0.1:8081"]}]),
+        );
+        let source_key = source["key"].as_str().unwrap().to_owned();
+        let target_key = target["key"].as_str().unwrap().to_owned();
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/sites/batch", body))
+                .unwrap()
+                .status
+        };
+        let base = json!({"sites": [{"listener": source_key, "site": "a"}], "action": "move"});
+
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove("move");
+        assert_eq!(status(missing), 400);
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": source_key, "site": "a"}], "action": "move",
+                "move": {"listener": target_key, "before": "b", "after": "b"}
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": source_key, "site": "a"}], "action": "move",
+                "move": {"listener": target_key, "group": "x".repeat(65)}
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": source_key, "site": "a"}], "action": "move",
+                "move": {"listener": "missing"}
+            })),
+            404
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": source_key, "site": "default"}], "action": "move",
+                "move": {"listener": target_key}
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": source_key, "site": "a"}], "action": "move",
+                "move": {"listener": target_key, "before": "missing"}
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": "missing", "site": "a"}], "action": "move",
+                "move": {"listener": target_key}
+            })),
+            404
+        );
     }
 
     #[test]

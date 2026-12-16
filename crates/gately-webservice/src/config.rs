@@ -667,27 +667,25 @@ impl Listener {
     }
 }
 
-/// 为未填写或重复的站点分配稳定 key。
+/// 为未填写或重复的站点分配稳定 key，保留首次出现的唯一 key。
 pub fn assign_site_keys(sites: &mut [Site]) {
-    let used: std::collections::HashSet<String> = sites
+    let mut used: std::collections::HashSet<String> = sites
         .iter()
         .filter(|s| !s.key.is_empty())
         .map(|s| s.key.clone())
         .collect();
-    let mut counter = 0usize;
-    for site in sites {
-        if !site.key.is_empty() && !used.contains(&site.key) {
-            // 唯一 key 保留。
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (index, site) in sites.iter_mut().enumerate() {
+        if !site.key.is_empty() && seen.insert(site.key.clone()) {
             continue;
         }
-        loop {
-            counter += 1;
-            let candidate = format!("s{counter}");
-            if !used.contains(&candidate) {
-                site.key = candidate.clone();
-                break;
-            }
+        let mut candidate = format!("s{}", index + 1);
+        while used.contains(&candidate) {
+            candidate.push('_');
         }
+        site.key = candidate.clone();
+        used.insert(candidate.clone());
+        seen.insert(candidate);
     }
 }
 
@@ -1250,6 +1248,46 @@ mod tests {
         listener.http3 = true;
         listener.tls = false;
         assert!(listener.validate().is_err());
+    }
+
+    #[test]
+    fn listener_validation_keeps_unique_site_keys_and_reassigns_duplicates() {
+        let mut listener = Listener {
+            port: 8443,
+            sites: vec![
+                Site {
+                    key: "keep".into(),
+                    name: "a".into(),
+                    targets: vec!["http://127.0.0.1:8080".into()],
+                    ..Site::default()
+                },
+                Site {
+                    key: "dup".into(),
+                    name: "b".into(),
+                    targets: vec!["http://127.0.0.1:8081".into()],
+                    ..Site::default()
+                },
+                Site {
+                    key: "dup".into(),
+                    name: "c".into(),
+                    targets: vec!["http://127.0.0.1:8082".into()],
+                    ..Site::default()
+                },
+                Site {
+                    name: "d".into(),
+                    targets: vec!["http://127.0.0.1:8083".into()],
+                    ..Site::default()
+                },
+            ],
+            ..Listener::default()
+        };
+        listener.validate().unwrap();
+        let keys: Vec<_> = listener
+            .sites
+            .iter()
+            .map(|site| site.key.as_str())
+            .collect();
+        assert_eq!(keys, ["keep", "dup", "s3", "s4"]);
     }
 
     #[test]
