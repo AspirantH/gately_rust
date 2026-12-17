@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2648,6 +2648,77 @@ fn json_error(status: u16, message: impl Into<String>) -> Response {
     Response::json(status, json!({"error": message.into()}).to_string())
 }
 
+#[derive(serde::Deserialize)]
+struct BuiltinIcon {
+    id: String,
+    name: String,
+    cat: String,
+    color: String,
+    kind: String,
+    body: String,
+}
+
+fn standard_base64(data: &[u8]) -> String {
+    let mut value = gately_core::crypto::base64url_encode(data)
+        .replace('-', "+")
+        .replace('_', "/");
+    match value.len() % 4 {
+        2 => value.push_str("=="),
+        3 => value.push('='),
+        _ => {}
+    }
+    value
+}
+
+fn builtin_icon_svg(icon: &BuiltinIcon, dark: bool) -> String {
+    let foreground = if dark { "#1f2937" } else { "#ffffff" };
+    if icon.kind == "line" {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" color=\"{foreground}\" fill=\"none\" stroke=\"{foreground}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{}</svg>",
+            icon.body
+        )
+    } else {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" color=\"{foreground}\" fill=\"{foreground}\">{}</svg>",
+            icon.body
+        )
+    }
+}
+
+fn panel_icons_response() -> Response {
+    static BODY: OnceLock<Vec<u8>> = OnceLock::new();
+    let body = BODY.get_or_init(|| {
+        let icons: Vec<BuiltinIcon> = serde_json::from_str(include_str!("panelicons.json"))
+            .unwrap_or_default();
+        let icons = icons
+            .iter()
+            .map(|icon| {
+                let svg = builtin_icon_svg(icon, false);
+                let svg_dark = builtin_icon_svg(icon, true);
+                json!({
+                    "id": icon.id,
+                    "name": icon.name,
+                    "cat": icon.cat,
+                    "color": icon.color,
+                    "src": format!("data:image/svg+xml;base64,{}", standard_base64(svg.as_bytes())),
+                    "srcDark": format!("data:image/svg+xml;base64,{}", standard_base64(svg_dark.as_bytes())),
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&icons).unwrap_or_default()
+    });
+    let mut response = Response::new(200, body.clone());
+    response.headers.push((
+        "content-type".to_owned(),
+        "application/json; charset=utf-8".to_owned(),
+    ));
+    response.headers.push((
+        "cache-control".to_owned(),
+        "private, max-age=3600".to_owned(),
+    ));
+    response
+}
+
 /// 未实现网络运行时行为的接口返回明确的 501 占位响应，而不是 404。
 pub fn placeholder(feature: &str) -> Response {
     Response::json(
@@ -2932,10 +3003,7 @@ impl ModuleTrait for Module {
             ("DELETE", ["logs"]) => Some(self.handle_logs(request, "delete")),
             ("GET", ["logs", "sources"]) => Some(self.handle_logs(request, "sources")),
             ("GET", ["logs", "export"]) => Some(self.handle_logs(request, "export")),
-            ("GET", ["panels", "icons"]) => Some(json_response(json!([
-                {"name": "home", "src": "builtin:1", "srcDark": "builtin:1"},
-                {"name": "server", "src": "builtin:2", "srcDark": "builtin:2"}
-            ]))),
+            ("GET", ["panels", "icons"]) => Some(panel_icons_response()),
             ("POST", ["panels", "preview"]) => Some(placeholder("panels/preview")),
             ("POST", ["panels", "favicon"]) => Some(placeholder("panels/favicon")),
             ("POST", ["panels", "sunpanel"]) => Some(placeholder("panels/sunpanel")),
@@ -4530,5 +4598,49 @@ mod tests {
         let value: Value = serde_json::from_slice(&missing.body).unwrap();
         assert!(value["error"].as_str().unwrap().contains("不存在"));
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn panels_icons_match_builtin_catalog() {
+        let module = setup();
+        let response = module
+            .handle(&Request::new("GET", "/api/webservice/panels/icons"))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control") && value == "private, max-age=3600"
+        }));
+        assert!(response.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type") && value.contains("application/json")
+        }));
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let icons = value.as_array().unwrap();
+        assert_eq!(icons.len(), 110);
+        assert!(icons.iter().all(|icon| {
+            icon.get("id").is_some()
+                && icon.get("name").is_some()
+                && icon.get("cat").is_some()
+                && icon.get("color").is_some()
+                && icon.get("src").is_some()
+                && icon.get("srcDark").is_some()
+        }));
+        let jellyfin = icons.iter().find(|icon| icon["id"] == "jellyfin").unwrap();
+        assert_eq!(jellyfin["name"], "Jellyfin");
+        assert_eq!(jellyfin["cat"], "apps");
+        assert_eq!(jellyfin["color"], "#00a4dc");
+        let src = jellyfin["src"].as_str().unwrap();
+        let src_dark = jellyfin["srcDark"].as_str().unwrap();
+        let prefix = "data:image/svg+xml;base64,";
+        assert!(src.starts_with(prefix));
+        assert!(src_dark.starts_with(prefix));
+        assert_ne!(src, src_dark);
+        let decode = |data_url: &str| {
+            let encoded = data_url.strip_prefix(prefix).unwrap();
+            let url_safe = encoded.replace('+', "-").replace('/', "_").replace('=', "");
+            let bytes = gately_core::crypto::base64url_decode(&url_safe).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(decode(src).contains("fill=\"#ffffff\""));
+        assert!(decode(src_dark).contains("fill=\"#1f2937\""));
     }
 }
