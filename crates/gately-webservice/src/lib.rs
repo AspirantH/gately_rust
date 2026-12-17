@@ -63,11 +63,64 @@ const ID: &str = "webservice";
 const TITLE: &str = "Web 服务";
 const LOCAL_SCOPE: &str = "webservice";
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CacheEntry {
-    entries: u64,
-    bytes: u64,
-    max_bytes: u64,
+    items: Vec<(String, u64)>,
+}
+
+impl CacheEntry {
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.items.len() as u64,
+            self.items.iter().map(|(_, bytes)| bytes).sum(),
+        )
+    }
+
+    fn purge(&mut self, pattern: &str) -> u64 {
+        let before = self.items.len();
+        self.items
+            .retain(|(path, _)| !cache_path_match(pattern, path));
+        (before - self.items.len()) as u64
+    }
+}
+
+/// Go `cachePathMatch`：不含 `*` 时按路径段前缀匹配，含 `*` 时整条通配。
+fn cache_path_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains('*') {
+        let prefix = pattern.trim_end_matches('/');
+        return prefix == "/" || path == prefix || path.starts_with(&format!("{prefix}/"));
+    }
+    wildcard_match(pattern.as_bytes(), path.as_bytes())
+}
+
+/// Go `wildcardMatch`：只支持 `*`，采用线性回溯避免指数级退化。
+fn wildcard_match(pattern: &[u8], value: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star = None;
+    let mut mark = 0usize;
+    while si < value.len() {
+        match (pattern.get(pi), value.get(si)) {
+            (Some(b'*'), _) => {
+                star = Some(pi);
+                mark = si;
+                pi += 1;
+            }
+            (Some(expected), Some(actual)) if expected == actual => {
+                pi += 1;
+                si += 1;
+            }
+            _ if star.is_some() => {
+                pi = star.unwrap_or_default() + 1;
+                mark += 1;
+                si = mark;
+            }
+            _ => return false,
+        }
+    }
+    while pattern.get(pi) == Some(&b'*') {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 struct State {
@@ -792,42 +845,57 @@ impl Module {
         json_response(Self::users_view(&state))
     }
 
+    /// 与 Go `siteCache` 一致：只在运行中的监听器里查找站点。
+    fn cache_site_info(state: &State, listener: &str, site: &str) -> Option<(bool, i64)> {
+        let found = state
+            .cfg
+            .listeners
+            .iter()
+            .find(|item| item.key == listener && item.enable)?;
+        let target = if site == "default" {
+            &found.default
+        } else {
+            found.sites.iter().find(|item| item.key == site)?
+        };
+        Some((target.cache.enable, target.cache.max_mb))
+    }
+
+    /// 与 Go `cacheStats` 一致：启用状态来自配置，条目数来自当前缓存。
+    fn cache_stats_value(
+        state: &State,
+        listener: &str,
+        site: &str,
+        enabled: bool,
+        max_mb: i64,
+    ) -> Value {
+        if !enabled {
+            return json!({"enabled": false, "entries": 0, "bytes": 0, "maxBytes": 0});
+        }
+        let (entries, bytes) = state
+            .cache
+            .get(&format!("{listener}/{site}"))
+            .map(CacheEntry::stats)
+            .unwrap_or((0, 0));
+        let max_bytes = (max_mb.max(0) as u64).saturating_mul(1024 * 1024);
+        json!({
+            "enabled": true,
+            "entries": entries,
+            "bytes": bytes,
+            "maxBytes": max_bytes,
+        })
+    }
+
     fn handle_cache(&self, request: &Request) -> Response {
         let mut state = Self::lock(&self.state);
         if request.method.eq_ignore_ascii_case("GET") {
             let listener = query_param(request, "listener").unwrap_or("");
             let site = query_param(request, "site").unwrap_or("");
-            let entry = if listener.is_empty() && site.is_empty() {
-                state.cache.values().fold(
-                    CacheEntry {
-                        entries: 0,
-                        bytes: 0,
-                        max_bytes: 0,
-                    },
-                    |mut acc, item| {
-                        acc.entries += item.entries;
-                        acc.bytes += item.bytes;
-                        acc.max_bytes = acc.max_bytes.max(item.max_bytes);
-                        acc
-                    },
-                )
-            } else {
-                state
-                    .cache
-                    .get(&format!("{listener}/{site}"))
-                    .cloned()
-                    .unwrap_or(CacheEntry {
-                        entries: 0,
-                        bytes: 0,
-                        max_bytes: 0,
-                    })
+            let Some((enabled, max_mb)) = Self::cache_site_info(&state, listener, site) else {
+                return json_error(404, "站点不存在或所属监听未运行");
             };
-            return json_response(json!({
-                "enabled": entry.entries > 0 || entry.bytes > 0,
-                "entries": entry.entries,
-                "bytes": entry.bytes,
-                "maxBytes": entry.max_bytes,
-            }));
+            return json_response(Self::cache_stats_value(
+                &state, listener, site, enabled, max_mb,
+            ));
         }
         #[derive(serde::Deserialize, Default)]
         #[serde(default)]
@@ -836,29 +904,34 @@ impl Module {
             site: String,
             path: String,
         }
-        let purge: Purge = parse_body(request).unwrap_or_default();
-        let key = format!("{}/{}", purge.listener, purge.site);
-        let removed = if purge.path.is_empty() {
-            state
-                .cache
-                .remove(&key)
-                .map(|entry| entry.entries)
-                .unwrap_or(0)
-        } else if let Some(entry) = state.cache.get_mut(&key) {
-            let old = entry.entries;
-            entry.entries = 0;
-            entry.bytes = 0;
-            old
-        } else {
-            0
+        let purge: Purge = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
         };
-        json_response(json!({
-            "enabled": false,
-            "entries": 0,
-            "bytes": 0,
-            "maxBytes": 0,
-            "removed": removed,
-        }))
+        let path = purge.path.trim().to_owned();
+        if !path.is_empty() {
+            if let Err(error) = config::validate_cache_path(&path) {
+                return json_error(400, error);
+            }
+        }
+        let Some((enabled, max_mb)) = Self::cache_site_info(&state, &purge.listener, &purge.site)
+        else {
+            return json_error(404, "站点不存在或所属监听未运行");
+        };
+        if !enabled {
+            return json_error(400, "站点未启用响应缓存");
+        }
+        let key = format!("{}/{}", purge.listener, purge.site);
+        let removed = state
+            .cache
+            .get_mut(&key)
+            .map(|entry| entry.purge(&path))
+            .unwrap_or(0);
+        let mut value = Self::cache_stats_value(&state, &purge.listener, &purge.site, true, max_mb);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("removed".into(), json!(removed));
+        }
+        json_response(value)
     }
 
     fn handle_stats(&self, request: &Request) -> Response {
@@ -4925,5 +4998,81 @@ mod tests {
         let secret = value["secret"].as_str().unwrap();
         assert!(gately_auth::valid_totp_secret(secret));
         assert_eq!(value["url"], gately_auth::totp_url(secret, "alice"));
+    }
+
+    #[test]
+    fn cache_stats_and_purge_match_go_semantics() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.listeners.push(Listener {
+                key: "l1".into(),
+                enable: true,
+                port: 80,
+                sites: vec![Site {
+                    key: "s1".into(),
+                    cache: CacheConfig {
+                        enable: true,
+                        max_mb: 8,
+                        ..CacheConfig::default()
+                    },
+                    ..Site::default()
+                }],
+                ..Listener::default()
+            });
+            state.cache.insert(
+                "l1/s1".into(),
+                CacheEntry {
+                    items: vec![("/a".into(), 10), ("/a/b".into(), 20), ("/c".into(), 30)],
+                },
+            );
+        }
+        let query = |site: &str| {
+            query_request(
+                "GET",
+                "/api/webservice/cache",
+                &format!("listener=l1&site={site}"),
+                json!({}),
+            )
+        };
+        let missing = module.handle(&query("missing")).unwrap();
+        assert_eq!(missing.status, 404);
+
+        let stats = json_body(module.handle(&query("s1")));
+        assert_eq!(
+            stats,
+            json!({"enabled": true, "entries": 3, "bytes": 60, "maxBytes": 8 * 1024 * 1024})
+        );
+        let disabled = json_body(module.handle(&query("default")));
+        assert_eq!(
+            disabled,
+            json!({"enabled": false, "entries": 0, "bytes": 0, "maxBytes": 0})
+        );
+
+        let purge = |path: &str, site: &str| {
+            request(
+                "POST",
+                "/api/webservice/cache/purge",
+                json!({"listener": "l1", "site": site, "path": path}),
+            )
+        };
+        let invalid = module.handle(&purge("a", "s1")).unwrap();
+        assert_eq!(invalid.status, 400);
+        let disabled = module.handle(&purge("", "default")).unwrap();
+        assert_eq!(disabled.status, 400);
+
+        let purged = json_body(module.handle(&purge("/a", "s1")));
+        assert_eq!(purged["removed"], 2);
+        assert_eq!(purged["entries"], 1);
+        assert_eq!(purged["bytes"], 30);
+        assert_eq!(purged["maxBytes"], 8 * 1024 * 1024);
+        assert_eq!(purged["enabled"], true);
+
+        let purged = json_body(module.handle(&purge("", "s1")));
+        assert_eq!(purged["removed"], 1);
+        assert_eq!(purged["entries"], 0);
+        assert_eq!(purged["bytes"], 0);
+        assert_eq!(purged["maxBytes"], 8 * 1024 * 1024);
+        assert_eq!(purged["enabled"], true);
     }
 }

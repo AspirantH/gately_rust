@@ -255,6 +255,59 @@ pub struct CacheConfig {
     pub rules: Vec<CacheRule>,
 }
 
+const MAX_CACHE_RULES: usize = 200;
+const MAX_CACHE_TTL: i64 = 86400 * 30;
+
+/// Go `validateCachePath`：缓存规则与清空路径共用的路径写法。
+pub fn validate_cache_path(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') || path.contains([' ', '\t', '?', '#']) {
+        return Err(format!("缓存路径 {:?} 需以 / 开头且不含空格、? 或 #", path));
+    }
+    if path.contains('%') {
+        return Err(format!(
+            "缓存路径 {:?} 不能含 %，请直接填写解码后的路径",
+            path
+        ));
+    }
+    let padded = format!("{path}/");
+    if path.contains("//") || padded.contains("/./") || padded.contains("/../") {
+        return Err(format!("缓存路径 {:?} 不能含 .、.. 路径段或连续的 /", path));
+    }
+    Ok(())
+}
+
+impl CacheConfig {
+    /// Go `CacheConfig.validateCacheRules`。
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.rules.len() > MAX_CACHE_RULES {
+            return Err(format!("缓存规则不能超过 {MAX_CACHE_RULES} 条"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for rule in &mut self.rules {
+            rule.path = rule.path.trim().to_owned();
+            validate_cache_path(&rule.path)?;
+            if !seen.insert(rule.path.clone()) {
+                return Err(format!("缓存路径 {} 重复", rule.path));
+            }
+            if rule.no_cache {
+                rule.ttl = 0;
+                rule.override_ = false;
+                continue;
+            }
+            if !(0..=MAX_CACHE_TTL).contains(&rule.ttl) {
+                return Err(format!("路径 {} 的缓存时间需在 0 到 30 天之间", rule.path));
+            }
+            if rule.override_ && rule.ttl == 0 && self.ttl == 0 {
+                return Err(format!(
+                    "路径 {} 忽略后端缓存指令时需要设置缓存时间",
+                    rule.path
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ForwardAuth {
@@ -516,11 +569,7 @@ impl Site {
         if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
             return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
         }
-        for rule in &self.cache.rules {
-            if !rule.path.is_empty() && !rule.path.starts_with('/') {
-                return Err(format!("缓存规则路径 {:?} 必须以 / 开头", rule.path));
-            }
-        }
+        self.cache.validate()?;
         self.login_style = self.login_style.trim().to_owned();
         if !self.login_style.is_empty()
             && self.login_style != LOGIN_STYLE_DEFAULT
@@ -1712,5 +1761,46 @@ mod tests {
         site.validate().unwrap();
         site.login_style = "unknown".into();
         assert!(site.validate().is_err());
+    }
+
+    #[test]
+    fn cache_rules_validate_paths_and_duplicates() {
+        for valid in ["/", "/a", "/a/*", "/a/b/"] {
+            validate_cache_path(valid).unwrap();
+        }
+        for invalid in [
+            "a", "/a b", "/a?b", "/a#b", "/a%2Fb", "/a//b", "/a/./b", "/a/../b",
+        ] {
+            assert!(
+                validate_cache_path(invalid).is_err(),
+                "意外接受 {invalid:?}"
+            );
+        }
+
+        let mut config = CacheConfig {
+            enable: true,
+            max_mb: 8,
+            rules: vec![
+                CacheRule {
+                    path: " /a/* ".into(),
+                    ttl: 10,
+                    ..CacheRule::default()
+                },
+                CacheRule {
+                    path: "/b".into(),
+                    no_cache: true,
+                    ttl: 10,
+                    override_: true,
+                },
+            ],
+            ..CacheConfig::default()
+        };
+        config.validate().unwrap();
+        assert_eq!(config.rules[0].path, "/a/*");
+        assert_eq!(config.rules[1].ttl, 0);
+        assert!(!config.rules[1].override_);
+
+        config.rules[1].path = "/a/*".into();
+        assert!(config.validate().is_err());
     }
 }
