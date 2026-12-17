@@ -113,6 +113,11 @@ pub fn handle_error_styles(request: &Request) -> Response {
     super::json_response(json!(previews))
 }
 
+/// 与 Go `webpage.HasStyle` 一致：判断是否为内置风格（不含空 ID 的默认样式）。
+pub(crate) fn has_style(id: &str) -> bool {
+    templates().styles.iter().any(|style| style.id == id)
+}
+
 fn templates() -> &'static TemplateData {
     static DATA: OnceLock<TemplateData> = OnceLock::new();
     DATA.get_or_init(|| {

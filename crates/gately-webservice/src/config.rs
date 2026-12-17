@@ -283,6 +283,39 @@ pub struct ErrorPageOptions {
     pub intercept: bool,
 }
 
+impl ErrorPageOptions {
+    /// Go `ErrorPageOptions.validate`：校验样式并规范化拦截状态码。
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.style = self.style.trim().to_owned();
+        self.page = self.page.trim().to_owned();
+        match self.style.as_str() {
+            "" => {}
+            "custom" => {
+                if self.page.is_empty() {
+                    return Err("请选择自定义错误页面".into());
+                }
+            }
+            style if crate::error_styles::has_style(style) => {}
+            style => return Err(format!("未知的错误页样式 {style:?}")),
+        }
+        if self.style != "custom" {
+            self.page.clear();
+        }
+        self.codes = self.codes.trim().to_owned();
+        if !self.codes.is_empty() {
+            match crate::runtime::parse_error_codes(&self.codes) {
+                Ok((_, normalized)) => self.codes = normalized,
+                Err(error) if self.intercept => return Err(error),
+                Err(_) => self.codes.clear(),
+            }
+        }
+        if self.intercept && self.codes.is_empty() {
+            return Err("请填写要拦截的状态码".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Site {
@@ -488,6 +521,7 @@ impl Site {
                 return Err(format!("缓存规则路径 {:?} 必须以 / 开头", rule.path));
             }
         }
+        self.error_page.validate()?;
         Ok(())
     }
 
@@ -636,6 +670,12 @@ impl Listener {
         assign_site_keys(&mut self.sites);
         if self.default.enable {
             self.default
+                .validate()
+                .map_err(|error| format!("默认站点: {error}"))?;
+        } else {
+            // 默认站点停用时其错误页设置仍用于未匹配任何站点的 404。
+            self.default
+                .error_page
                 .validate()
                 .map_err(|error| format!("默认站点: {error}"))?;
         }
@@ -1343,5 +1383,47 @@ mod tests {
         assert!(json.contains("\"listeners\""));
         let restored: FileConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.listeners.len(), 1);
+    }
+
+    #[test]
+    fn error_page_options_normalize_and_validate() {
+        let mut options = ErrorPageOptions {
+            codes: "404，500-502;4xx".into(),
+            ..ErrorPageOptions::default()
+        };
+        options.validate().unwrap();
+        assert_eq!(options.codes, "404, 500-502, 400-499");
+
+        options.intercept = true;
+        options.codes = "abc".into();
+        assert!(options.validate().is_err());
+        options.codes = "399".into();
+        assert!(options.validate().is_err());
+        options.codes.clear();
+        assert!(options.validate().is_err());
+
+        options.intercept = false;
+        options.codes = "abc".into();
+        options.validate().unwrap();
+        assert!(options.codes.is_empty());
+
+        let mut custom = ErrorPageOptions {
+            style: "custom".into(),
+            page: " ".into(),
+            ..ErrorPageOptions::default()
+        };
+        assert!(custom.validate().is_err());
+        custom.page = "p1".into();
+        custom.validate().unwrap();
+
+        let mut styled = ErrorPageOptions {
+            style: "minimal".into(),
+            page: "p1".into(),
+            ..ErrorPageOptions::default()
+        };
+        styled.validate().unwrap();
+        assert!(styled.page.is_empty());
+        styled.style = "unknown".into();
+        assert!(styled.validate().is_err());
     }
 }

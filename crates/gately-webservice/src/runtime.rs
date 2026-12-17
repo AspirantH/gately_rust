@@ -1606,40 +1606,68 @@ pub fn apply_header_lines(
     }
 }
 
-/// 解析错误页状态码列表：`404`、`500-599`、`4xx`、`5xx`，最多 50 项。
-pub fn parse_error_codes(codes: &str) -> HashSet<u16> {
-    let mut out = HashSet::new();
-    for token in codes
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .filter(|token| !token.is_empty())
-        .take(50)
-    {
-        let token = token.trim();
-        if token.eq_ignore_ascii_case("4xx") {
-            out.extend(400..500);
-            continue;
-        }
-        if token.eq_ignore_ascii_case("5xx") {
-            out.extend(500..600);
-            continue;
-        }
-        if let Some((start, end)) = token.split_once('-') {
-            let Ok(start) = start.trim().parse::<u16>() else {
-                continue;
-            };
-            let Ok(end) = end.trim().parse::<u16>() else {
-                continue;
-            };
-            if start <= end {
-                out.extend(start..=end);
-            }
-            continue;
-        }
-        if let Ok(code) = token.parse::<u16>() {
-            out.insert(code);
+/// 解析错误页状态码列表，返回状态码集合与规范化后的写法。
+///
+/// 与 Go `parseStatusCodes` 一致：支持中英文逗号/分号、顿号与空白分隔，
+/// 允许单个状态码、闭区间与 `4xx`/`5xx`，只接受 400~599，最多 50 项。
+pub fn parse_error_codes(codes: &str) -> Result<(HashSet<u16>, String), String> {
+    let fields: Vec<&str> = codes
+        .split(|character: char| {
+            matches!(
+                character,
+                ',' | '，' | ';' | '；' | '、' | ' ' | '\t' | '\n'
+            )
+        })
+        .filter(|field| !field.is_empty())
+        .collect();
+    if fields.len() > 50 {
+        return Err("拦截的状态码最多填写 50 项".into());
+    }
+    let mut set = HashSet::new();
+    let mut normalized: Vec<String> = Vec::new();
+    for field in fields {
+        let (low, high) = parse_code_token(field)?;
+        set.extend(low..=high);
+        let token = if low == high {
+            low.to_string()
+        } else {
+            format!("{low}-{high}")
+        };
+        if !normalized.contains(&token) {
+            normalized.push(token);
         }
     }
-    out
+    Ok((set, normalized.join(", ")))
+}
+
+/// 解析一项状态码写法，返回闭区间；与 Go `parseCodeToken` 一致。
+fn parse_code_token(field: &str) -> Result<(u16, u16), String> {
+    let invalid = || {
+        format!(
+            "状态码 {:?} 无效，只能填写 400~599 之间的状态码或范围，例如 404, 500-599",
+            field
+        )
+    };
+    if field.eq_ignore_ascii_case("4xx") {
+        return Ok((400, 499));
+    }
+    if field.eq_ignore_ascii_case("5xx") {
+        return Ok((500, 599));
+    }
+    let (low, high) = match field.split_once('-') {
+        Some((low, high)) => (
+            low.trim().parse::<i32>().map_err(|_| invalid())?,
+            high.trim().parse::<i32>().map_err(|_| invalid())?,
+        ),
+        None => {
+            let code = field.trim().parse::<i32>().map_err(|_| invalid())?;
+            (code, code)
+        }
+    };
+    if !(400..=599).contains(&low) || !(400..=599).contains(&high) || low > high {
+        return Err(invalid());
+    }
+    Ok((low as u16, high as u16))
 }
 
 /// Go `webpage.WantsHTML`：浏览器打开页面时才替换后端错误响应。
@@ -2478,10 +2506,12 @@ pub fn apply_response_policy(
     client_ip: &str,
 ) {
     apply_header_lines(headers, &site.response_headers, site, host, path, client_ip);
-    if !site.error_page.intercept
-        || !parse_error_codes(&site.error_page.codes).contains(&status)
-        || !wants_html(request_headers)
-    {
+    if !site.error_page.intercept || !wants_html(request_headers) {
+        return;
+    }
+    let intercepted =
+        parse_error_codes(&site.error_page.codes).is_ok_and(|(codes, _)| codes.contains(&status));
+    if !intercepted {
         return;
     }
     headers.retain(|(name, _)| {
@@ -2882,11 +2912,26 @@ server {
 
     #[test]
     fn error_codes_parse_ranges_and_wildcards() {
-        let codes = parse_error_codes("404, 500-502, 4xx");
+        let (codes, normalized) = parse_error_codes("404，500-502;4xx、 5XX").unwrap();
+        assert_eq!(normalized, "404, 500-502, 400-499, 500-599");
         assert!(codes.contains(&404));
         assert!(codes.contains(&500));
         assert!(codes.contains(&502));
         assert!(codes.contains(&499));
-        assert!(!codes.contains(&503));
+        assert!(codes.contains(&599));
+        assert!(codes.contains(&503));
+        let (_, normalized) = parse_error_codes("500-502, 404, 500-502").unwrap();
+        assert_eq!(normalized, "500-502, 404");
+    }
+
+    #[test]
+    fn error_codes_reject_invalid_tokens() {
+        for input in ["399", "600", "599-500", "abc", "6xx", "404-abc"] {
+            assert!(parse_error_codes(input).is_err(), "意外接受 {input:?}");
+        }
+        let many = "404,".repeat(51);
+        assert!(parse_error_codes(&many).is_err());
+        let error = parse_error_codes("404；abc").unwrap_err();
+        assert!(error.contains("状态码 \"abc\" 无效"), "{error}");
     }
 }

@@ -2235,8 +2235,9 @@ impl Collection for Listeners {
     fn set_group(item: &mut Self::Item, group: String) {
         item.remark = group;
     }
-    fn validate(item: &mut Self::Item, _state: &State) -> Result<(), String> {
-        item.validate()
+    fn validate(item: &mut Self::Item, state: &State) -> Result<(), String> {
+        item.validate()?;
+        check_error_page_refs(item, &state.cfg.error_pages)
     }
     fn merge(old: &Self::Item, updated: &mut Self::Item) {
         for site in &mut updated.sites {
@@ -2377,14 +2378,107 @@ impl Collection for ErrorPages {
     fn validate(item: &mut Self::Item, _state: &State) -> Result<(), String> {
         item.validate()
     }
-    fn view(_state: &State, item: &Self::Item) -> Value {
+    fn view(state: &State, item: &Self::Item) -> Value {
+        let mut size = item.html.len();
+        let mut error = String::new();
+        if item.source == "file" {
+            match runtime::read_custom_page_file(&item.file) {
+                Ok((page, _)) => size = page.len(),
+                Err(reason) => error = reason,
+            }
+        }
         let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
-            object.insert("size".into(), Value::from(item.html.len() as u64));
-            object.insert("usedBy".into(), Value::Array(Vec::new()));
+            // 列表视图不返回页面正文，与 Go ErrorPageView 保持一致。
+            object.remove("html");
+            object.insert("size".into(), Value::from(size as u64));
+            let used = custom_error_page_users(state, &item.key);
+            if used.is_empty() {
+                object.remove("usedBy");
+            } else {
+                object.insert(
+                    "usedBy".into(),
+                    Value::Array(used.into_iter().map(Value::String).collect()),
+                );
+            }
+            if error.is_empty() {
+                object.remove("error");
+            } else {
+                object.insert("error".into(), Value::String(error));
+            }
         }
         value
     }
+    fn before_remove(state: &State, key: &str) -> Result<(), String> {
+        let used = custom_error_page_users(state, key);
+        if used.is_empty() {
+            return Ok(());
+        }
+        let labels = used
+            .iter()
+            .map(|label| label.replace("@default", "默认站点"))
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(format!(
+            "自定义错误页面仍被 {labels} 引用，请先修改这些站点的错误页设置"
+        ))
+    }
+}
+
+/// 与 Go `listenerSiteLabel` 一致：监听名存在时加“监听名 / 站点名”前缀。
+fn error_page_site_label(listener: &Listener, site: &Site) -> String {
+    let label = site.label();
+    if listener.name.is_empty() {
+        label
+    } else {
+        format!("{} / {}", listener.name, label)
+    }
+}
+
+/// 与 Go `defaultSiteLabel` 一致：默认站点始终带监听标识。
+fn error_page_default_label(listener: &Listener, name: &str) -> String {
+    let prefix = if listener.name.is_empty() {
+        format!(":{}", listener.port)
+    } else {
+        listener.name.clone()
+    };
+    format!("{prefix} / {name}")
+}
+
+/// 与 Go `errorPageUsersLocked` 一致：按监听器顺序返回引用页面的站点标签。
+fn custom_error_page_users(state: &State, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for listener in &state.cfg.listeners {
+        for site in &listener.sites {
+            if site.error_page.style == "custom" && site.error_page.page == key {
+                out.push(error_page_site_label(listener, site));
+            }
+        }
+        let default = &listener.default;
+        if default.error_page.style == "custom" && default.error_page.page == key {
+            out.push(error_page_default_label(listener, "@default"));
+        }
+    }
+    out
+}
+
+/// 与 Go `checkErrorPageRefsLocked` 一致：监听器引用的自定义页面必须存在。
+fn check_error_page_refs(listener: &Listener, pages: &[ErrorPage]) -> Result<(), String> {
+    let check = |site: &Site, label: String| -> Result<(), String> {
+        if site.error_page.style == "custom"
+            && !pages.iter().any(|page| page.key == site.error_page.page)
+        {
+            return Err(format!("站点 {label} 引用的自定义错误页面不存在"));
+        }
+        Ok(())
+    };
+    for site in &listener.sites {
+        check(site, error_page_site_label(listener, site))?;
+    }
+    check(
+        &listener.default,
+        error_page_default_label(listener, "默认站点"),
+    )
 }
 
 struct Panels;
@@ -4599,6 +4693,112 @@ mod tests {
         assert_eq!(missing.status, 400);
         let value: Value = serde_json::from_slice(&missing.body).unwrap();
         assert!(value["error"].as_str().unwrap().contains("不存在"));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn errorpages_list_exposes_used_by_and_file_state() {
+        let module = setup();
+        let dir = std::env::temp_dir().join(format!(
+            "gately-errorpages-view-{}-{}",
+            std::process::id(),
+            runtime::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("page.html");
+        std::fs::write(&file, "<p>file</p>").unwrap();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.error_pages.push(ErrorPage {
+                key: "inline".into(),
+                name: "inline".into(),
+                source: "html".into(),
+                html: "<h1>inline</h1>".into(),
+                ..ErrorPage::default()
+            });
+            state.cfg.error_pages.push(ErrorPage {
+                key: "file".into(),
+                name: "file".into(),
+                source: "file".into(),
+                file: file.to_string_lossy().into_owned(),
+                ..ErrorPage::default()
+            });
+            state.cfg.listeners.push(Listener {
+                key: "l1".into(),
+                name: "web".into(),
+                port: 80,
+                sites: vec![Site {
+                    key: "s1".into(),
+                    name: "site".into(),
+                    error_page: ErrorPageOptions {
+                        style: "custom".into(),
+                        page: "inline".into(),
+                        ..ErrorPageOptions::default()
+                    },
+                    ..Site::default()
+                }],
+                default: Site {
+                    error_page: ErrorPageOptions {
+                        style: "custom".into(),
+                        page: "inline".into(),
+                        ..ErrorPageOptions::default()
+                    },
+                    ..Site::default()
+                },
+                ..Listener::default()
+            });
+            state.cfg.listeners.push(Listener {
+                key: "l2".into(),
+                port: 8080,
+                sites: vec![Site {
+                    key: "s2".into(),
+                    error_page: ErrorPageOptions {
+                        style: "custom".into(),
+                        page: "inline".into(),
+                        ..ErrorPageOptions::default()
+                    },
+                    ..Site::default()
+                }],
+                ..Listener::default()
+            });
+        }
+        let pages = json_body(module.handle(&Request::new("GET", "/api/webservice/errorpages")));
+        let pages = pages.as_array().unwrap();
+        let inline = pages.iter().find(|item| item["key"] == "inline").unwrap();
+        assert!(inline["html"].is_null());
+        assert_eq!(inline["size"], "<h1>inline</h1>".len());
+        assert_eq!(
+            inline["usedBy"],
+            json!(["web / site", "web / @default", "s2"])
+        );
+        let expected = runtime::sanitize_custom_page(b"<p>file</p>").unwrap().0;
+        let file_view = pages.iter().find(|item| item["key"] == "file").unwrap();
+        assert_eq!(file_view["size"], expected.len());
+        assert!(file_view["error"].is_null());
+
+        std::fs::remove_file(&file).unwrap();
+        let pages = json_body(module.handle(&Request::new("GET", "/api/webservice/errorpages")));
+        let file_view = pages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "file")
+            .unwrap();
+        assert!(file_view["error"].as_str().unwrap().contains("不存在"));
+
+        let response = module
+            .handle(&request(
+                "DELETE",
+                "/api/webservice/errorpages/inline",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 409);
+        let error = json_body(Some(response))["error"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(error.contains("web / site"), "{error}");
         std::fs::remove_dir(&dir).unwrap();
     }
 
