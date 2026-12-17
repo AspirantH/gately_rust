@@ -152,7 +152,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn format_rfc3339(time: SystemTime) -> Result<String, String> {
+/// 以 Go JSON 时间格式输出 UTC RFC3339 字符串。
+pub fn format_rfc3339(time: SystemTime) -> Result<String, String> {
     let (secs, nanos) = split_system_time(time);
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
@@ -173,7 +174,8 @@ fn format_rfc3339(time: SystemTime) -> Result<String, String> {
     Ok(out)
 }
 
-fn parse_rfc3339(value: &str) -> Result<SystemTime, String> {
+/// 解析 UTC RFC3339 字符串，兼容 Go 的零值时间。
+pub fn parse_rfc3339(value: &str) -> Result<SystemTime, String> {
     if is_go_zero_rfc3339(value) {
         return Ok(UNIX_EPOCH);
     }

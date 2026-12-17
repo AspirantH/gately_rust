@@ -40,6 +40,7 @@ pub use runtime::{
 };
 
 use gately_config::Store;
+use gately_http::REMOTE_ADDR_HEADER;
 use gately_iplist as iplist;
 use gately_logbuf::LogBuffer;
 use gately_module::{
@@ -50,6 +51,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -1223,40 +1225,53 @@ impl Module {
     fn handle_bans(&self, request: &Request) -> Response {
         let mut state = Self::lock(&self.state);
         match request.method.to_ascii_uppercase().as_str() {
-            "GET" => json_response(Value::Array(state.bans.clone())),
+            "GET" => {
+                state.bans.sort_by_key(ban_sort_key);
+                json_response(Value::Array(state.bans.clone()))
+            }
             "POST" => {
                 #[derive(serde::Deserialize, Default)]
                 #[serde(default)]
                 struct Ban {
                     key: String,
                     seconds: i64,
-                    reason: String,
-                    source: String,
                 }
-                let ban: Ban = parse_body(request).unwrap_or_default();
-                if ban.key.is_empty() {
-                    return json_error(400, "请填写要封禁的地址");
+                let ban: Ban = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let addr: IpAddr = match ban.key.trim().parse() {
+                    Ok(addr) => unmap_ip(addr),
+                    Err(_) => return json_error(400, "IP 地址无效"),
+                };
+                if ban.seconds < -1 || ban.seconds > MAX_BAN_SECONDS {
+                    return json_error(400, "封禁时长不能超过 30 天（-1 表示永久）");
                 }
-                let permanent = ban.seconds < 0;
-                let until = if permanent {
-                    String::new()
+                let key = ban_limit_key(addr);
+                if ban_limit_key(request_client_ip(request, &state.cfg.settings)) == key {
+                    return json_error(400, "不能封禁你当前使用的地址");
+                }
+                if let Some(reason) = unbannable_reason(addr, &state.cfg.settings) {
+                    return json_error(400, reason);
+                }
+                let permanent = ban.seconds == -1;
+                let mut entry = json!({
+                    "key": key,
+                    "manual": true,
+                    "reason": "手动封禁",
+                    "source": "manual",
+                });
+                if permanent {
+                    entry["permanent"] = json!(true);
                 } else {
                     let seconds = if ban.seconds == 0 { 86400 } else { ban.seconds };
-                    (runtime::now_ns() / 1_000_000_000 + seconds).to_string()
-                };
-                let entry = json!({
-                    "key": ban.key,
-                    "manual": true,
-                    "permanent": permanent,
-                    "reason": ban.reason,
-                    "source": ban.source,
-                    "until": until,
-                });
-                state.bans.retain(|item| {
-                    item.get("key").and_then(Value::as_str) != Some(ban.key.as_str())
-                });
-                state.bans.push(entry.clone());
-                json_response(entry)
+                    entry["until"] = json!(ban_until(seconds));
+                }
+                state
+                    .bans
+                    .retain(|item| item["key"].as_str() != Some(key.as_str()));
+                state.bans.push(entry);
+                json_response(json!({"key": key}))
             }
             _ => {
                 #[derive(serde::Deserialize, Default)]
@@ -1264,12 +1279,19 @@ impl Module {
                 struct Body {
                     key: String,
                 }
-                let body: Body = parse_body(request).unwrap_or_default();
-                let before = state.bans.len();
-                state.bans.retain(|item| {
-                    item.get("key").and_then(Value::as_str) != Some(body.key.as_str())
-                });
-                json_response(json!({"removed": before - state.bans.len()}))
+                let body: Body = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let key = body.key.trim();
+                let key = key
+                    .parse::<IpAddr>()
+                    .map(ban_limit_key)
+                    .unwrap_or_else(|_| key.to_owned());
+                state
+                    .bans
+                    .retain(|item| item["key"].as_str() != Some(key.as_str()));
+                json_response(json!({"ok": true}))
             }
         }
     }
@@ -2365,6 +2387,83 @@ fn listener_key<'a>(state: &'a State, site: &Site) -> &'a str {
 fn parse_body<T: DeserializeOwned>(request: &Request) -> Result<T, Response> {
     serde_json::from_slice(&request.body)
         .map_err(|error| json_error(400, format!("请求格式错误: {error}")))
+}
+
+const MAX_BAN_SECONDS: i64 = 30 * 24 * 3600;
+const LOOPBACK_BAN_REASON: &str = "不能封禁回环地址：经本机转发（如 frp、未带 PROXY 协议的端口转发）进来的请求都显示为该地址，封禁会拦截全部这类访客";
+const TRUSTED_PROXY_BAN_REASON: &str =
+    "该地址属于可信代理，封禁会拦截经它访问的全部访客；请检查真实 IP 请求头设置是否取到了访客地址";
+
+fn unmap_ip(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(value) => value
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(value)),
+        addr => addr,
+    }
+}
+
+/// 与 Go `limitKey` 一致：IPv4 返回地址本身，IPv6 按 /64 聚合。
+fn ban_limit_key(addr: IpAddr) -> String {
+    let addr = unmap_ip(addr);
+    match addr {
+        IpAddr::V6(_) => iplist::Prefix::from_parts(addr, 64).masked().to_string(),
+        addr => addr.to_string(),
+    }
+}
+
+fn prefixes_overlap(left: &iplist::Prefix, right: &iplist::Prefix) -> bool {
+    left.addr().is_ipv4() == right.addr().is_ipv4()
+        && (left.contains(right.addr()) || right.contains(left.addr()))
+}
+
+fn request_client_ip(request: &Request, settings: &Settings) -> IpAddr {
+    let peer = request
+        .header(REMOTE_ADDR_HEADER)
+        .and_then(|value| value.trim().parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    unmap_ip(resolve_client(peer, &request.headers, settings).addr)
+}
+
+/// 与 Go `unbannableReason` 一致：拒绝回环/未指定地址以及与可信代理网段重叠的手动封禁。
+fn unbannable_reason(addr: IpAddr, settings: &Settings) -> Option<&'static str> {
+    let addr = unmap_ip(addr);
+    if addr.is_loopback() || addr.is_unspecified() {
+        return Some(LOOPBACK_BAN_REASON);
+    }
+    let bits = if addr.is_ipv6() { 64 } else { 32 };
+    let banned = iplist::Prefix::from_parts(addr, bits).masked();
+    let trusted = iplist::parse_prefixes(&settings.real_ip_from).unwrap_or_default();
+    if trusted
+        .iter()
+        .any(|prefix| prefixes_overlap(prefix, &banned))
+    {
+        return Some(TRUSTED_PROXY_BAN_REASON);
+    }
+    None
+}
+
+fn ban_until(seconds: i64) -> String {
+    let now = SystemTime::now();
+    let until = now
+        .checked_add(Duration::from_secs(seconds as u64))
+        .unwrap_or(now);
+    gately_banlist::format_rfc3339(until).unwrap_or_default()
+}
+
+fn ban_sort_key(entry: &Value) -> (bool, SystemTime) {
+    if entry["permanent"].as_bool().unwrap_or(false) {
+        (true, UNIX_EPOCH)
+    } else {
+        (
+            false,
+            entry["until"]
+                .as_str()
+                .and_then(|value| gately_banlist::parse_rfc3339(value).ok())
+                .unwrap_or(UNIX_EPOCH),
+        )
+    }
 }
 
 fn query_param<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
@@ -3945,5 +4044,151 @@ mod tests {
         assert!(module.replay_thread.lock().unwrap().is_some());
         module.stop_replay_sampler();
         assert!(module.replay_thread.lock().unwrap().is_none());
+    }
+
+    fn ban_request(method: &str, body: Value, remote: Option<&str>) -> Request {
+        let mut request = request(method, "/api/webservice/bans", body);
+        if let Some(remote) = remote {
+            request
+                .headers
+                .push((REMOTE_ADDR_HEADER.to_owned(), remote.to_owned()));
+        }
+        request
+    }
+
+    #[test]
+    fn bans_validation_and_response_shape() {
+        let module = setup();
+        let path = "/api/webservice/bans";
+        for (body, remote) in [
+            (json!({"key": "not-an-ip", "seconds": 0}), None),
+            (json!({"key": "198.51.100.9", "seconds": -2}), None),
+            (
+                json!({"key": "198.51.100.9", "seconds": 30 * 24 * 3600 + 1}),
+                None,
+            ),
+            (
+                json!({"key": "203.0.113.10", "seconds": 0}),
+                Some("203.0.113.10:1234"),
+            ),
+            (json!({"key": "127.0.0.1", "seconds": 0}), None),
+        ] {
+            let response = module
+                .handle(&ban_request("POST", body, remote))
+                .expect("响应为空");
+            assert_eq!(response.status, 400);
+        }
+        module.state.lock().unwrap().cfg.settings.real_ip_from = vec!["10.0.0.0/8".into()];
+        let trusted = module
+            .handle(&ban_request(
+                "POST",
+                json!({"key": "10.1.2.3", "seconds": 0}),
+                Some("198.51.100.1:1234"),
+            ))
+            .unwrap();
+        assert_eq!(trusted.status, 400);
+        let error: Value = serde_json::from_slice(&trusted.body).unwrap();
+        assert!(error["error"].as_str().unwrap().contains("可信代理"));
+
+        module
+            .state
+            .lock()
+            .unwrap()
+            .cfg
+            .settings
+            .real_ip_from
+            .clear();
+        let created = json_body(module.handle(&ban_request(
+            "POST",
+            json!({"key": "198.51.100.9", "seconds": 0, "reason": "自定义"}),
+            Some("198.51.100.1:1234"),
+        )));
+        assert_eq!(created, json!({"key": "198.51.100.9"}));
+        let permanent = json_body(module.handle(&ban_request(
+            "POST",
+            json!({"key": "198.51.100.10", "seconds": -1}),
+            Some("198.51.100.1:1234"),
+        )));
+        assert_eq!(permanent, json!({"key": "198.51.100.10"}));
+        let ipv6 = json_body(module.handle(&ban_request(
+            "POST",
+            json!({"key": "2001:db8:abcd:1234::1", "seconds": 60}),
+            Some("198.51.100.1:1234"),
+        )));
+        assert_eq!(ipv6, json!({"key": "2001:db8:abcd:1234::/64"}));
+
+        let listed = json_body(module.handle(&Request::new("GET", path)));
+        let listed = listed.as_array().unwrap();
+        let temporary = listed
+            .iter()
+            .find(|entry| entry["key"] == "198.51.100.9")
+            .unwrap();
+        assert_eq!(temporary["manual"], true);
+        assert_eq!(temporary["reason"], "手动封禁");
+        assert_eq!(temporary["source"], "manual");
+        assert!(temporary["permanent"].is_null());
+        let until = temporary["until"].as_str().unwrap();
+        assert!(until.contains('T') && until.ends_with('Z'));
+        let forever = listed
+            .iter()
+            .find(|entry| entry["key"] == "198.51.100.10")
+            .unwrap();
+        assert_eq!(forever["permanent"], true);
+        assert!(forever["until"].is_null());
+
+        let removed = json_body(module.handle(&ban_request(
+            "DELETE",
+            json!({"key": "2001:db8:abcd:1234::2"}),
+            None,
+        )));
+        assert_eq!(removed, json!({"ok": true}));
+        let listed = json_body(module.handle(&Request::new("GET", path)));
+        assert!(listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["key"] != "2001:db8:abcd:1234::/64"));
+    }
+
+    #[test]
+    fn bans_list_sorts_temporary_before_permanent() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.bans = vec![
+                json!({"key": "permanent", "permanent": true, "reason": "p", "manual": true, "source": "manual"}),
+                json!({"key": "later", "until": "2030-01-01T00:00:00Z", "reason": "l", "manual": true, "source": "manual"}),
+                json!({"key": "earlier", "until": "2029-01-01T00:00:00Z", "reason": "e", "manual": true, "source": "manual"}),
+            ];
+        }
+        let listed = json_body(module.handle(&Request::new("GET", "/api/webservice/bans")));
+        let keys: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["earlier", "later", "permanent"]);
+    }
+
+    #[test]
+    fn settings_reject_auto_ban_seconds_over_limit() {
+        let module = setup();
+        let mut settings =
+            json_body(module.handle(&Request::new("GET", "/api/webservice/settings")));
+        settings["autoBanSeconds"] = json!(30 * 24 * 3600 + 1);
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/settings",
+                settings.clone(),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        settings["autoBanSeconds"] = json!(30 * 24 * 3600);
+        let response = module
+            .handle(&request("PUT", "/api/webservice/settings", settings))
+            .unwrap();
+        assert_eq!(response.status, 200);
     }
 }

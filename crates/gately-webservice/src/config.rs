@@ -854,8 +854,8 @@ impl Settings {
         if !self.real_ip_from.is_empty() {
             gately_iplist::parse_prefixes(&self.real_ip_from).map_err(|error| error.0)?;
         }
-        if self.auto_ban_seconds < 0 {
-            return Err("自动封禁时长不能为负数".into());
+        if !(0..=30 * 24 * 3600).contains(&self.auto_ban_seconds) {
+            return Err("自动封禁时长需在 0 到 30 天之间".into());
         }
         if !self.auth_marker_key.trim().is_empty()
             && self.auth_marker_key.trim().chars().count() < 16

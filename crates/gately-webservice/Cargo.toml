@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 gately-core = { path = "../gately-core" }
+gately-banlist = { path = "../gately-banlist" }
 gately-config = { path = "../gately-config" }
 gately-hostname = { path = "../gately-hostname" }
 gately-http = { path = "../gately-http" }
