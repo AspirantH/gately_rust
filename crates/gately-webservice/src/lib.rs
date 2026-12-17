@@ -5131,7 +5131,7 @@ mod tests {
             state.cfg.listeners.push(Listener {
                 key: "l1".into(),
                 enable: true,
-                port: 80,
+                port: 0,
                 sites: vec![Site {
                     key: "s1".into(),
                     enable: true,
