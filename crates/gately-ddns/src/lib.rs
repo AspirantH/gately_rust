@@ -3778,7 +3778,21 @@ mod tests {
         let after = module
             .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
             .unwrap();
-        assert_eq!(body(&after), before_body);
+        let without_next_run = |value: &Value| {
+            let mut value = value.clone();
+            if let Some(tasks) = value.as_array_mut() {
+                for task in tasks {
+                    if let Some(state) = task.get_mut("state").and_then(Value::as_object_mut) {
+                        state.insert("nextRun".to_owned(), Value::String("<dynamic>".to_owned()));
+                    }
+                }
+            }
+            value
+        };
+        assert_eq!(
+            without_next_run(&body(&after)),
+            without_next_run(&before_body)
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("ddns.json")).unwrap(),
             before_file
