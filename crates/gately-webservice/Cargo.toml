@@ -9,6 +9,7 @@ gately-banlist = { path = "../gately-banlist" }
 gately-config = { path = "../gately-config" }
 gately-hostname = { path = "../gately-hostname" }
 gately-http = { path = "../gately-http" }
+gately-i18n = { path = "../gately-i18n" }
 gately-iplist = { path = "../gately-iplist" }
 gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }

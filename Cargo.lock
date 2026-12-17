@@ -944,6 +944,7 @@ dependencies = [
  "gately-core",
  "gately-hostname",
  "gately-http",
+ "gately-i18n",
  "gately-iplist",
  "gately-logbuf",
  "gately-module",

@@ -1655,11 +1655,18 @@ fn status_text(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         408 => "Request Timeout",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         _ => "Error",
     }
 }
@@ -1673,6 +1680,754 @@ fn error_detail(status: u16) -> &'static str {
         502..=504 => "上游服务暂时不可用，请稍后重试。",
         _ => "服务器处理请求时出错，请稍后重试。",
     }
+}
+
+const MAX_CUSTOM_PAGE: usize = 256 << 10;
+const PREVIEW_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; base-uri 'none'; form-action 'none'";
+const PREVIEW_REFERRER: &str = "no-referrer";
+const CUSTOM_PLACEHOLDERS: [&str; 7] = [
+    "{code}", "{status}", "{title}", "{detail}", "{host}", "{path}", "{time}",
+];
+const DROP_ELEMENTS: [(&str, &str); 12] = [
+    ("script", "脚本"),
+    ("noscript", "noscript 内容"),
+    ("iframe", "内嵌框架"),
+    ("frame", "内嵌框架"),
+    ("frameset", "内嵌框架"),
+    ("object", "插件对象"),
+    ("embed", "插件对象"),
+    ("applet", "插件对象"),
+    ("portal", "内嵌框架"),
+    ("base", "base 标签"),
+    ("math", "MathML 公式"),
+    ("template", "template 模板"),
+];
+const DANGEROUS_SCHEMES: [&str; 7] = [
+    "javascript:",
+    "vbscript:",
+    "livescript:",
+    "data:text/html",
+    "data:application/xhtml",
+    "data:text/xml",
+    "data:application/xml",
+];
+const CSS_DANGER: [&str; 5] = [
+    "expression(",
+    "behavior:",
+    "-moz-binding",
+    "javascript:",
+    "vbscript:",
+];
+const URL_ATTRS: [&str; 6] = [
+    "src",
+    "srcset",
+    "poster",
+    "background",
+    "data",
+    "xlink:href",
+];
+
+/// Go `webpage.CheckReport`：自定义页面检查报告，提示文字为中文原文，由接口边界翻译。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPageReport {
+    pub size: usize,
+    pub page_title: String,
+    pub removed: Vec<String>,
+    pub warnings: Vec<String>,
+    pub placeholders: Vec<String>,
+}
+
+#[derive(Default)]
+struct PageSanitizer {
+    removed: Vec<String>,
+    warnings: Vec<String>,
+    external: Vec<String>,
+    title: String,
+    viewport: bool,
+    elements: usize,
+    text_bytes: usize,
+}
+
+impl PageSanitizer {
+    fn remove(&mut self, what: &str) {
+        if !self.removed.iter().any(|item| item == what) {
+            self.removed.push(what.to_owned());
+        }
+    }
+
+    fn warn(&mut self, what: &str) {
+        if !self.warnings.iter().any(|item| item == what) {
+            self.warnings.push(what.to_owned());
+        }
+    }
+
+    fn add_external(&mut self, url: &str) {
+        if self.external.len() < 5 && !self.external.iter().any(|item| item == url) {
+            self.external.push(url.to_owned());
+        }
+    }
+}
+
+fn compact(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character <= ' ' || character == '\u{7f}' {
+            continue;
+        }
+        out.push(character.to_ascii_lowercase());
+    }
+    out
+}
+
+fn loads_resource(value: &str) -> bool {
+    let value = compact(value);
+    !value.is_empty() && !value.starts_with("data:") && !value.starts_with('#')
+}
+
+fn html_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+fn clip_shown(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+fn normalize_css(css: &str) -> String {
+    let chars: Vec<char> = css.chars().collect();
+    let mut out = String::with_capacity(css.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '/' && index + 1 < chars.len() && chars[index + 1] == '*' {
+            index += 2;
+            while index + 1 < chars.len() && !(chars[index] == '*' && chars[index + 1] == '/') {
+                index += 1;
+            }
+            index = if index + 1 < chars.len() {
+                index + 2
+            } else {
+                chars.len()
+            };
+        } else if chars[index] == '\\' {
+            index += 1;
+            let start = index;
+            let mut hex = String::new();
+            while index < chars.len() && index < start + 6 && chars[index].is_ascii_hexdigit() {
+                hex.push(chars[index]);
+                index += 1;
+            }
+            if !hex.is_empty() {
+                if index < chars.len()
+                    && matches!(chars[index], ' ' | '\t' | '\r' | '\n' | '\u{000c}')
+                {
+                    index += 1;
+                }
+                match u32::from_str_radix(&hex, 16) {
+                    Ok(value) if value == 0 || value > 0x10ffff => out.push('\u{fffd}'),
+                    Ok(value) => out.push(char::from_u32(value).unwrap_or('\u{fffd}')),
+                    Err(_) => out.push_str(&hex),
+                }
+            } else if index < chars.len() {
+                out.push(chars[index]);
+                index += 1;
+            }
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn scan_css(sanitizer: &mut PageSanitizer, css: &str) -> bool {
+    let compacted = compact(css);
+    let normalized = compact(&normalize_css(css));
+    if CSS_DANGER
+        .iter()
+        .any(|danger| compacted.contains(danger) || normalized.contains(danger))
+    {
+        return false;
+    }
+    for marker in ["url(", "@import"] {
+        let mut from = 0;
+        while let Some(offset) = compacted[from..].find(marker) {
+            let rest_start = from + offset + marker.len();
+            let rest = &compacted[rest_start..];
+            let trimmed = rest.trim_start_matches(['"', '\'']);
+            if marker == "@import" && trimmed.starts_with("url(") {
+                from = rest_start;
+                continue;
+            }
+            if loads_resource(trimmed) {
+                let end = trimmed.find(['"', '\'', ')']).unwrap_or(120).min(120);
+                sanitizer.add_external(&trimmed[..end]);
+            }
+            from = rest_start;
+        }
+    }
+    true
+}
+
+fn is_srcset_descriptor(value: &str) -> bool {
+    let Some(last) = value.chars().last() else {
+        return false;
+    };
+    if last != 'w' && last != 'x' {
+        return false;
+    }
+    let head = &value[..value.len() - last.len_utf8()];
+    !head.is_empty() && head.parse::<f64>().is_ok()
+}
+
+fn parse_tag_name(value: &str) -> String {
+    let mut name = String::new();
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':' | '{' | '}') {
+            name.push(character);
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+fn find_tag_end(source: &str, start: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, character) in source[start..].char_indices() {
+        if let Some(mark) = quote {
+            if character == mark {
+                quote = None;
+            }
+        } else if character == '"' || character == '\'' {
+            quote = Some(character);
+        } else if character == '>' {
+            return Some(start + offset + 1);
+        }
+    }
+    None
+}
+
+fn find_element_close(source: &str, from: usize, name: &str) -> Option<usize> {
+    let mut index = from;
+    let mut depth = 1usize;
+    while index < source.len() {
+        let offset = source[index..].find('<')?;
+        let open = index + offset;
+        let end = find_tag_end(source, open)?;
+        let tag = &source[open + 1..end - 1];
+        let closing = tag.trim_start().starts_with('/');
+        let raw = if closing { &tag[1..] } else { tag };
+        if parse_tag_name(raw).eq_ignore_ascii_case(name) {
+            if closing {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(end);
+                }
+            } else if !tag.trim_end().ends_with('/') {
+                depth += 1;
+            }
+        }
+        index = end;
+    }
+    None
+}
+
+fn parse_attrs(source: &str) -> Vec<(String, String)> {
+    let bytes = source.as_bytes();
+    let mut attrs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] == b'>' {
+            break;
+        }
+        let start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b'>' | b'/')
+        {
+            index += 1;
+        }
+        if start == index {
+            index += 1;
+            continue;
+        }
+        let key = source[start..index].to_ascii_lowercase();
+        let mut value = String::new();
+        let mut cursor = index;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'=' {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+                let quote = bytes[cursor];
+                cursor += 1;
+                let value_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != quote {
+                    cursor += 1;
+                }
+                value = html_unescape(&source[value_start..cursor.min(bytes.len())]);
+                if cursor < bytes.len() {
+                    cursor += 1;
+                }
+            } else {
+                let value_start = cursor;
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && bytes[cursor] != b'>'
+                {
+                    cursor += 1;
+                }
+                value = html_unescape(&source[value_start..cursor]);
+            }
+            index = cursor;
+        }
+        attrs.push((key, value));
+    }
+    attrs
+}
+
+fn rebuild_tag(name: &str, attrs: Vec<(String, String)>, self_close: bool) -> String {
+    let mut out = format!("<{name}");
+    for (key, value) in attrs {
+        out.push(' ');
+        out.push_str(&key);
+        out.push_str("=\"");
+        out.push_str(&html_escape(&value));
+        out.push('"');
+    }
+    if self_close {
+        out.push_str(" /");
+    }
+    out.push('>');
+    out
+}
+
+fn strip_visitor_placeholders(value: &str) -> String {
+    value.replace("{host}", "").replace("{path}", "")
+}
+
+fn clean_attrs(
+    sanitizer: &mut PageSanitizer,
+    attrs: Vec<(String, String)>,
+    tag_name: &str,
+) -> Vec<(String, String)> {
+    let mut kept = Vec::new();
+    for (key, value) in attrs {
+        if key.contains(['{', '}']) {
+            sanitizer.remove("写在标签或属性名位置的占位符");
+            continue;
+        }
+        if key.starts_with("on") {
+            sanitizer.remove("事件处理属性（onclick 等）");
+            continue;
+        }
+        if matches!(key.as_str(), "srcdoc" | "formaction" | "action") {
+            sanitizer.remove("可执行或提交数据的属性");
+            continue;
+        }
+        let value = if key == "style" {
+            if !scan_css(sanitizer, &value) {
+                sanitizer.remove("含有危险写法的样式");
+                continue;
+            }
+            let stripped = strip_visitor_placeholders(&value);
+            if stripped != value {
+                sanitizer.remove("样式中的 {host}、{path} 占位符");
+            }
+            stripped
+        } else {
+            value
+        };
+        let compacted = compact(&value);
+        if DANGEROUS_SCHEMES
+            .iter()
+            .any(|scheme| compacted.contains(scheme))
+        {
+            sanitizer.remove("javascript: 等脚本链接");
+            continue;
+        }
+        if key == "srcset" {
+            for field in value.split_whitespace() {
+                let field = field.trim_end_matches(',');
+                if !is_srcset_descriptor(field) && loads_resource(field) {
+                    sanitizer.add_external(field);
+                }
+            }
+        } else if (URL_ATTRS.contains(&key.as_str())
+            || (key == "href" && !matches!(tag_name, "a" | "area")))
+            && loads_resource(&value)
+        {
+            sanitizer.add_external(value.trim());
+        }
+        kept.push((key, value));
+    }
+    kept
+}
+
+fn drop_label(name: &str) -> Option<&'static str> {
+    DROP_ELEMENTS
+        .iter()
+        .find(|(element, _)| *element == name)
+        .map(|(_, label)| *label)
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> &'a str {
+    attrs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("")
+}
+
+/// Go `webpage.SanitizeCustom` 的 std-only 等价实现：返回清理后的完整页面与检查报告。
+pub fn sanitize_custom_page(source: &[u8]) -> Result<(String, CustomPageReport), String> {
+    let source = source.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(source);
+    if source.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err("页面内容为空".to_owned());
+    }
+    if source.len() > MAX_CUSTOM_PAGE {
+        return Err(format!("页面不能超过 {} KB", MAX_CUSTOM_PAGE >> 10));
+    }
+    if source.contains(&0) {
+        return Err("页面含有空字符，可能不是文本文件".to_owned());
+    }
+    let page = std::str::from_utf8(source)
+        .map_err(|_| "页面不是 UTF-8 编码，请转换为 UTF-8 后重试".to_owned())?;
+    let mut sanitizer = PageSanitizer::default();
+    let mut out = String::with_capacity(page.len() + 64);
+    let mut has_doctype = false;
+    let mut index = 0;
+    while index < page.len() {
+        if page[index..].starts_with("<!--") {
+            index = page[index + 4..]
+                .find("-->")
+                .map(|offset| index + 4 + offset + 3)
+                .unwrap_or(page.len());
+            continue;
+        }
+        if page.as_bytes()[index] == b'<' {
+            let end = find_tag_end(page, index).unwrap_or(page.len());
+            let tag = &page[index..end];
+            let lower = tag.to_ascii_lowercase();
+            if lower.starts_with("<!doctype") {
+                has_doctype = true;
+                out.push_str(tag);
+                index = end;
+                continue;
+            }
+            if lower.starts_with("<!") {
+                out.push_str(tag);
+                index = end;
+                continue;
+            }
+            if let Some(stripped) = lower.strip_prefix("</") {
+                let name = parse_tag_name(stripped);
+                if name == "form" {
+                    sanitizer.remove("表单");
+                } else {
+                    out.push_str(tag);
+                }
+                index = end;
+                continue;
+            }
+            let name = parse_tag_name(lower.strip_prefix('<').unwrap_or(&lower));
+            if name.is_empty() {
+                out.push('<');
+                index += 1;
+                continue;
+            }
+            if name.contains(['{', '}']) {
+                sanitizer.remove("写在标签或属性名位置的占位符");
+                index = find_element_close(page, end, &name).unwrap_or(end);
+                continue;
+            }
+            if let Some(label) = drop_label(&name) {
+                sanitizer.remove(label);
+                index = find_element_close(page, end, &name).unwrap_or(end);
+                continue;
+            }
+            let self_close = tag.trim_end().ends_with("/>");
+            let attrs_start = index + 1 + name.len();
+            let attrs = parse_attrs(&page[attrs_start..end.saturating_sub(1)]);
+            match name.as_str() {
+                "meta" => {
+                    let mut remove = false;
+                    for (key, value) in &attrs {
+                        if key == "http-equiv" && !value.trim().is_empty() {
+                            sanitizer.remove("meta http-equiv（自动跳转等）");
+                            remove = true;
+                        }
+                        if key == "charset"
+                            && !value.trim().is_empty()
+                            && !matches!(
+                                value.trim().to_ascii_lowercase().as_str(),
+                                "utf-8" | "utf8"
+                            )
+                        {
+                            sanitizer.warn("页面声明的编码不是 UTF-8，已按 UTF-8 输出");
+                            remove = true;
+                        }
+                        if key == "name" && value.eq_ignore_ascii_case("viewport") {
+                            sanitizer.viewport = true;
+                        }
+                    }
+                    if remove {
+                        index = end;
+                        continue;
+                    }
+                }
+                "link" => {
+                    let rel = attr_value(&attrs, "rel").to_ascii_lowercase();
+                    let href = attr_value(&attrs, "href");
+                    if !(rel.contains("icon") && compact(href).starts_with("data:image/")) {
+                        if rel.contains("stylesheet") {
+                            if !href.is_empty() {
+                                sanitizer.add_external(href);
+                            }
+                            sanitizer.warn("外部样式表不会加载，请把样式写进 <style> 标签");
+                        } else {
+                            sanitizer.remove("link 标签（预加载、外部资源引用等）");
+                        }
+                        index = end;
+                        continue;
+                    }
+                }
+                "form" => {
+                    sanitizer.remove("表单");
+                    index = end;
+                    continue;
+                }
+                "style" => {
+                    let close_start = page[end..]
+                        .to_ascii_lowercase()
+                        .find("</style")
+                        .map(|offset| end + offset)
+                        .unwrap_or(page.len());
+                    let close_end = find_element_close(page, end, "style").unwrap_or(page.len());
+                    let css = &page[end..close_start];
+                    if !scan_css(&mut sanitizer, css) {
+                        sanitizer.remove("含有危险写法的样式");
+                        index = close_end;
+                        continue;
+                    }
+                    let css = strip_visitor_placeholders(css);
+                    if !matches!(name.as_str(), "html" | "head" | "body") {
+                        sanitizer.elements += 1;
+                    }
+                    let attrs = clean_attrs(&mut sanitizer, attrs, &name);
+                    out.push_str(&rebuild_tag(&name, attrs, self_close));
+                    out.push_str(&css);
+                    out.push_str("</style>");
+                    index = close_end;
+                    continue;
+                }
+                "title" => {
+                    let close_start = page[end..]
+                        .to_ascii_lowercase()
+                        .find("</title")
+                        .map(|offset| end + offset)
+                        .unwrap_or(page.len());
+                    if sanitizer.title.is_empty() {
+                        sanitizer.title = clip_shown(page[end..close_start].trim(), 200);
+                    }
+                }
+                _ => {}
+            }
+            let attrs = clean_attrs(&mut sanitizer, attrs, &name);
+            if !matches!(name.as_str(), "html" | "head" | "body") {
+                sanitizer.elements += 1;
+            }
+            out.push_str(&rebuild_tag(&name, attrs, self_close));
+            index = end;
+            continue;
+        }
+        let character = page[index..].chars().next().expect("非空页面");
+        if !character.is_whitespace() {
+            sanitizer.text_bytes += character.len_utf8();
+        }
+        out.push(character);
+        index += character.len_utf8();
+    }
+    if sanitizer.elements == 0 {
+        return Err("内容不是 HTML 页面".to_owned());
+    }
+    if sanitizer.elements + sanitizer.text_bytes == 0 {
+        return Err("页面没有可显示的内容".to_owned());
+    }
+    let normalized = if out.to_ascii_lowercase().contains("<html") {
+        if has_doctype {
+            out
+        } else {
+            format!("<!DOCTYPE html>{out}")
+        }
+    } else {
+        format!("<!DOCTYPE html><html><head></head><body>{out}</body></html>")
+    };
+    if !normalized.to_ascii_lowercase().contains("<head") {
+        let lower = normalized.to_ascii_lowercase();
+        let html_end = lower
+            .find("<html")
+            .and_then(|start| lower[start..].find('>').map(|offset| start + offset + 1));
+        if let Some(position) = html_end {
+            let mut wrapped = normalized;
+            wrapped.insert_str(position, "<head></head>");
+            return finalize_custom_page(wrapped, sanitizer);
+        }
+    }
+    finalize_custom_page(normalized, sanitizer)
+}
+
+fn finalize_custom_page(
+    page: String,
+    mut sanitizer: PageSanitizer,
+) -> Result<(String, CustomPageReport), String> {
+    if !sanitizer.viewport {
+        sanitizer.warn("页面没有设置 viewport，在手机上可能显示得很小");
+    }
+    if !sanitizer.external.is_empty() {
+        sanitizer.warn(&format!(
+            "页面引用的图片、字体、样式表等资源不会加载，请改为 data: 内嵌: {}",
+            sanitizer.external.join(", ")
+        ));
+    }
+    let placeholders = CUSTOM_PLACEHOLDERS
+        .iter()
+        .filter(|placeholder| page.contains(**placeholder))
+        .map(|placeholder| (*placeholder).to_owned())
+        .collect::<Vec<_>>();
+    if placeholders.is_empty() {
+        sanitizer.warn("页面没有使用占位符，所有状态码都会显示相同的内容");
+    }
+    let report = CustomPageReport {
+        size: page.len(),
+        page_title: clip_shown(&sanitizer.title, 200),
+        removed: sanitizer.removed,
+        warnings: sanitizer.warnings,
+        placeholders,
+    };
+    Ok((page, report))
+}
+
+fn html_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+        })
+}
+
+/// Go `readErrorPageFile` 的离线等价实现：只接受绝对 HTML 文件并检查其实际路径。
+pub fn read_custom_page_file(path: &str) -> Result<(String, CustomPageReport), String> {
+    if path.is_empty() {
+        return Err("请填写页面文件路径".to_owned());
+    }
+    let source = std::path::Path::new(path);
+    if !source.is_absolute() {
+        return Err("页面文件路径需为绝对路径".to_owned());
+    }
+    if !html_ext(source) {
+        return Err("页面文件的扩展名需为 .html 或 .htm".to_owned());
+    }
+    let real = std::fs::canonicalize(source).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("页面文件 {path} 不存在")
+        } else {
+            format!("无法访问页面文件: {error}")
+        }
+    })?;
+    if !html_ext(&real) {
+        return Err("页面文件是指向非 HTML 文件的符号链接".to_owned());
+    }
+    let before =
+        std::fs::symlink_metadata(&real).map_err(|error| format!("无法读取页面文件: {error}"))?;
+    if !before.file_type().is_file() {
+        return Err("页面文件不是普通文件".to_owned());
+    }
+    let data = std::fs::read(&real).map_err(|error| format!("无法读取页面文件: {error}"))?;
+    let after = std::fs::metadata(&real).map_err(|error| format!("无法读取页面文件: {error}"))?;
+    if !after.is_file() || after.len() != before.len() {
+        return Err("页面文件在读取时发生了变化，请重试".to_owned());
+    }
+    sanitize_custom_page(&data)
+}
+
+fn sample_problem(code: u16, lang: gately_i18n::Lang) -> (String, String) {
+    let (title, detail) = if code == 502 {
+        (
+            "无法连接到后端服务",
+            "站点的后端服务没有响应，可能未启动或网络不可达。请稍后重试。",
+        )
+    } else {
+        match code {
+            400 => ("请求无效", "服务器无法处理这个请求，请检查地址是否正确。"),
+            401 => ("需要登录", "访问这个页面需要先登录。"),
+            403 => ("禁止访问", "你没有访问这个页面的权限。"),
+            404 => (
+                "页面不存在",
+                "你访问的页面不存在，可能已被移动或删除，请检查地址是否正确。",
+            ),
+            405 => ("不支持的请求方式", "这个页面不支持当前的请求方式。"),
+            408 => ("请求超时", "请求没有在规定时间内完成，请重试。"),
+            429 => ("请求过于频繁", "请求次数太多，请稍后再试。"),
+            500 => ("服务器内部错误", "站点的后端服务出现了错误，请稍后重试。"),
+            501 => ("功能未实现", "站点暂不支持这个请求。"),
+            503 => ("服务暂时不可用", "站点正在维护或负载过高，请稍后重试。"),
+            504 => ("网关超时", "站点的后端服务响应超时，请稍后重试。"),
+            505..=599 => ("服务器错误", "站点的后端服务出现了错误，请稍后重试。"),
+            _ => ("请求未能完成", "请求没有成功，请检查访问地址后重试。"),
+        }
+    };
+    (gately_i18n::tr(lang, title), gately_i18n::tr(lang, detail))
+}
+
+fn insert_preview_meta(page: &str) -> String {
+    let lower = page.to_ascii_lowercase();
+    let Some(head) = lower.find("<head") else {
+        return page.to_owned();
+    };
+    let Some(offset) = page[head..].find('>') else {
+        return page.to_owned();
+    };
+    let insert = head + offset + 1;
+    format!(
+        "{}<meta http-equiv=\"Content-Security-Policy\" content=\"{}\"><meta name=\"referrer\" content=\"{}\">{}",
+        &page[..insert],
+        PREVIEW_CSP,
+        PREVIEW_REFERRER,
+        &page[insert..]
+    )
+}
+
+/// Go `RenderCustom` + `ForPreview`：把示例错误填入页面并插入预览安全 meta。
+pub fn render_error_preview(page: &str, code: u16, accept_language: &str) -> String {
+    let lang = gately_i18n::request_lang(accept_language);
+    let (title, detail) = sample_problem(code, lang);
+    let replacements = [
+        ("{code}", code.to_string()),
+        ("{status}", status_text(code).to_owned()),
+        ("{title}", html_escape(&title)),
+        ("{detail}", html_escape(&detail)),
+        ("{host}", html_escape("www.example.com")),
+        ("{path}", html_escape("/missing/page")),
+        ("{time}", format!("{} UTC", utc_stamp())),
+    ];
+    let mut rendered = page.to_owned();
+    for (key, value) in replacements {
+        rendered = rendered.replace(key, &value);
+    }
+    insert_preview_meta(&rendered)
 }
 
 /// 渲染错误页：自定义页面按 Go `RenderCustom` 的占位符替换，否则输出默认 HTML。

@@ -1155,7 +1155,7 @@ impl Module {
                 view["settings"] = serde_json::to_value(&submitted).unwrap_or(Value::Null);
                 json_response(view)
             }
-            _ => placeholder("topology/replay"),
+            _ => json_error(400, "参数无效"),
         }
     }
 
@@ -1630,6 +1630,56 @@ impl Module {
         json_response(json!({"changed": changed, "unchanged": unchanged, "moved": []}))
     }
 
+    fn handle_errorpages_check(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Body {
+            source: String,
+            html: String,
+            file: String,
+            code: i64,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let source = if body.source.is_empty() {
+            "html"
+        } else {
+            body.source.as_str()
+        };
+        let (page, report) = match source {
+            "html" => match runtime::sanitize_custom_page(body.html.as_bytes()) {
+                Ok(value) => value,
+                Err(error) => return json_error(400, error),
+            },
+            "file" => match runtime::read_custom_page_file(&body.file) {
+                Ok(value) => value,
+                Err(error) => return json_error(400, error),
+            },
+            other => return json_error(400, format!("不支持的页面来源 {other:?}")),
+        };
+        let code = if (400..=599).contains(&body.code) {
+            body.code as u16
+        } else {
+            502
+        };
+        let accept_language = request.header("accept-language").unwrap_or("").to_owned();
+        let preview = runtime::render_error_preview(&page, code, &accept_language);
+        let lang = gately_i18n::request_lang(&accept_language);
+        let mut report = report;
+        for item in &mut report.removed {
+            *item = gately_i18n::tr(lang, item);
+        }
+        for item in &mut report.warnings {
+            *item = gately_i18n::tr(lang, item);
+        }
+        json_response(json!({
+            "report": serde_json::to_value(report).unwrap_or(Value::Null),
+            "preview": preview,
+        }))
+    }
+
     fn handle_logs(&self, request: &Request, action: &str) -> Response {
         let state = Self::lock(&self.state);
         let Some(logs) = &state.logs else {
@@ -1668,7 +1718,7 @@ impl Module {
                 };
                 Response::text(200, body)
             }
-            _ => placeholder("logs"),
+            _ => json_error(400, "参数无效"),
         }
     }
 
@@ -2851,7 +2901,7 @@ impl ModuleTrait for Module {
             ("POST", ["panels", "preview"]) => Some(placeholder("panels/preview")),
             ("POST", ["panels", "favicon"]) => Some(placeholder("panels/favicon")),
             ("POST", ["panels", "sunpanel"]) => Some(placeholder("panels/sunpanel")),
-            ("POST", ["errorpages", "check"]) => Some(placeholder("errorpages/check")),
+            ("POST", ["errorpages", "check"]) => Some(self.handle_errorpages_check(request)),
             ("GET", ["errorpages", "styles"]) => Some(json_response(json!([
                 {"style": "", "page": "<html><body>502</body></html>"}
             ]))),
@@ -4190,5 +4240,147 @@ mod tests {
             .handle(&request("PUT", "/api/webservice/settings", settings))
             .unwrap();
         assert_eq!(response.status, 200);
+    }
+
+    fn errorpages_request(method: &str, path: &str, body: Value) -> Request {
+        let mut request = request(method, path, body);
+        request
+            .headers
+            .push(("accept-language".to_owned(), "zh-CN".to_owned()));
+        request
+    }
+
+    #[test]
+    fn errorpages_check_inline_report_and_preview() {
+        let module = setup();
+        let response = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages/check",
+                json!({
+                    "source": "html",
+                    "html": "<h1>{code} {host} {path}</h1><img src=\"https://cdn.example.com/x.png\">",
+                    "code": 404,
+                }),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let preview = value["preview"].as_str().unwrap();
+        assert!(preview.contains("404 www.example.com"));
+        assert!(preview.contains("/missing/page"));
+        assert!(preview.contains("http-equiv=\"Content-Security-Policy\""));
+        assert!(preview.contains("name=\"referrer\""));
+        let warnings = value["report"]["warnings"].as_array().unwrap();
+        assert!(!warnings.is_empty());
+        assert!(warnings
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("cdn.example.com")));
+        let placeholders = value["report"]["placeholders"].as_array().unwrap();
+        assert!(placeholders.iter().any(|item| item == "{code}"));
+        assert!(placeholders.iter().any(|item| item == "{host}"));
+        assert!(placeholders.iter().any(|item| item == "{path}"));
+        assert!(Module::lock(&module.state).cfg.error_pages.is_empty());
+    }
+
+    #[test]
+    fn errorpages_check_file_source_and_missing_file() {
+        let module = setup();
+        let dir = std::env::temp_dir().join(format!(
+            "gately-errorpages-check-{}-{}",
+            std::process::id(),
+            runtime::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page.html");
+        std::fs::write(&path, "<h1>from-file {code}</h1>").unwrap();
+        let file = path.to_string_lossy().into_owned();
+        let response = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages/check",
+                json!({"source": "file", "file": file, "code": 200}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(value["preview"].as_str().unwrap().contains("from-file 502"));
+        let missing = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages/check",
+                json!({"source": "file", "file": format!("{}.missing.html", path.to_string_lossy())}),
+            ))
+            .unwrap();
+        assert_eq!(missing.status, 400);
+        let relative = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages/check",
+                json!({"source": "file", "file": "page.html"}),
+            ))
+            .unwrap();
+        assert_eq!(relative.status, 400);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn errorpages_check_sanitizes_unsafe_content() {
+        let module = setup();
+        let response = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages/check",
+                json!({
+                    "source": "html",
+                    "html": "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0\"><title>  Bad  </title></head><body><script>alert(1)</script><a href=\"javascript:alert(1)\" onclick=\"x()\">x</a><form><input type=text></form><style>a{expression(alert(1))}</style><div>ok {title} {detail}</div></body></html>",
+                    "code": 502,
+                }),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let removed = value["report"]["removed"].as_array().unwrap();
+        let removed = removed
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect::<Vec<_>>();
+        for expected in [
+            "脚本",
+            "meta http-equiv（自动跳转等）",
+            "javascript: 等脚本链接",
+            "事件处理属性（onclick 等）",
+            "表单",
+            "含有危险写法的样式",
+        ] {
+            assert!(removed.contains(&expected), "缺少清理项 {expected}");
+        }
+        assert_eq!(value["report"]["pageTitle"], "Bad");
+        let preview = value["preview"].as_str().unwrap();
+        assert!(!preview.contains("<script"));
+        assert!(!preview.contains("javascript:"));
+        assert!(!preview.contains("onclick"));
+        assert!(!preview.contains("http-equiv=\"refresh\""));
+        assert!(preview.contains("无法连接到后端服务"));
+    }
+
+    #[test]
+    fn errorpages_check_rejects_invalid_pages() {
+        let module = setup();
+        for body in [
+            json!({"source": "html", "html": ""}),
+            json!({"source": "html", "html": "plain text"}),
+            json!({"source": "unknown", "html": "<h1>x</h1>"}),
+        ] {
+            let response = module
+                .handle(&errorpages_request(
+                    "POST",
+                    "/api/webservice/errorpages/check",
+                    body.clone(),
+                ))
+                .unwrap();
+            assert_eq!(response.status, 400, "意外接受 {body:?}");
+        }
     }
 }
