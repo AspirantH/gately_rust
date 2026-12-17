@@ -1482,7 +1482,7 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     headers.push((name.to_owned(), value));
 }
 
-fn utc_stamp() -> String {
+pub(crate) fn utc_stamp() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
@@ -1512,7 +1512,7 @@ fn utc_stamp() -> String {
     )
 }
 
-fn html_escape(value: &str) -> String {
+pub(crate) fn html_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -2363,7 +2363,7 @@ pub fn read_custom_page_file(path: &str) -> Result<(String, CustomPageReport), S
     sanitize_custom_page(&data)
 }
 
-fn sample_problem(code: u16, lang: gately_i18n::Lang) -> (String, String) {
+pub(crate) fn sample_problem(code: u16, lang: gately_i18n::Lang) -> (String, String) {
     let (title, detail) = if code == 502 {
         (
             "无法连接到后端服务",
@@ -2392,7 +2392,7 @@ fn sample_problem(code: u16, lang: gately_i18n::Lang) -> (String, String) {
     (gately_i18n::tr(lang, title), gately_i18n::tr(lang, detail))
 }
 
-fn insert_preview_meta(page: &str) -> String {
+pub(crate) fn insert_preview_meta(page: &str) -> String {
     let lower = page.to_ascii_lowercase();
     let Some(head) = lower.find("<head") else {
         return page.to_owned();

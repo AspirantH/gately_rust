@@ -10,6 +10,7 @@
 mod adminaddr;
 mod config;
 mod data_plane;
+mod error_styles;
 mod hop;
 mod lucky;
 mod panel_sunpanel;
@@ -3011,9 +3012,7 @@ impl ModuleTrait for Module {
                 Some(panel_sunpanel::handle_panel_sunpanel(request))
             }
             ("POST", ["errorpages", "check"]) => Some(self.handle_errorpages_check(request)),
-            ("GET", ["errorpages", "styles"]) => Some(json_response(json!([
-                {"style": "", "page": "<html><body>502</body></html>"}
-            ]))),
+            ("GET", ["errorpages", "styles"]) => Some(error_styles::handle_error_styles(request)),
             ("GET", ["errorpages", key, "preview"]) => {
                 Some(self.handle_errorpages_preview(request, key))
             }
