@@ -10,8 +10,9 @@ use crate::config::{Listener, Location, Settings, Site};
 use crate::hop::{strip_admin_cookies, AdminDest, HopContext};
 use crate::proxy::{plan_proxy, ProxyInput, ProxyPlan};
 use crate::runtime::{
-    apply_header_lines, apply_response_policy, match_location, match_user_route, now_ns, pool_key,
-    resolve_client, select_site, ClientInfo, TrafficStats, UpstreamPool,
+    apply_header_lines, apply_response_policy, ip_limit_key, match_location, match_user_route,
+    now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, TrafficStats,
+    UpstreamPool,
 };
 use crate::AdminListenGuard;
 use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
@@ -21,7 +22,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 一个请求最多尝试的后端数（含第一次），与 Go `maxProxyAttempts` 一致。
 pub const MAX_PROXY_ATTEMPTS: usize = 3;
@@ -570,6 +571,7 @@ struct ProxySnapshot {
     settings: Settings,
     pools: HashMap<String, Arc<UpstreamPool>>,
     traffic: HashMap<String, Arc<TrafficStats>>,
+    site_traffic: HashMap<String, Arc<TrafficStats>>,
 }
 
 /// `gately_http::Handler` 的代理实现。
@@ -602,6 +604,7 @@ impl ProxyHandler {
             settings: state.cfg.settings.clone(),
             pools: state.pools.clone(),
             traffic: state.traffic.clone(),
+            site_traffic: state.site_traffic.clone(),
         })
     }
 
@@ -641,6 +644,7 @@ impl HttpHandler for ProxyHandler {
         let Some(snapshot) = self.snapshot() else {
             return Response::not_found();
         };
+        let started = Instant::now();
         let host = request.header("host").unwrap_or("");
         let Some(site) = select_site(&snapshot.listener, host) else {
             return Response::not_found();
@@ -657,6 +661,8 @@ impl HttpHandler for ProxyHandler {
             return Response::not_found();
         };
         let traffic = snapshot.traffic.get(&key).cloned();
+        let site_key = format!("{}/{}", self.listener_key, site.key);
+        let site_stats = snapshot.site_traffic.get(&site_key).cloned();
 
         let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -745,6 +751,21 @@ impl HttpHandler for ProxyHandler {
         if !site.disable_keep_alives {
             set_header(&mut response.headers, "connection", "keep-alive".into());
         }
+        if let Some(site_stats) = site_stats {
+            let latency_ms = if response.status == 101 {
+                None
+            } else {
+                Some(started.elapsed().as_secs_f64() * 1000.0)
+            };
+            site_stats.record_request(
+                &ip_limit_key(&visitor_addr),
+                response.status,
+                incoming,
+                outgoing,
+                latency_ms,
+                now_minute(),
+            );
+        }
         if let Some(traffic) = traffic {
             traffic.begin();
             traffic.record_bytes(incoming, outgoing);
@@ -761,6 +782,7 @@ impl HttpHandler for ProxyHandler {
             return None;
         }
         let snapshot = self.snapshot()?;
+        let started = Instant::now();
         let host = request.header("host").unwrap_or("");
         let site = select_site(&snapshot.listener, host)?;
         let user_route = match_user_route(site, &request.headers);
@@ -773,6 +795,8 @@ impl HttpHandler for ProxyHandler {
         );
         let pool = snapshot.pools.get(&key).cloned()?;
         let traffic = snapshot.traffic.get(&key).cloned();
+        let site_key = format!("{}/{}", self.listener_key, site.key);
+        let site_stats = snapshot.site_traffic.get(&site_key).cloned();
         let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("");
@@ -824,11 +848,22 @@ impl HttpHandler for ProxyHandler {
             Err(error) => {
                 let response =
                     proxy_error_response(error, site, request, host, &client.addr.to_string());
+                let outgoing = response.body.len() as u64;
+                if let Some(site_stats) = &site_stats {
+                    site_stats.record_request(
+                        &ip_limit_key(&visitor_addr),
+                        response.status,
+                        incoming,
+                        outgoing,
+                        Some(started.elapsed().as_secs_f64() * 1000.0),
+                        now_minute(),
+                    );
+                }
                 let encoded = gately_http::encode_response(&response, &request.method);
                 return Some(stream.write_all(&encoded));
             }
         };
-        let result = (|| -> io::Result<u64> {
+        let result = (|| -> io::Result<(u64, u16, Option<f64>)> {
             let (raw, head_end) = read_response_head(&mut attempt.stream)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let head = gately_http::parse_response_head(&raw[..head_end + 4])?;
@@ -879,14 +914,16 @@ impl HttpHandler for ProxyHandler {
                     headers,
                     body,
                 };
+                let latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                 let encoded = gately_http::encode_response(&response, &request.method);
                 stream.write_all(&encoded)?;
-                return Ok(response.body.len() as u64);
+                return Ok((response.body.len() as u64, head.status, latency_ms));
             }
             let mut writer = CountingWriter {
                 stream: stream.try_clone()?,
                 bytes: 0,
             };
+            let latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             write_stream_head(&mut writer, head.status, &headers)?;
             attempt.stream.set_read_timeout(None)?;
             if chunked {
@@ -898,11 +935,21 @@ impl HttpHandler for ProxyHandler {
             }
             writer.flush()?;
             let _ = attempt.stream.shutdown(Shutdown::Write);
-            Ok(writer.bytes)
+            Ok((writer.bytes, head.status, latency_ms))
         })();
         match result {
-            Ok(outgoing) => {
+            Ok((outgoing, status, latency_ms)) => {
                 pool.record_bytes(attempt.index, incoming as i64 + outgoing as i64);
+                if let Some(site_stats) = &site_stats {
+                    site_stats.record_request(
+                        &ip_limit_key(&visitor_addr),
+                        status,
+                        incoming,
+                        outgoing,
+                        latency_ms,
+                        now_minute(),
+                    );
+                }
                 if let Some(traffic) = traffic {
                     traffic.begin();
                     traffic.record_bytes(incoming, outgoing);
@@ -911,6 +958,16 @@ impl HttpHandler for ProxyHandler {
             }
             Err(error) => {
                 pool.record_bytes(attempt.index, incoming as i64);
+                if let Some(site_stats) = &site_stats {
+                    site_stats.record_request(
+                        &ip_limit_key(&visitor_addr),
+                        502,
+                        incoming,
+                        0,
+                        None,
+                        now_minute(),
+                    );
+                }
                 return Some(Err(error));
             }
         }

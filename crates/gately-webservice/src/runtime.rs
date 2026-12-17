@@ -5,10 +5,10 @@ use crate::config::{Listener, Location, PathRule, Settings, Site};
 use gately_iplist::{self as iplist, KnockGate, Prefix, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ns() -> i64 {
@@ -563,6 +563,230 @@ pub fn access_decision(
 
 /// 按拦截原因分别计数的站点流量统计。
 const BLOCK_NAMES: [&str; 5] = ["ban", "ip", "country", "rateLimit", "waf"];
+/// 与 Go `metricMinutes` 一致：只保留最近 24 小时的分钟桶。
+const METRIC_MINUTES: i64 = 1440;
+/// 与 Go `topKeysCap` 一致：限制 Top 排行保存的不同来源数量。
+const TOP_KEYS_CAP: usize = 5000;
+/// 与 Go `latBounds` 一致的首字节延迟分桶上界（毫秒）。
+const LAT_BOUNDS: [f64; 50] = [
+    1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0,
+    60.0, 75.0, 90.0, 100.0, 120.0, 150.0, 175.0, 200.0, 250.0, 300.0, 350.0, 400.0, 450.0, 500.0,
+    600.0, 750.0, 900.0, 1000.0, 1250.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0, 4000.0, 5000.0,
+    6000.0, 7500.0, 10000.0, 15000.0, 20000.0, 30000.0, 60000.0,
+];
+const LAT_BUCKETS: usize = LAT_BOUNDS.len() + 1;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MinuteBucket {
+    requests: u64,
+    bytes: u64,
+    s4xx: u64,
+    s5xx: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LatencyHistogram {
+    counts: [u64; LAT_BUCKETS],
+    sums: [f64; LAT_BUCKETS],
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            counts: [0; LAT_BUCKETS],
+            sums: [0.0; LAT_BUCKETS],
+        }
+    }
+}
+
+impl LatencyHistogram {
+    fn add(&mut self, ms: f64) {
+        let index = LAT_BOUNDS
+            .iter()
+            .position(|bound| *bound >= ms)
+            .unwrap_or(LAT_BOUNDS.len());
+        self.counts[index] += 1;
+        self.sums[index] += ms;
+    }
+
+    fn quantile(&self, q: f64) -> f64 {
+        let total: u64 = self.counts.iter().sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let q = q.clamp(0.0, 1.0);
+        let rank = q * total as f64;
+        let mut seen = 0.0;
+        let mut last = 0;
+        for (index, count) in self.counts.iter().enumerate() {
+            if *count == 0 {
+                continue;
+            }
+            last = index;
+            seen += *count as f64;
+            if seen >= rank {
+                return self.sums[index] / *count as f64;
+            }
+        }
+        self.sums[last] / self.counts[last] as f64
+    }
+}
+
+#[derive(Debug, Default)]
+struct SiteMetrics {
+    status: [u64; 6],
+    ips: HashMap<String, u64>,
+    minutes: HashMap<i64, MinuteBucket>,
+    current_minute: Option<i64>,
+    current_latency: LatencyHistogram,
+    latency_ring: HashMap<i64, (f64, f64)>,
+}
+
+impl SiteMetrics {
+    fn flush_latency(&mut self) {
+        let Some(minute) = self.current_minute else {
+            return;
+        };
+        if self.current_latency.counts.iter().sum::<u64>() > 0 {
+            self.latency_ring.insert(
+                minute,
+                (
+                    self.current_latency.quantile(0.5),
+                    self.current_latency.quantile(0.95),
+                ),
+            );
+        }
+        self.current_latency = LatencyHistogram::default();
+    }
+
+    fn record(&mut self, ip: &str, status: u16, bytes: u64, latency_ms: Option<f64>, minute: i64) {
+        let bucket = self.minutes.entry(minute).or_default();
+        bucket.requests += 1;
+        bucket.bytes += bytes;
+        let class = (status / 100) as usize;
+        if class == 4 {
+            bucket.s4xx += 1;
+        } else if class == 5 {
+            bucket.s5xx += 1;
+        }
+        if (1..=5).contains(&class) {
+            self.status[class] += 1;
+        }
+        if !self.ips.contains_key(ip) && self.ips.len() >= TOP_KEYS_CAP {
+            let keep = top_entries(&self.ips, TOP_KEYS_CAP / 2);
+            self.ips = keep
+                .into_iter()
+                .map(|item| (item.key, item.count))
+                .collect();
+        }
+        *self.ips.entry(ip.to_owned()).or_insert(0) += 1;
+        if let Some(ms) = latency_ms {
+            if self.current_minute != Some(minute) {
+                self.flush_latency();
+                self.current_minute = Some(minute);
+                self.current_latency = LatencyHistogram::default();
+            }
+            self.current_latency.add(ms.max(0.0));
+        }
+    }
+
+    fn prune(&mut self, current: i64) {
+        self.minutes
+            .retain(|minute, _| current - *minute < METRIC_MINUTES);
+        self.latency_ring
+            .retain(|minute, _| current - *minute < METRIC_MINUTES);
+    }
+
+    fn view(&mut self, minutes: usize, current: i64) -> TrafficView {
+        self.prune(current);
+        let mut series = Vec::with_capacity(minutes);
+        for offset in (0..minutes).rev() {
+            let minute = current - offset as i64;
+            let bucket = self.minutes.get(&minute).copied().unwrap_or_default();
+            let (p50, p95) = if self.current_minute == Some(minute) {
+                (
+                    self.current_latency.quantile(0.5),
+                    self.current_latency.quantile(0.95),
+                )
+            } else {
+                self.latency_ring
+                    .get(&minute)
+                    .copied()
+                    .unwrap_or((0.0, 0.0))
+            };
+            series.push(StatPoint {
+                minute: minute * 60,
+                requests: bucket.requests,
+                bytes: bucket.bytes,
+                s4xx: bucket.s4xx,
+                s5xx: bucket.s5xx,
+                p50,
+                p95,
+            });
+        }
+        let mut status = BTreeMap::new();
+        for (index, name) in ["2xx", "3xx", "4xx", "5xx"].iter().enumerate() {
+            status.insert((*name).to_owned(), self.status[index + 2]);
+        }
+        TrafficView {
+            series,
+            status,
+            bytes_out: 0,
+            top_ips: top_entries(&self.ips, 10),
+            top_countries: Vec::new(),
+        }
+    }
+}
+
+fn top_entries(entries: &HashMap<String, u64>, limit: usize) -> Vec<TopItem> {
+    let mut items: Vec<TopItem> = entries
+        .iter()
+        .map(|(key, count)| TopItem {
+            key: key.clone(),
+            count: *count,
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        right
+            .count
+            .cmp(&left.count)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    items.truncate(limit);
+    items
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct StatPoint {
+    #[serde(rename = "t")]
+    pub minute: i64,
+    pub requests: u64,
+    pub bytes: u64,
+    #[serde(rename = "s4xx")]
+    pub s4xx: u64,
+    #[serde(rename = "s5xx")]
+    pub s5xx: u64,
+    pub p50: f64,
+    pub p95: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct TopItem {
+    pub key: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TrafficView {
+    pub series: Vec<StatPoint>,
+    pub status: BTreeMap<String, u64>,
+    #[serde(rename = "bytesOut")]
+    pub bytes_out: u64,
+    #[serde(rename = "topIps")]
+    pub top_ips: Vec<TopItem>,
+    #[serde(rename = "topCountries")]
+    pub top_countries: Vec<TopItem>,
+}
 
 pub struct TrafficStats {
     requests: AtomicU64,
@@ -571,6 +795,7 @@ pub struct TrafficStats {
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
     blocked: [AtomicU64; 5],
+    metrics: Mutex<SiteMetrics>,
 }
 
 impl Default for TrafficStats {
@@ -582,6 +807,7 @@ impl Default for TrafficStats {
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
             blocked: std::array::from_fn(|_| AtomicU64::new(0)),
+            metrics: Mutex::new(SiteMetrics::default()),
         }
     }
 }
@@ -603,6 +829,42 @@ impl TrafficStats {
     pub fn record_bytes(&self, incoming: u64, outgoing: u64) {
         self.bytes_in.fetch_add(incoming, Ordering::Relaxed);
         self.bytes_out.fetch_add(outgoing, Ordering::Relaxed);
+    }
+
+    /// 站点级请求登记：与 Go `siteMetrics.record` 同口径，状态类与分钟桶按访客地址统计。
+    pub(crate) fn record_request(
+        &self,
+        ip: &str,
+        status: u16,
+        incoming: u64,
+        outgoing: u64,
+        latency_ms: Option<f64>,
+        minute: i64,
+    ) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes_in.fetch_add(incoming, Ordering::Relaxed);
+        self.bytes_out.fetch_add(outgoing, Ordering::Relaxed);
+        let key = ip_limit_key(ip);
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        metrics.record(&key, status, outgoing, latency_ms, minute);
+    }
+
+    /// 与 Go `siteMetrics.view` 一致：无效窗口回退到 60 分钟。
+    pub(crate) fn view(&self, minutes: usize, current: i64) -> TrafficView {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut view = metrics.view(minutes, current);
+        view.bytes_out = self.bytes_out.load(Ordering::Relaxed);
+        view
+    }
+
+    pub(crate) fn blocked_value(&self) -> Value {
+        self.snapshot()["blocked"].clone()
     }
 
     pub fn block(&self, reason: &str) {
@@ -627,6 +889,33 @@ impl TrafficStats {
             "bytesOut": self.bytes_out.load(Ordering::Relaxed),
             "blocked": Value::Object(blocked),
         })
+    }
+}
+
+pub(crate) fn now_minute() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| (duration.as_secs() / 60) as i64)
+        .unwrap_or(0)
+}
+
+/// 与 Go `limitKeyAddr` / `limitKey` 一致：IPv4-mapped 地址还原为 IPv4，普通 IPv6 取 /64。
+pub(crate) fn ip_limit_key(value: &str) -> String {
+    let Ok(address) = value.trim().parse::<IpAddr>() else {
+        return value.to_owned();
+    };
+    match address {
+        IpAddr::V4(addr) => addr.to_string(),
+        IpAddr::V6(addr) => {
+            if let Some(mapped) = addr.to_ipv4() {
+                return mapped.to_string();
+            }
+            let mut segments = addr.segments();
+            for segment in segments.iter_mut().skip(4) {
+                *segment = 0;
+            }
+            Ipv6Addr::from(segments).to_string()
+        }
     }
 }
 
@@ -2772,6 +3061,14 @@ mod tests {
         assert_eq!(snapshot["bytesOut"], 20);
         assert_eq!(snapshot["blocked"]["ip"], 2);
         assert_eq!(snapshot["blocked"]["waf"], 1);
+    }
+
+    #[test]
+    fn ip_limit_key_matches_go() {
+        assert_eq!(ip_limit_key("203.0.113.8"), "203.0.113.8");
+        assert_eq!(ip_limit_key("::ffff:192.0.2.9"), "192.0.2.9");
+        assert_eq!(ip_limit_key("2001:db8:abcd:1::1"), "2001:db8:abcd:1::");
+        assert_eq!(ip_limit_key("not-ip"), "not-ip");
     }
 
     #[test]

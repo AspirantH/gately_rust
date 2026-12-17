@@ -129,6 +129,8 @@ struct State {
     cfg: FileConfig,
     errors: HashMap<String, String>,
     traffic: HashMap<String, Arc<TrafficStats>>,
+    /// 站点级统计，键为 `listener/site`；与 Go 的 `siteHandler.metrics` 一一对应。
+    site_traffic: HashMap<String, Arc<TrafficStats>>,
     pools: HashMap<String, Arc<UpstreamPool>>,
     cache: HashMap<String, CacheEntry>,
     replay: ReplayRing,
@@ -146,6 +148,7 @@ impl Default for State {
             cfg: FileConfig::default(),
             errors: HashMap::new(),
             traffic: HashMap::new(),
+            site_traffic: HashMap::new(),
             pools: HashMap::new(),
             cache: HashMap::new(),
             replay: ReplayRing::new(1),
@@ -466,6 +469,7 @@ impl Module {
     fn rebuild_runtime_locked(state: &mut State) {
         let mut pools = std::mem::take(&mut state.pools);
         let mut traffic = std::mem::take(&mut state.traffic);
+        let mut site_traffic = std::mem::take(&mut state.site_traffic);
         if state.started && state.cfg.settings.enable {
             for listener in &state.cfg.listeners {
                 if !listener.enable {
@@ -476,7 +480,15 @@ impl Module {
                     .iter()
                     .chain(std::iter::once(&listener.default))
                 {
-                    if !site.enable || site.targets.is_empty() {
+                    if !site.enable {
+                        continue;
+                    }
+                    let site_key = format!("{}/{}", listener.key, site.key);
+                    let site_stats = site_traffic
+                        .remove(&site_key)
+                        .unwrap_or_else(|| Arc::new(TrafficStats::default()));
+                    site_traffic.insert(site_key, site_stats);
+                    if site.targets.is_empty() {
                         continue;
                     }
                     let base_key = pool_key(&listener.key, &site.key, None, None);
@@ -560,6 +572,7 @@ impl Module {
                 (key, stats)
             })
             .collect();
+        state.site_traffic = site_traffic;
         state.pools = pools;
     }
 
@@ -938,37 +951,56 @@ impl Module {
         let state = Self::lock(&self.state);
         let listener = query_param(request, "listener").unwrap_or("");
         let site = query_param(request, "site").unwrap_or("");
-        let mut requests = 0u64;
-        let mut upstreams = Vec::new();
-        let mut blocked: Value = json!({});
-        for (key, stats) in &state.traffic {
-            let (l, s) = key.split_once('/').unwrap_or((key, ""));
-            if !listener.is_empty() && l != listener {
-                continue;
-            }
-            if !site.is_empty() && s != site {
-                continue;
-            }
-            let snapshot = stats.snapshot();
-            requests += snapshot["requests"].as_u64().unwrap_or(0);
-            blocked = snapshot["blocked"].clone();
+        let minutes = query_param(request, "minutes")
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let window = if (1..=1440).contains(&minutes) {
+            minutes as usize
+        } else {
+            60
+        };
+        let found = state
+            .cfg
+            .listeners
+            .iter()
+            .find(|item| item.key == listener && item.enable);
+        let site_exists = state.started
+            && state.cfg.settings.enable
+            && found.is_some_and(|item| !state.errors.contains_key(&item.key))
+            && found.is_some_and(|item| {
+                if site == "default" {
+                    item.default.enable
+                } else {
+                    item.sites
+                        .iter()
+                        .any(|entry| entry.key == site && entry.enable)
+                }
+            });
+        if !site_exists {
+            return json_error(404, "站点不存在或所属监听未运行");
         }
-        for (key, pool) in &state.pools {
-            if !listener.is_empty() && !key.starts_with(&format!("{listener}/")) {
-                continue;
-            }
-            upstreams.extend(pool.status());
+        let key = format!("{listener}/{site}");
+        let stats = state.site_traffic.get(&key);
+        let current = runtime::now_minute();
+        let view = stats
+            .map(|stats| stats.view(window, current))
+            .unwrap_or_else(|| TrafficStats::default().view(window, current));
+        let mut value = serde_json::to_value(view).unwrap_or_else(|_| json!({}));
+        let blocked = stats
+            .map(|stats| stats.blocked_value())
+            .unwrap_or_else(|| TrafficStats::default().blocked_value());
+        let prefix = format!("{key}/");
+        let upstreams: Vec<_> = state
+            .pools
+            .iter()
+            .filter(|(pool_key, _)| pool_key.starts_with(&prefix))
+            .flat_map(|(_, pool)| pool.status())
+            .collect();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("blocked".into(), blocked);
+            object.insert("upstreams".into(), json!(upstreams));
         }
-        json_response(json!({
-            "requests": requests,
-            "bytesOut": 0,
-            "status": {},
-            "blocked": blocked,
-            "series": [],
-            "topIps": [],
-            "topCountries": [],
-            "upstreams": upstreams,
-        }))
+        json_response(value)
     }
 
     fn handle_metrics(&self) -> Response {
@@ -4133,7 +4165,19 @@ mod tests {
         assert!(module
             .listener_addr(&module.state.lock().unwrap().cfg.listeners[0].key)
             .is_some());
-        let stats = json_body(module.handle(&Request::new("GET", "/api/webservice/stats")));
+        let (listener_key, site_key) = {
+            let state = module.state.lock().unwrap();
+            (
+                state.cfg.listeners[0].key.clone(),
+                state.cfg.listeners[0].sites[0].key.clone(),
+            )
+        };
+        let stats = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/stats",
+            &format!("listener={listener_key}&site={site_key}"),
+            json!({}),
+        )));
         assert!(stats["upstreams"].as_array().is_some());
         let metrics = module
             .handle(&Request::new("GET", "/api/webservice/metrics"))
@@ -5074,5 +5118,88 @@ mod tests {
         assert_eq!(purged["bytes"], 0);
         assert_eq!(purged["maxBytes"], 8 * 1024 * 1024);
         assert_eq!(purged["enabled"], true);
+    }
+
+    #[test]
+    fn stats_view_matches_go_site_semantics() {
+        let module = setup();
+        let current = runtime::now_minute();
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+            state.cfg.listeners.push(Listener {
+                key: "l1".into(),
+                enable: true,
+                port: 80,
+                sites: vec![Site {
+                    key: "s1".into(),
+                    enable: true,
+                    ..Site::default()
+                }],
+                ..Listener::default()
+            });
+            let stats = Arc::new(TrafficStats::default());
+            stats.block("ip");
+            stats.record_request("203.0.113.8", 200, 10, 120, Some(5.0), current);
+            stats.record_request("2001:db8:abcd:1::1", 404, 5, 30, Some(20.0), current);
+            stats.record_request("203.0.113.8", 503, 0, 50, None, current);
+            state.site_traffic.insert("l1/s1".into(), stats);
+            let pool = UpstreamPool::new(&["http://127.0.0.1:8080".into()], "round_robin")
+                .unwrap()
+                .with_scope("site", "s1");
+            state.pools.insert("l1/s1/".into(), Arc::new(pool));
+        }
+        let stats_query = |query: &str| {
+            query_request(
+                "GET",
+                "/api/webservice/stats",
+                &format!("listener=l1&site=s1&{query}"),
+                json!({}),
+            )
+        };
+        let missing = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/stats",
+                "listener=l1&site=missing",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(missing.status, 404);
+        assert!(String::from_utf8_lossy(&missing.body).contains("站点不存在或所属监听未运行"));
+
+        let value = json_body(module.handle(&stats_query("minutes=1")));
+        assert_eq!(value["series"].as_array().unwrap().len(), 1);
+        assert_eq!(value["series"][0]["t"], current * 60);
+        assert_eq!(value["series"][0]["requests"], 3);
+        assert_eq!(value["series"][0]["bytes"], 200);
+        assert_eq!(value["series"][0]["s4xx"], 1);
+        assert_eq!(value["series"][0]["s5xx"], 1);
+        assert_eq!(value["series"][0]["p50"].as_f64().unwrap(), 5.0);
+        assert_eq!(value["series"][0]["p95"].as_f64().unwrap(), 20.0);
+        assert_eq!(
+            value["status"],
+            json!({"2xx": 1, "3xx": 0, "4xx": 1, "5xx": 1})
+        );
+        assert_eq!(value["bytesOut"], 200);
+        assert_eq!(
+            value["topIps"],
+            json!([
+                {"key": "203.0.113.8", "count": 2},
+                {"key": "2001:db8:abcd:1::", "count": 1}
+            ])
+        );
+        assert_eq!(value["topCountries"], json!([]));
+        assert_eq!(value["blocked"]["ip"], 1);
+        assert_eq!(value["blocked"]["waf"], 0);
+        assert_eq!(value["upstreams"][0]["url"], "http://127.0.0.1:8080");
+
+        let fallback = json_body(module.handle(&stats_query("minutes=0")));
+        assert_eq!(fallback["series"].as_array().unwrap().len(), 60);
+        let invalid = json_body(module.handle(&stats_query("minutes=bad")));
+        assert_eq!(invalid["series"].as_array().unwrap().len(), 60);
+        let too_large = json_body(module.handle(&stats_query("minutes=1441")));
+        assert_eq!(too_large["series"].as_array().unwrap().len(), 60);
     }
 }
