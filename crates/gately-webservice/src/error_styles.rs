@@ -15,6 +15,10 @@ use std::sync::OnceLock;
 const SAMPLE_HOST: &str = "www.example.com";
 const SAMPLE_PATH: &str = "/missing/page";
 const DEFAULT_PREVIEW_CODE: u16 = 502;
+const VOID_TAGS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
 
 const STYLE_TEXTS: [(&str, &str); 17] = [
     ("retry", "重新加载"),
@@ -295,7 +299,61 @@ fn render_style(id: &str, data: &RenderData, partials: &Partials) -> String {
     };
     let mut page = String::new();
     render_nodes(nodes, data, &mut page, partials);
-    runtime::insert_preview_meta(&page)
+    normalize_preview(&runtime::insert_preview_meta(&page))
+}
+
+/// 复刻 `x/net/html` 渲染预览时的 DOCTYPE 大写与空元素自闭合。
+fn normalize_preview(page: &str) -> String {
+    let page = page.replacen("<!doctype html>", "<!DOCTYPE html>", 1);
+    let bytes = page.as_bytes();
+    let mut out = String::with_capacity(page.len() + 64);
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'<' {
+            let mut matched = None;
+            for tag in VOID_TAGS {
+                let after = index + 1 + tag.len();
+                if after < bytes.len()
+                    && bytes[index + 1..after].eq_ignore_ascii_case(tag.as_bytes())
+                    && (bytes[after].is_ascii_whitespace() || matches!(bytes[after], b'>' | b'/'))
+                {
+                    matched = Some(tag);
+                    break;
+                }
+            }
+            if let Some(tag) = matched {
+                let start = index;
+                let mut cursor = index + 1 + tag.len();
+                let mut quote = None;
+                while cursor < bytes.len() {
+                    let byte = bytes[cursor];
+                    if let Some(expected) = quote {
+                        if byte == expected {
+                            quote = None;
+                        }
+                    } else if matches!(byte, b'"' | b'\'') {
+                        quote = Some(byte);
+                    } else if byte == b'>' {
+                        out.push_str(&page[start..cursor]);
+                        if cursor.checked_sub(1).and_then(|i| bytes.get(i)) != Some(&b'/') {
+                            out.push('/');
+                        }
+                        out.push('>');
+                        index = cursor + 1;
+                        break;
+                    }
+                    cursor += 1;
+                }
+                if index > start {
+                    continue;
+                }
+            }
+        }
+        let character = page[index..].chars().next().unwrap_or('\0');
+        out.push(character);
+        index += character.len_utf8();
+    }
+    out
 }
 
 fn render_nodes(nodes: &[Node], data: &RenderData, out: &mut String, partials: &Partials) {
@@ -527,6 +585,8 @@ mod tests {
         );
         for value in &values {
             let html = value["html"].as_str().unwrap();
+            assert!(html.starts_with("<!DOCTYPE html>"));
+            assert!(html.contains("<meta charset=\"utf-8\"/>"));
             assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
             assert!(html.contains("name=\"referrer\""));
             assert!(html.contains("name=\"viewport\""));
