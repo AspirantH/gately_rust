@@ -939,6 +939,7 @@ version = "0.1.0"
 name = "gately-webservice"
 version = "0.1.0"
 dependencies = [
+ "gately-auth",
  "gately-banlist",
  "gately-config",
  "gately-core",

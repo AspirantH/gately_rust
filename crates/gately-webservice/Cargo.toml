@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+gately-auth = { path = "../gately-auth" }
 gately-core = { path = "../gately-core" }
 gately-banlist = { path = "../gately-banlist" }
 gately-config = { path = "../gately-config" }

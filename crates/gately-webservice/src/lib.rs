@@ -654,18 +654,19 @@ impl Module {
         json_response(value)
     }
 
-    fn handle_totp_secret(&self) -> Response {
-        let nanos = runtime::now_ns().unsigned_abs();
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-        let secret: String = (0..32)
-            .map(|index| {
-                let value = nanos
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add((index as u64).wrapping_mul(1442695040888963407));
-                alphabet[(value >> 59) as usize % alphabet.len()] as char
-            })
-            .collect();
-        json_response(json!({"secret": secret, "url": ""}))
+    fn handle_totp_secret(&self, request: &Request) -> Response {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Body {
+            name: String,
+        }
+        let body: Body = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let secret = gately_auth::new_totp_secret();
+        let url = gately_auth::totp_url(&secret, body.name.trim());
+        json_response(json!({"secret": secret, "url": url}))
     }
 
     fn users_view(state: &State) -> Value {
@@ -1191,37 +1192,46 @@ impl Module {
             return placeholder("loginpage/preview");
         }
         if request.method.eq_ignore_ascii_case("GET") {
-            let styles = vec!["default", "classic", "simple", "dark"];
-            let mut site_styles = serde_json::Map::new();
-            for listener in &state.cfg.listeners {
-                for site in listener
-                    .sites
-                    .iter()
-                    .chain(std::iter::once(&listener.default))
-                {
-                    if !site.login_style.is_empty() {
-                        let entry = site_styles
-                            .entry(site.login_style.clone())
-                            .or_insert(json!(0));
-                        *entry = json!(entry.as_u64().unwrap_or(0) + 1);
-                    }
-                }
-            }
-            return json_response(json!({
-                "loginPage": state.cfg.login_page,
-                "styles": styles,
-                "siteStyles": Value::Object(site_styles),
-            }));
+            return json_response(Self::login_page_view(&state));
         }
-        let submitted: LoginPage = match parse_body(request) {
+        let mut submitted: LoginPage = match parse_body(request) {
             Ok(value) => value,
             Err(response) => return response,
         };
-        state.cfg.login_page = submitted.clone();
+        if let Err(error) = submitted.validate() {
+            return json_error(400, error);
+        }
+        let old = state.cfg.login_page.clone();
+        state.cfg.login_page = submitted;
         if let Err(error) = Self::save_locked(&state) {
+            state.cfg.login_page = old;
             return json_error(500, format!("保存失败: {error}"));
         }
-        json_response(json!({"loginPage": submitted, "styles": [], "siteStyles": {}}))
+        json_response(Self::login_page_view(&state))
+    }
+
+    /// 与 Go `loginPageViewLocked` 一致：返回内置样式与按样式统计的站点数。
+    fn login_page_view(state: &State) -> Value {
+        let mut site_styles = serde_json::Map::new();
+        for listener in &state.cfg.listeners {
+            for site in listener
+                .sites
+                .iter()
+                .chain(std::iter::once(&listener.default))
+            {
+                if !site.login_style.is_empty() {
+                    let entry = site_styles
+                        .entry(site.login_style.clone())
+                        .or_insert(json!(0));
+                    *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+                }
+            }
+        }
+        json!({
+            "loginPage": state.cfg.login_page,
+            "styles": config::LOGIN_STYLE_IDS,
+            "siteStyles": Value::Object(site_styles),
+        })
     }
 
     fn handle_bans(&self, request: &Request) -> Response {
@@ -3067,7 +3077,7 @@ impl ModuleTrait for Module {
             ("POST", ["connections", "close"]) => Some(self.handle_connections(request, true)),
             ("GET", ["settings"]) | ("PUT", ["settings"]) => Some(self.handle_settings(request)),
             ("GET", ["settings", "secrets", kind]) => Some(self.handle_secrets(kind)),
-            ("POST", ["totp-secret"]) => Some(self.handle_totp_secret()),
+            ("POST", ["totp-secret"]) => Some(self.handle_totp_secret(request)),
             ("GET" | "PUT", ["users"]) => Some(self.handle_users(request)),
             ("DELETE", ["users", id, "passkeys", cred]) => {
                 Some(self.handle_delete_passkey(id, cred))
@@ -4844,5 +4854,76 @@ mod tests {
         };
         assert!(decode(src).contains("fill=\"#ffffff\""));
         assert!(decode(src_dark).contains("fill=\"#1f2937\""));
+    }
+
+    #[test]
+    fn loginpage_view_and_validation_round_trip() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.listeners.push(Listener {
+                key: "l1".into(),
+                port: 80,
+                sites: vec![Site {
+                    key: "s1".into(),
+                    login_style: "terminal".into(),
+                    ..Site::default()
+                }],
+                default: Site {
+                    login_style: "paper".into(),
+                    ..Site::default()
+                },
+                ..Listener::default()
+            });
+        }
+        let original = json_body(module.handle(&Request::new("GET", "/api/webservice/loginpage")));
+        let styles: Vec<&str> = original["styles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        assert_eq!(styles, config::LOGIN_STYLE_IDS.to_vec());
+        assert_eq!(original["siteStyles"], json!({"terminal": 1, "paper": 1}));
+
+        let response = module.handle(&request(
+            "PUT",
+            "/api/webservice/loginpage",
+            json!({"style": "minimal", "color": "#AABBCC", "bgDim": 30, "title": "Hi"}),
+        ));
+        assert_eq!(response.as_ref().unwrap().status, 200);
+        let saved = json_body(response);
+        assert_eq!(saved["loginPage"]["style"], "minimal");
+        assert_eq!(saved["loginPage"]["color"], "#aabbcc");
+        assert_eq!(saved["styles"], original["styles"]);
+        assert_eq!(saved["siteStyles"], original["siteStyles"]);
+        assert_eq!(Module::lock(&module.state).cfg.login_page.style, "minimal");
+
+        let bad = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/loginpage",
+                json!({"style": "unknown"}),
+            ))
+            .unwrap();
+        assert_eq!(bad.status, 400);
+        assert_eq!(Module::lock(&module.state).cfg.login_page.style, "minimal");
+    }
+
+    #[test]
+    fn totp_secret_returns_otpauth_url_for_name() {
+        let module = setup();
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/totp-secret",
+                json!({"name": "  alice  "}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value = json_body(Some(response));
+        let secret = value["secret"].as_str().unwrap();
+        assert!(gately_auth::valid_totp_secret(secret));
+        assert_eq!(value["url"], gately_auth::totp_url(secret, "alice"));
     }
 }

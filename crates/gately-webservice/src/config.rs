@@ -521,6 +521,13 @@ impl Site {
                 return Err(format!("缓存规则路径 {:?} 必须以 / 开头", rule.path));
             }
         }
+        self.login_style = self.login_style.trim().to_owned();
+        if !self.login_style.is_empty()
+            && self.login_style != LOGIN_STYLE_DEFAULT
+            && !LOGIN_STYLE_IDS.contains(&self.login_style.as_str())
+        {
+            return Err(format!("未知的登录页样式 {:?}", self.login_style));
+        }
         self.error_page.validate()?;
         Ok(())
     }
@@ -1116,6 +1123,217 @@ pub struct LoginPage {
     pub hide_brand: bool,
 }
 
+/// Go `webpage.LoginSkinIDs` 的顺序。
+pub const LOGIN_STYLE_IDS: [&str; 9] = [
+    "lockscreen",
+    "split",
+    "minimal",
+    "terminal",
+    "paper",
+    "brutalist",
+    "aurora",
+    "pixel",
+    "blueprint",
+];
+
+const LOGIN_STYLE_DEFAULT: &str = "default";
+const MAX_LOGIN_LOGO_BYTES: usize = 256 * 1024;
+const MAX_LOGIN_TITLE_CHARS: usize = 60;
+const MAX_LOGIN_SUBTITLE_CHARS: usize = 160;
+const MAX_LOGIN_CSS_BYTES: usize = 32 * 1024;
+const MAX_LOGIN_BG_DIM: i64 = 90;
+const MAX_PANEL_BACKGROUND_BYTES: usize = 1024 * 1024;
+const MAX_PANEL_URL_LEN: usize = 2048;
+const LOGIN_DATA_IMAGES: [&str; 5] = [
+    "data:image/png;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/gif;base64,",
+    "data:image/webp;base64,",
+    "data:image/svg+xml;base64,",
+];
+
+impl LoginPage {
+    /// Go `LoginPage.validate` 的纯配置实现。
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.style = self.style.trim().to_owned();
+        if self.style == LOGIN_STYLE_DEFAULT {
+            self.style.clear();
+        }
+        if !self.style.is_empty() && !LOGIN_STYLE_IDS.contains(&self.style.as_str()) {
+            return Err(format!("未知的登录页样式 {:?}", self.style));
+        }
+        self.color = self.color.trim().to_ascii_lowercase();
+        if !self.color.is_empty() && !valid_hex_color(&self.color) {
+            return Err("主色需为 #rrggbb 形式的颜色".into());
+        }
+        self.background = self.background.trim().to_owned();
+        validate_login_background(&self.background)?;
+        if !(0..=MAX_LOGIN_BG_DIM).contains(&self.bg_dim) {
+            return Err(format!("背景遮罩浓度需在 0-{MAX_LOGIN_BG_DIM} 之间"));
+        }
+        self.logo = self.logo.trim().to_owned();
+        validate_login_logo(&self.logo)?;
+        self.title = self.title.trim().to_owned();
+        self.subtitle = self.subtitle.trim().to_owned();
+        if self.title.chars().count() > MAX_LOGIN_TITLE_CHARS {
+            return Err(format!("标题不能超过 {MAX_LOGIN_TITLE_CHARS} 个字符"));
+        }
+        if self.subtitle.chars().count() > MAX_LOGIN_SUBTITLE_CHARS {
+            return Err(format!("说明不能超过 {MAX_LOGIN_SUBTITLE_CHARS} 个字符"));
+        }
+        if self
+            .title
+            .chars()
+            .chain(self.subtitle.chars())
+            .any(|ch| (ch as u32) < 0x20 || ch == '\u{7f}')
+        {
+            return Err("标题与说明不能包含换行或控制字符".into());
+        }
+        self.css = self.css.trim().to_owned();
+        if self.css.len() > MAX_LOGIN_CSS_BYTES {
+            return Err(format!(
+                "自定义 CSS 不能超过 {} KB",
+                MAX_LOGIN_CSS_BYTES >> 10
+            ));
+        }
+        // Rust String 保证是有效 UTF-8，无需重复 Go 的 utf8.ValidString 检查。
+        Ok(())
+    }
+}
+
+fn valid_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_base64_payload(payload: &str) -> bool {
+    if payload.is_empty() || !payload.len().is_multiple_of(4) {
+        return false;
+    }
+    let padding = payload
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding > 2 {
+        return false;
+    }
+    let core = &payload[..payload.len() - padding];
+    if !core
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return false;
+    }
+    let url_safe = core.replace('+', "-").replace('/', "_");
+    gately_core::crypto::base64url_decode(&url_safe).is_some()
+}
+
+fn valid_http_prefix(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn validate_http_image_url(value: &str, label: &str) -> Result<(), String> {
+    if value.len() > MAX_PANEL_URL_LEN {
+        return Err(format!("{label}地址不能超过 {MAX_PANEL_URL_LEN} 个字符"));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("{label}地址无效"));
+    }
+    let Some((_, rest)) = value.split_once("://") else {
+        return Err(format!("{label}地址无效"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("{label}地址无效"));
+    }
+    let bytes = authority.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err(format!("{label}地址无效"));
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    if authority.contains('@') {
+        return Err(format!("{label}地址不能包含用户名或密码"));
+    }
+    Ok(())
+}
+
+fn validate_login_image(
+    value: &str,
+    max_bytes: usize,
+    size_error: &str,
+    type_error: &str,
+    data_error: &str,
+) -> Result<(), String> {
+    if value.len() > max_bytes {
+        return Err(size_error.to_owned());
+    }
+    let Some(payload) = LOGIN_DATA_IMAGES
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))
+    else {
+        return Err(type_error.to_owned());
+    };
+    if valid_base64_payload(payload) {
+        Ok(())
+    } else {
+        Err(data_error.to_owned())
+    }
+}
+
+fn validate_login_background(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.starts_with("data:") {
+        validate_login_image(
+            value,
+            MAX_PANEL_BACKGROUND_BYTES,
+            "背景图片不能超过 1024 KB，请压缩后再上传，或改用图片地址",
+            "背景图片只支持 PNG、JPEG、GIF、WebP、SVG 图片",
+            "背景图片的数据无效",
+        )
+    } else if valid_http_prefix(value) {
+        validate_http_image_url(value, "背景图片")
+    } else {
+        Err("背景图片需为 http(s) 图片地址或上传的图片".into())
+    }
+}
+
+fn validate_login_logo(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.starts_with("data:") {
+        validate_login_image(
+            value,
+            MAX_LOGIN_LOGO_BYTES,
+            "Logo 不能超过 256 KB，请压缩后再上传，或改用图片地址",
+            "Logo 只支持 PNG、JPEG、GIF、WebP、SVG 图片",
+            "Logo 的数据无效",
+        )
+    } else if valid_http_prefix(value) {
+        validate_http_image_url(value, "Logo")
+    } else {
+        Err("Logo 需为 http(s) 图片地址或上传的图片".into())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VisitorSettings {
@@ -1425,5 +1643,74 @@ mod tests {
         assert!(styled.page.is_empty());
         styled.style = "unknown".into();
         assert!(styled.validate().is_err());
+    }
+
+    #[test]
+    fn login_page_validate_normalizes_and_rejects_invalid_values() {
+        let mut page = LoginPage {
+            style: " default ".into(),
+            color: " #AABBCC ".into(),
+            background: " https://example.test/bg.png ".into(),
+            bg_dim: 40,
+            logo: "data:image/png;base64,AA==".into(),
+            title: " 标题 ".into(),
+            subtitle: " 说明 ".into(),
+            css: " body{} ".into(),
+            ..LoginPage::default()
+        };
+        page.validate().unwrap();
+        assert_eq!(page.style, "");
+        assert_eq!(page.color, "#aabbcc");
+        assert_eq!(page.background, "https://example.test/bg.png");
+        assert_eq!(page.title, "标题");
+        assert_eq!(page.css, "body{}");
+
+        for invalid in [
+            LoginPage {
+                style: "unknown".into(),
+                ..page.clone()
+            },
+            LoginPage {
+                color: "#abc".into(),
+                ..page.clone()
+            },
+            LoginPage {
+                background: "/local.png".into(),
+                ..page.clone()
+            },
+            LoginPage {
+                bg_dim: 91,
+                ..page.clone()
+            },
+            LoginPage {
+                logo: "https://user@example.test/logo.png".into(),
+                ..page.clone()
+            },
+            LoginPage {
+                title: "a\nb".into(),
+                ..page.clone()
+            },
+            LoginPage {
+                css: "a".repeat(33 * 1024),
+                ..page.clone()
+            },
+        ] {
+            let mut invalid = invalid;
+            assert!(invalid.validate().is_err(), "意外接受 {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn site_validate_accepts_only_known_login_styles() {
+        let mut site = Site {
+            targets: vec!["http://127.0.0.1:8080".into()],
+            login_style: LOGIN_STYLE_IDS[0].into(),
+            ..Site::default()
+        };
+        site.validate().unwrap();
+        site.login_style = "default".into();
+        site.validate().unwrap();
+        site.login_style = "unknown".into();
+        assert!(site.validate().is_err());
     }
 }
