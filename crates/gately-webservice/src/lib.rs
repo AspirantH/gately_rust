@@ -1680,6 +1680,44 @@ impl Module {
         }))
     }
 
+    fn handle_errorpages_preview(&self, request: &Request, key: &str) -> Response {
+        let page = {
+            let state = Self::lock(&self.state);
+            state
+                .cfg
+                .error_pages
+                .iter()
+                .find(|item| item.key == key)
+                .cloned()
+        };
+        let Some(page) = page else {
+            return json_error(404, "自定义错误页面不存在");
+        };
+        let source = if page.source.is_empty() {
+            "html"
+        } else {
+            page.source.as_str()
+        };
+        let cleaned = match source {
+            "html" => match runtime::sanitize_custom_page(page.html.as_bytes()) {
+                Ok(value) => value.0,
+                Err(error) => return json_error(400, error),
+            },
+            "file" => match runtime::read_custom_page_file(&page.file) {
+                Ok(value) => value.0,
+                Err(error) => return json_error(400, error),
+            },
+            other => return json_error(400, format!("不支持的页面来源 {other:?}")),
+        };
+        let code = query_param(request, "code")
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| (400..=599).contains(value))
+            .unwrap_or(502) as u16;
+        let accept_language = request.header("accept-language").unwrap_or("").to_owned();
+        let html = runtime::render_error_preview(&cleaned, code, &accept_language);
+        json_response(json!({"id": key, "html": html}))
+    }
+
     fn handle_logs(&self, request: &Request, action: &str) -> Response {
         let state = Self::lock(&self.state);
         let Some(logs) = &state.logs else {
@@ -2905,9 +2943,9 @@ impl ModuleTrait for Module {
             ("GET", ["errorpages", "styles"]) => Some(json_response(json!([
                 {"style": "", "page": "<html><body>502</body></html>"}
             ]))),
-            ("GET", ["errorpages", key, "preview"]) => Some(json_response(json!({
-                "style": "", "page": format!("<html><body>{}</body></html>", escape_label(key))
-            }))),
+            ("GET", ["errorpages", key, "preview"]) => {
+                Some(self.handle_errorpages_preview(request, key))
+            }
             ("POST", ["listeners-delete"]) => Some(self.crud_batch_delete::<Listeners>(request)),
             ("PUT", ["listeners-enable"]) => Some(self.crud_batch_enable::<Listeners>(request)),
             ("PUT", ["listeners-order"]) => Some(self.crud_order::<Listeners>(request)),
@@ -4382,5 +4420,115 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status, 400, "意外接受 {body:?}");
         }
+    }
+
+    #[test]
+    fn errorpages_preview_renders_inline_page_and_falls_back_code() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.error_pages.push(ErrorPage {
+                key: "inline".to_owned(),
+                name: "inline".to_owned(),
+                source: "html".to_owned(),
+                html: "<h1>{code} {host}</h1>".to_owned(),
+                ..Default::default()
+            });
+        }
+        let response = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/errorpages/inline/preview",
+                "code=503",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["id"], "inline");
+        let html = value["html"].as_str().unwrap();
+        assert!(html.contains("503 www.example.com"));
+        assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
+        assert!(html.contains("name=\"referrer\""));
+        assert!(value["style"].is_null());
+        assert!(value["page"].is_null());
+        let fallback = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/errorpages/inline/preview",
+                "code=abc",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(fallback.status, 200);
+        let value: Value = serde_json::from_slice(&fallback.body).unwrap();
+        assert!(value["html"]
+            .as_str()
+            .unwrap()
+            .contains("502 www.example.com"));
+    }
+
+    #[test]
+    fn errorpages_preview_rejects_unknown_key() {
+        let module = setup();
+        let response = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/errorpages/missing/preview",
+                "",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 404);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(value["error"].as_str().unwrap().contains("不存在"));
+    }
+
+    #[test]
+    fn errorpages_preview_reports_missing_file() {
+        let module = setup();
+        let dir = std::env::temp_dir().join(format!(
+            "gately-errorpages-preview-{}-{}",
+            std::process::id(),
+            runtime::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page.html");
+        std::fs::write(&path, "<h1>from-file {code}</h1>").unwrap();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.error_pages.push(ErrorPage {
+                key: "file".to_owned(),
+                name: "file".to_owned(),
+                source: "file".to_owned(),
+                file: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+        }
+        let response = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/errorpages/file/preview",
+                "",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(value["id"], "file");
+        assert!(value["html"].as_str().unwrap().contains("from-file 502"));
+        std::fs::remove_file(&path).unwrap();
+        let missing = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/errorpages/file/preview",
+                "",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(missing.status, 400);
+        let value: Value = serde_json::from_slice(&missing.body).unwrap();
+        assert!(value["error"].as_str().unwrap().contains("不存在"));
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
