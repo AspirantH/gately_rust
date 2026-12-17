@@ -12,6 +12,7 @@ mod config;
 mod data_plane;
 mod hop;
 mod lucky;
+mod panel_sunpanel;
 mod proxy;
 mod runtime;
 
@@ -3006,7 +3007,9 @@ impl ModuleTrait for Module {
             ("GET", ["panels", "icons"]) => Some(panel_icons_response()),
             ("POST", ["panels", "preview"]) => Some(placeholder("panels/preview")),
             ("POST", ["panels", "favicon"]) => Some(placeholder("panels/favicon")),
-            ("POST", ["panels", "sunpanel"]) => Some(placeholder("panels/sunpanel")),
+            ("POST", ["panels", "sunpanel"]) => {
+                Some(panel_sunpanel::handle_panel_sunpanel(request))
+            }
             ("POST", ["errorpages", "check"]) => Some(self.handle_errorpages_check(request)),
             ("GET", ["errorpages", "styles"]) => Some(json_response(json!([
                 {"style": "", "page": "<html><body>502</body></html>"}
