@@ -623,7 +623,7 @@ impl Module {
                         listener.key.clone(),
                         Some(format!(
                             "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
-                            listener.label()
+                            listener_log_label(listener, &listeners)
                         )),
                     ));
                 }
@@ -649,7 +649,11 @@ impl Module {
                     Self::log_locked(
                         &Self::lock(&self.state),
                         ID,
-                        format!("监听器 {} 热重绑 {}", listener.label(), addr),
+                        format!(
+                            "监听器 {} 热重绑 {}",
+                            listener_log_label(listener, &listeners),
+                            addr
+                        ),
                     );
                     runners.insert(listener.key.clone(), runner);
                     outcomes.push((listener.key.clone(), None));
@@ -657,7 +661,10 @@ impl Module {
                 Ok(None) => {}
                 Err(error) => outcomes.push((
                     listener.key.clone(),
-                    Some(format!("监听器 {} 绑定失败: {error}", listener.label())),
+                    Some(format!(
+                        "监听器 {} 绑定失败: {error}",
+                        listener_log_label(listener, &listeners)
+                    )),
                 )),
             }
         }
@@ -3853,7 +3860,7 @@ impl ModuleTrait for Module {
             if listener.tls {
                 let message = format!(
                     "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
-                    listener.label()
+                    listener_log_label(listener, &listeners)
                 );
                 Self::lock(&self.state)
                     .errors
@@ -3876,7 +3883,11 @@ impl ModuleTrait for Module {
                     Self::log_locked(
                         &state,
                         ID,
-                        format!("监听器 {} 已绑定 {}", listener.label(), addr),
+                        format!(
+                            "监听器 {} 已绑定 {}",
+                            listener_log_label(listener, &listeners),
+                            addr
+                        ),
                     );
                     drop(state);
                     self.runners
@@ -3886,7 +3897,10 @@ impl ModuleTrait for Module {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let message = format!("监听器 {} 绑定失败: {error}", listener.label());
+                    let message = format!(
+                        "监听器 {} 绑定失败: {error}",
+                        listener_log_label(listener, &listeners)
+                    );
                     Self::lock(&self.state)
                         .errors
                         .insert(listener.key.clone(), message.clone());
@@ -4111,12 +4125,7 @@ impl LogSourcer for Module {
         let state = Self::lock(&self.state);
         let mut out = Vec::new();
         for listener in &state.cfg.listeners {
-            let address = if listener.listen_ip.is_empty() {
-                format!("*:{}", listener.port)
-            } else {
-                format!("{}:{}", listener.listen_ip, listener.port)
-            };
-            out.push(format!("{address} ({})", listener.label_name()));
+            out.push(listener_log_label(listener, &state.cfg.listeners));
         }
         for list in &state.cfg.ip_lists {
             if !list.name.is_empty() && !out.contains(&list.name) {
@@ -4172,9 +4181,39 @@ impl Listener {
             self.name.clone()
         }
     }
+}
 
-    fn label_name(&self) -> String {
-        self.name.clone()
+/// Go `listenerLogLabel`：同名监听器才在来源标签后附地址，避免日志里无法区分。
+fn listener_log_label(listener: &Listener, all: &[Listener]) -> String {
+    let label = listener.label();
+    if all
+        .iter()
+        .any(|other| other.key != listener.key && other.label() == label)
+    {
+        format!("{label} ({})", listener_addr_label(listener))
+    } else {
+        label
+    }
+}
+
+/// Go `listenerAddrLabel`：未指定地址时按网络类型区分 IPv4、IPv6 与双栈。
+fn listener_addr_label(listener: &Listener) -> String {
+    let host = if listener.listen_ip.is_empty() {
+        match listener.network.as_str() {
+            "tcp4" => "0.0.0.0",
+            "tcp6" => "::",
+            _ => "",
+        }
+    } else {
+        listener.listen_ip.as_str()
+    };
+    if host.is_empty() {
+        return format!("*:{}", listener.port);
+    }
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", listener.port)
+    } else {
+        format!("{host}:{}", listener.port)
     }
 }
 
@@ -5764,7 +5803,50 @@ mod tests {
         let summary: String = gately_module::Summarizer::summary(&module);
         assert!(summary.contains("Web") || summary.contains("运行中"));
         let sources: Vec<String> = gately_module::LogSourcer::log_sources(&module);
-        assert!(sources.iter().any(|source| source.contains("8080")));
+        assert_eq!(sources, vec!["web".to_owned()]);
+    }
+
+    #[test]
+    fn listener_log_label_matches_go() {
+        let build = |key: &str, name: &str, network: &str, listen_ip: &str, port: i64| Listener {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            network: network.to_owned(),
+            listen_ip: listen_ip.to_owned(),
+            port,
+            ..Listener::default()
+        };
+        let all = vec![
+            build("a", "HTTPS", "tcp4", "", 443),
+            build("b", "HTTPS", "tcp6", "", 443),
+            build("c", "HTTPS", "tcp", "", 8443),
+            build("d", "管理", "tcp", "10.0.0.1", 80),
+            build("e", "", "tcp", "", 80),
+            build("f", "", "tcp", "10.0.0.1", 80),
+        ];
+        let expected: Vec<String> = [
+            "HTTPS (0.0.0.0:443)",
+            "HTTPS ([::]:443)",
+            "HTTPS (*:8443)",
+            "管理",
+            ":80 (*:80)",
+            ":80 (10.0.0.1:80)",
+        ]
+        .iter()
+        .map(|label| (*label).to_owned())
+        .collect();
+        for (listener, want) in all.iter().zip(&expected) {
+            assert_eq!(listener_log_label(listener, &all), want.as_str());
+        }
+
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.listeners = all;
+            state.cfg.ip_lists.clear();
+        }
+        let sources: Vec<String> = gately_module::LogSourcer::log_sources(&module);
+        assert_eq!(sources, expected);
     }
 
     #[test]

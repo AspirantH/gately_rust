@@ -701,7 +701,7 @@ fn csv_row(fields: &[String]) -> String {
 
 fn csv_escape(field: &str) -> String {
     let safe = match field.chars().next() {
-        Some(ch) if matches!(ch, '=' | '+' | '-' | '@') || ch.is_whitespace() => {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => {
             format!("'{field}")
         }
         _ => field.to_owned(),
@@ -1110,8 +1110,18 @@ mod tests {
 
     #[test]
     fn csv_quotes_and_escapes_formula_cells() {
+        assert_eq!(csv_escape(""), "");
+        assert_eq!(csv_escape("abc"), "abc");
         assert_eq!(csv_escape("=1+1"), "'=1+1");
-        assert_eq!(csv_escape(" 1"), "' 1");
+        assert_eq!(csv_escape("+1"), "'+1");
+        assert_eq!(csv_escape("-1"), "'-1");
+        assert_eq!(csv_escape("@x"), "'@x");
+        assert_eq!(csv_escape("\tx"), "'\tx");
+        assert_eq!(csv_escape("\rx"), "\"'\rx\"");
+        assert_eq!(csv_escape("a=b"), "a=b");
+        assert_eq!(csv_escape(" 1"), " 1");
+        assert_eq!(csv_escape("\nx"), "\"\nx\"");
+        assert_eq!(csv_escape("=a,b"), "\"'=a,b\"");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("a\"b"), "\"a\"\"b\"");
     }
