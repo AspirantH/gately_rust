@@ -4709,8 +4709,11 @@ fn compute_security(
     } else {
         add("https", 10, 0, "ok");
     }
-    // Rust 设置暂无陌生来源预算开关，沿用 Go 默认（未关闭）状态。
-    add("globalLimit", 5, 0, "ok");
+    if settings.login_global_limit < 0 {
+        add("globalLimit", 5, 5, "warn");
+    } else {
+        add("globalLimit", 5, 0, "ok");
+    }
     if exposed && common_admin_name(&snapshot.username) {
         add("username", 5, 5, "warn");
     } else {
@@ -13011,6 +13014,71 @@ mod tests {
         assert_eq!(status["level"], "risk");
         assert_eq!(status["items"][0]["points"], 35);
         assert_eq!(status["items"][1]["points"], 10);
+    }
+
+    #[test]
+    fn security_global_limit_matches_go_rules() {
+        let snapshot = Snapshot {
+            username: "boss".into(),
+            password_issue: String::new(),
+            totp: true,
+            passkeys: 0,
+            password_login_off: false,
+            max_fail: 50,
+            lock_duration_secs: 900,
+        };
+        let settings = gately_core::Settings {
+            safe_path: "/entry".into(),
+            ..gately_core::Settings::default()
+        };
+        let enabled = compute_security(&snapshot, &settings, true, true);
+        assert_eq!(enabled["score"], 90);
+        assert_eq!(enabled["level"], "good");
+        assert_eq!(enabled["items"][5]["id"], "globalLimit");
+        assert_eq!(enabled["items"][5]["status"], "ok");
+        assert_eq!(enabled["items"][5]["points"], 0);
+
+        let zero = gately_core::Settings {
+            login_global_limit: 0,
+            ..settings.clone()
+        };
+        let zero_status = compute_security(&snapshot, &zero, true, true);
+        assert_eq!(zero_status["items"][5]["status"], "ok");
+        assert_eq!(zero_status["items"][5]["points"], 0);
+
+        let disabled = gately_core::Settings {
+            login_global_limit: -1,
+            ..settings
+        };
+        let status = compute_security(&snapshot, &disabled, true, true);
+        assert_eq!(
+            status["items"][5],
+            serde_json::json!({
+                "id": "globalLimit",
+                "status": "warn",
+                "points": 5,
+                "max": 5,
+            })
+        );
+        assert_eq!(status["score"], 85);
+        assert_eq!(status["level"], "warn");
+    }
+
+    #[test]
+    fn security_view_reflects_disabled_global_limit_setting() {
+        let dir = temp_config_dir("security-global-limit");
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let mut body = json_body(&handler.handle(&Request::new("GET", "/api/system/settings")));
+        body["loginGlobalLimit"] = serde_json::json!(-1);
+        let saved = put_json(&handler, "/api/system/settings", body);
+        assert_eq!(saved.status, 200);
+
+        let response = handler.handle(&Request::new("GET", "/api/system/security"));
+        assert_eq!(response.status, 200);
+        let status = json_body(&response);
+        assert_eq!(status["items"][5]["id"], "globalLimit");
+        assert_eq!(status["items"][5]["status"], "warn");
+        assert_eq!(status["items"][5]["points"], 5);
     }
 
     #[test]
