@@ -140,7 +140,6 @@ struct State {
     cache: HashMap<String, CacheEntry>,
     replay: ReplayRing,
     bans: Vec<Value>,
-    connections: Vec<Value>,
     geoip: Value,
     started: bool,
 }
@@ -159,7 +158,6 @@ impl Default for State {
             cache: HashMap::new(),
             replay: ReplayRing::new(1),
             bans: Vec::new(),
-            connections: Vec::new(),
             geoip: json!({"loaded": false}),
             started: false,
         }
@@ -875,6 +873,27 @@ impl Module {
             return json_error(500, format!("保存失败: {error}"));
         }
         json_response(Self::users_view(&state))
+    }
+
+    /// 与 Go `Module.findSiteLocked` 一致：只在运行中的监听器里查找启用站点。
+    fn site_running(state: &State, listener: &str, site: &str) -> bool {
+        let found = state
+            .cfg
+            .listeners
+            .iter()
+            .find(|item| item.key == listener && item.enable);
+        state.started
+            && state.cfg.settings.enable
+            && found.is_some_and(|item| !state.errors.contains_key(&item.key))
+            && found.is_some_and(|item| {
+                if site == "default" {
+                    item.default.enable
+                } else {
+                    item.sites
+                        .iter()
+                        .any(|entry| entry.key == site && entry.enable)
+                }
+            })
     }
 
     /// 与 Go `siteCache` 一致：只在运行中的监听器里查找站点。
@@ -1940,35 +1959,84 @@ impl Module {
     }
 
     fn handle_connections(&self, request: &Request, close: bool) -> Response {
-        let state = Self::lock(&self.state);
-        if close {
-            return placeholder("connections/close");
+        #[derive(serde::Deserialize, Default)]
+        #[serde(default, rename_all = "camelCase")]
+        struct CloseConn {
+            listener: String,
+            site: String,
+            id: String,
+            ban_seconds: i64,
         }
-        let listener = query_param(request, "listener").unwrap_or("");
-        let site = query_param(request, "site").unwrap_or("");
-        let query = query_param(request, "q").unwrap_or("").to_ascii_lowercase();
-        let active: Vec<Value> = state
-            .connections
-            .iter()
-            .filter(|value| {
-                listener.is_empty()
-                    || value.get("listener").and_then(Value::as_str) == Some(listener)
-            })
-            .filter(|value| {
-                site.is_empty() || value.get("site").and_then(Value::as_str) == Some(site)
-            })
-            .filter(|value| {
-                query.is_empty() || value.to_string().to_ascii_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-        json_response(json!({
-            "active": active,
-            "history": [],
-            "closed": 0,
-            "matched": active.len(),
-            "total": state.connections.len(),
-        }))
+
+        let mut state = Self::lock(&self.state);
+        if !close {
+            let listener = query_param(request, "listener").unwrap_or("");
+            let site = query_param(request, "site").unwrap_or("");
+            if !Self::site_running(&state, listener, site) {
+                return json_error(404, "站点不存在或所属监听未运行");
+            }
+            let query = query_param(request, "q").unwrap_or("");
+            let view = state
+                .site_traffic
+                .get(&format!("{listener}/{site}"))
+                .map(|stats| stats.connections_snapshot(query))
+                .unwrap_or_default();
+            return json_response(serde_json::to_value(view).unwrap_or_else(|_| json!({})));
+        }
+
+        let body: CloseConn = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let id = match body.id.trim().parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => return json_error(400, "连接编号无效"),
+        };
+        if body.ban_seconds < -1 || body.ban_seconds > MAX_BAN_SECONDS {
+            return json_error(400, "封禁时长不能超过 30 天（-1 表示永久）");
+        }
+        if !Self::site_running(&state, &body.listener, &body.site) {
+            return json_error(404, "站点不存在或所属监听未运行");
+        }
+        let key = format!("{}/{}", body.listener, body.site);
+        let Some(stats) = state.site_traffic.get(&key).cloned() else {
+            return json_error(404, "连接已结束");
+        };
+        let Some((_, addr)) = stats.find_conn(id) else {
+            return json_error(404, "连接已结束");
+        };
+        if body.ban_seconds == 0 {
+            let closed = usize::from(stats.close_request(id));
+            return json_response(json!({"closed": closed}));
+        }
+        if ban_limit_key(request_client_ip(request, &state.cfg.settings)) == ban_limit_key(addr) {
+            return json_error(400, "不能封禁你当前使用的地址");
+        }
+        if let Some(reason) = unbannable_reason(addr, &state.cfg.settings) {
+            return json_error(400, reason);
+        }
+        let ban_key = ban_limit_key(addr);
+        let mut entry = json!({
+            "key": ban_key,
+            "manual": true,
+            "reason": "从实时连接封禁",
+            "source": "manual",
+        });
+        if body.ban_seconds == -1 {
+            entry["permanent"] = json!(true);
+        } else {
+            entry["until"] = json!(ban_until(body.ban_seconds));
+        }
+        state
+            .bans
+            .retain(|item| item["key"].as_str() != Some(ban_key.as_str()));
+        state.bans.push(entry);
+        let closed: usize = state
+            .site_traffic
+            .values()
+            .map(|stats| stats.close_by_key(&ban_key))
+            .sum();
+        json_response(json!({"closed": closed, "banKey": ban_key}))
     }
 
     fn handle_geoip(&self, _request: &Request, action: &str) -> Response {
@@ -5676,6 +5744,202 @@ mod tests {
         let after_ips = after["ips"].as_array().unwrap();
         assert_eq!(after_ips[0]["active"].as_i64(), Some(0));
         assert!(after_ips[0]["activeAt"].is_null());
+    }
+
+    #[test]
+    fn connections_api_lists_real_request_and_closes_it() {
+        let module = setup();
+        let stats = Arc::new(TrafficStats::default());
+        let now = runtime::now_ns() / 1_000_000_000;
+        let (id, _) = stats.begin_conn(
+            runtime::ConnMeta {
+                ip: "192.0.2.5".parse().unwrap(),
+                port: 5555,
+                method: "GET".into(),
+                host: "app.test".into(),
+                path: "/stream".into(),
+                incoming: 4,
+                ..runtime::ConnMeta::default()
+            },
+            now,
+        );
+        stats.note_conn_down(id, 7);
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+            state.cfg.listeners = vec![Listener {
+                key: "l1".into(),
+                name: "web".into(),
+                enable: true,
+                sites: vec![Site {
+                    key: "app".into(),
+                    name: "App".into(),
+                    enable: true,
+                    ..Site::default()
+                }],
+                ..Listener::default()
+            }];
+            state
+                .site_traffic
+                .insert("l1/app".into(), Arc::clone(&stats));
+        }
+
+        let view = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/connections",
+            "listener=l1&site=app",
+            json!({}),
+        )));
+        assert_eq!(
+            (view["total"].as_u64(), view["matched"].as_u64()),
+            (Some(1), Some(1))
+        );
+        let row = &view["active"][0];
+        assert_eq!(row["id"].as_str(), Some(id.to_string().as_str()));
+        assert_eq!(row["ip"].as_str(), Some("192.0.2.5"));
+        assert_eq!(row["port"].as_u64(), Some(5555));
+        assert_eq!(row["proto"].as_str(), Some("HTTP/1.1"));
+        assert_eq!(row["method"].as_str(), Some("GET"));
+        assert_eq!(row["host"].as_str(), Some("app.test"));
+        assert_eq!(row["path"].as_str(), Some("/stream"));
+        assert_eq!(
+            (row["up"].as_i64(), row["down"].as_i64()),
+            (Some(4), Some(7))
+        );
+        assert!(row["start"].as_str().is_some());
+        assert!(row["end"].is_null());
+        assert!(row["result"].is_null());
+        assert!(row["websocket"].is_null());
+        assert_eq!(view["history"].as_array().unwrap().len(), 0);
+
+        let mut close = query_request(
+            "POST",
+            "/api/webservice/connections/close",
+            "",
+            json!({"listener":"l1","site":"app","id":id.to_string(),"banSeconds":0}),
+        );
+        close
+            .headers
+            .push((REMOTE_ADDR_HEADER.to_owned(), "198.51.100.10:1234".into()));
+        let result = json_body(module.handle(&close));
+        assert_eq!(result["closed"].as_u64(), Some(1));
+        assert!(result["banKey"].is_null());
+        let after = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/connections",
+            "listener=l1&site=app",
+            json!({}),
+        )));
+        assert_eq!(after["closed"].as_u64(), Some(1));
+        stats.end_request(id);
+        let after = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/connections",
+            "listener=l1&site=app",
+            json!({}),
+        )));
+        assert_eq!(after["history"][0]["result"].as_str(), Some("closed"));
+        assert!(after["history"][0]["end"].as_str().is_some());
+    }
+
+    #[test]
+    fn connections_close_validates_and_bans_across_sites() {
+        let module = setup();
+        let app = Arc::new(TrafficStats::default());
+        let other = Arc::new(TrafficStats::default());
+        let now = runtime::now_ns() / 1_000_000_000;
+        let (target, _) = app.begin_conn(
+            runtime::ConnMeta {
+                ip: "192.0.2.5".parse().unwrap(),
+                ..runtime::ConnMeta::default()
+            },
+            now,
+        );
+        let (loopback, _) = app.begin_conn(
+            runtime::ConnMeta {
+                ip: "127.0.0.1".parse().unwrap(),
+                ..runtime::ConnMeta::default()
+            },
+            now,
+        );
+        let (remote, _) = other.begin_conn(
+            runtime::ConnMeta {
+                ip: "192.0.2.5".parse().unwrap(),
+                ..runtime::ConnMeta::default()
+            },
+            now,
+        );
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+            state.cfg.listeners = vec![Listener {
+                key: "l1".into(),
+                name: "web".into(),
+                enable: true,
+                sites: vec![
+                    Site {
+                        key: "app".into(),
+                        name: "App".into(),
+                        enable: true,
+                        ..Site::default()
+                    },
+                    Site {
+                        key: "other".into(),
+                        name: "Other".into(),
+                        enable: true,
+                        ..Site::default()
+                    },
+                ],
+                ..Listener::default()
+            }];
+            state.site_traffic.insert("l1/app".into(), Arc::clone(&app));
+            state
+                .site_traffic
+                .insert("l1/other".into(), Arc::clone(&other));
+        }
+
+        let close = |id: &str, seconds: i64, remote_ip: &str| {
+            let mut request = query_request(
+                "POST",
+                "/api/webservice/connections/close",
+                "",
+                json!({
+                    "listener": "l1",
+                    "site": "app",
+                    "id": id,
+                    "banSeconds": seconds,
+                }),
+            );
+            request
+                .headers
+                .push((REMOTE_ADDR_HEADER.to_owned(), format!("{remote_ip}:1234")));
+            module.handle(&request).expect("响应为空")
+        };
+        assert_eq!(close("not-a-number", 0, "198.51.100.10").status, 400);
+        assert_eq!(close(&target.to_string(), -2, "198.51.100.10").status, 400);
+        assert_eq!(
+            close(&(target + 1000).to_string(), 0, "198.51.100.10").status,
+            404
+        );
+        assert_eq!(close(&target.to_string(), 60, "192.0.2.5").status, 400);
+        assert_eq!(
+            close(&loopback.to_string(), 60, "198.51.100.10").status,
+            400
+        );
+        let response = close(&target.to_string(), 60, "198.51.100.10");
+        assert_eq!(response.status, 200);
+        let body = serde_json::from_slice::<Value>(&response.body).unwrap();
+        assert_eq!(body["closed"].as_u64(), Some(2));
+        assert_eq!(body["banKey"].as_str(), Some("192.0.2.5"));
+        assert_eq!((target, remote), (1, 1));
+        let state = Module::lock(&module.state);
+        assert!(state.bans.iter().any(|item| {
+            item["key"].as_str() == Some("192.0.2.5")
+                && item["reason"].as_str() == Some("从实时连接封禁")
+                && item["until"].as_str().is_some()
+        }));
     }
 
     #[test]

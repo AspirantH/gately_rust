@@ -11,8 +11,8 @@ use crate::hop::{strip_admin_cookies, AdminDest, HopContext};
 use crate::proxy::{plan_proxy, ProxyInput, ProxyPlan};
 use crate::runtime::{
     apply_header_lines, apply_response_policy, ip_limit_key, match_location, match_user_route,
-    now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, ListenerActions,
-    TrafficStats, UpstreamPool,
+    now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, ConnMeta,
+    ConnectionHandle, ListenerActions, TrafficStats, UpstreamPool,
 };
 use crate::AdminListenGuard;
 use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
@@ -182,7 +182,15 @@ pub fn forward(
     connect_timeout: Duration,
     response_timeout: Duration,
 ) -> Result<UpstreamResponse, ProxyError> {
-    forward_with_sink(plan, method, body, connect_timeout, response_timeout, None)
+    forward_with_sink(
+        plan,
+        method,
+        body,
+        connect_timeout,
+        response_timeout,
+        None,
+        None,
+    )
 }
 
 fn forward_with_sink(
@@ -192,14 +200,21 @@ fn forward_with_sink(
     connect_timeout: Duration,
     response_timeout: Duration,
     sink: Option<UpstreamSink<'_>>,
+    handle: Option<ConnectionHandle>,
 ) -> Result<UpstreamResponse, ProxyError> {
     let mut stream = connect_upstream(plan, method, body, connect_timeout, response_timeout)?;
+    if let Some(handle) = &handle {
+        handle.register(&stream);
+    }
     if let Some(sink) = &sink {
         sink.up(body.len());
     }
     let (mut raw, _) = read_response_head(&mut stream)?;
     let mut chunk = [0u8; 8192];
     loop {
+        if handle.as_ref().is_some_and(ConnectionHandle::is_killed) {
+            return Err(ProxyError::Io);
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(size) => raw.extend_from_slice(&chunk[..size]),
@@ -272,6 +287,7 @@ fn upstream_pool_keys(listener_key: &str, site: &Site, is_default: bool) -> Vec<
 pub(crate) struct RequestActive {
     stats: Arc<TrafficStats>,
     id: u64,
+    handle: Option<ConnectionHandle>,
     node_base: String,
     pool_keys: Vec<String>,
 }
@@ -310,12 +326,16 @@ impl UpstreamSink<'_> {
 #[derive(Clone, Copy)]
 struct SiteSink<'a> {
     stats: Option<&'a TrafficStats>,
+    conn: Option<(&'a TrafficStats, u64)>,
 }
 
 impl SiteSink<'_> {
     fn down(&self, bytes: usize) {
         if let Some(stats) = self.stats {
             stats.note_down(now_ns() / 1_000_000_000, bytes as u64);
+        }
+        if let Some((stats, id)) = self.conn {
+            stats.note_conn_down(id, bytes as u64);
         }
     }
 }
@@ -389,6 +409,10 @@ impl ProxyAttempt<'_> {
                 pool: self.pool,
                 index,
             };
+            let handle = self
+                .active
+                .as_ref()
+                .and_then(|active| active.handle.clone());
             let result = forward_with_sink(
                 &plan,
                 &self.request.method,
@@ -396,6 +420,7 @@ impl ProxyAttempt<'_> {
                 self.connect_timeout,
                 self.response_timeout,
                 Some(sink),
+                handle,
             );
             self.pool.release(index);
             match result {
@@ -468,6 +493,13 @@ impl ProxyAttempt<'_> {
                 self.response_timeout,
             ) {
                 Ok(stream) => {
+                    if let Some(handle) = self
+                        .active
+                        .as_ref()
+                        .and_then(|active| active.handle.clone())
+                    {
+                        handle.register(&stream);
+                    }
                     UpstreamSink {
                         pool: self.pool,
                         index,
@@ -842,9 +874,21 @@ impl HttpHandler for ProxyHandler {
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
         let mut active_id = None;
+        let mut conn_handle = None;
         let mut request_active = None;
         if let Some(site_stats) = &site_stats {
-            let id = site_stats.begin_request(client.addr, start_sec);
+            let meta = ConnMeta {
+                ip: client.addr,
+                port: client.port,
+                peer: (peer.ip() != client.addr).then_some(peer.ip()),
+                proto: "HTTP/1.1".into(),
+                method: request.method.clone(),
+                host: host.to_owned(),
+                path: request.path.clone(),
+                incoming,
+            };
+            let (id, handle) = site_stats.begin_conn(meta, start_sec);
+            conn_handle = Some(handle.clone());
             site_stats.note_request(client.addr, start_sec, incoming);
             let is_default = std::ptr::eq(site, &snapshot.listener.default);
             let node_key = if is_default {
@@ -855,6 +899,7 @@ impl HttpHandler for ProxyHandler {
             request_active = Some(RequestActive {
                 stats: Arc::clone(site_stats),
                 id,
+                handle: Some(handle),
                 node_base: format!("{}/{}", self.listener_key, node_key),
                 pool_keys: upstream_pool_keys(&self.listener_key, site, is_default),
             });
@@ -944,11 +989,33 @@ impl HttpHandler for ProxyHandler {
                 (response, outgoing)
             }
         };
+        if conn_handle
+            .as_ref()
+            .is_some_and(ConnectionHandle::is_killed)
+        {
+            if let Some(site_stats) = &site_stats {
+                site_stats.record_request(
+                    &ip_limit_key(&visitor_addr),
+                    444,
+                    incoming,
+                    0,
+                    Some(started.elapsed().as_secs_f64() * 1000.0),
+                    now_minute(),
+                );
+                if let Some(id) = active_id {
+                    site_stats.end_request(id);
+                }
+            }
+            return Response::text(444, "");
+        }
         if !site.disable_keep_alives {
             set_header(&mut response.headers, "connection", "keep-alive".into());
         }
         if let Some(site_stats) = &site_stats {
             site_stats.note_down(now_ns() / 1_000_000_000, outgoing);
+            if let Some(id) = active_id {
+                site_stats.note_conn_down(id, outgoing);
+            }
             let latency_ms = if response.status == 101 {
                 None
             } else {
@@ -1010,9 +1077,21 @@ impl HttpHandler for ProxyHandler {
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
         let mut active_id = None;
+        let mut conn_handle = None;
         let mut request_active = None;
         if let Some(site_stats) = &site_stats {
-            let id = site_stats.begin_request(client.addr, start_sec);
+            let meta = ConnMeta {
+                ip: client.addr,
+                port: client.port,
+                peer: (peer.ip() != client.addr).then_some(peer.ip()),
+                proto: "HTTP/1.1".into(),
+                method: request.method.clone(),
+                host: host.to_owned(),
+                path: request.path.clone(),
+                incoming,
+            };
+            let (id, handle) = site_stats.begin_conn(meta, start_sec);
+            conn_handle = Some(handle.clone());
             site_stats.note_request(client.addr, start_sec, incoming);
             let is_default = std::ptr::eq(site, &snapshot.listener.default);
             let node_key = if is_default {
@@ -1023,6 +1102,7 @@ impl HttpHandler for ProxyHandler {
             request_active = Some(RequestActive {
                 stats: Arc::clone(site_stats),
                 id,
+                handle: Some(handle),
                 node_base: format!("{}/{}", self.listener_key, node_key),
                 pool_keys: upstream_pool_keys(&self.listener_key, site, is_default),
             });
@@ -1079,6 +1159,9 @@ impl HttpHandler for ProxyHandler {
                 if let Some(site_stats) = &site_stats {
                     site_stats.record_error();
                     site_stats.note_down(now_ns() / 1_000_000_000, outgoing);
+                    if let Some(id) = active_id {
+                        site_stats.note_conn_down(id, outgoing);
+                    }
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         response.status,
@@ -1095,12 +1178,16 @@ impl HttpHandler for ProxyHandler {
                 return Some(stream.write_all(&encoded));
             }
         };
+        if let Some(handle) = &conn_handle {
+            handle.register(stream);
+        }
         let upstream_sink = UpstreamSink {
             pool: &pool,
             index: attempt.index,
         };
         let site_sink = SiteSink {
             stats: site_stats.as_deref(),
+            conn: site_stats.as_deref().zip(active_id),
         };
         let result = (|| -> io::Result<(u64, u16, Option<f64>)> {
             let (raw, head_end) = read_response_head(&mut attempt.stream)
@@ -1384,6 +1471,7 @@ mod tests {
         let active = RequestActive {
             stats: Arc::clone(&stats),
             id,
+            handle: None,
             node_base: "l1/s1".into(),
             pool_keys: upstream_pool_keys("l1", &test_site, false),
         };
@@ -1734,6 +1822,7 @@ mod tests {
                 &server,
                 SiteSink {
                     stats: Some(&stats),
+                    conn: None,
                 },
             )
             .unwrap();

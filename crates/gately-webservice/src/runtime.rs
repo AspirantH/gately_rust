@@ -6,10 +6,10 @@ use gately_iplist::{self as iplist, KnockGate, Prefix, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rate_metrics::{Rate, RatePoint, RateRing, RecentIps};
 
@@ -847,11 +847,165 @@ pub(crate) struct TrafficView {
     pub top_countries: Vec<TopItem>,
 }
 
-#[derive(Clone)]
+fn conn_clip(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_owned();
+    }
+    let mut end = max.min(value.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+fn omit_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Go `ConnView`：实时连接列表中的一条进行中请求或历史记录。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnView {
+    pub id: String,
+    pub ip: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    pub proto: String,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "omit_false")]
+    pub websocket: bool,
+    pub start: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    pub duration_ms: i64,
+    pub down: i64,
+    pub up: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// Go `ConnsView`：一个站点的实时连接列表。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConnsView {
+    pub total: usize,
+    pub matched: usize,
+    pub active: Vec<ConnView>,
+    pub history: Vec<ConnView>,
+    pub closed: u64,
+}
+
+/// Go `connTracker.beginCtx` 需要的请求元数据。
+#[derive(Debug, Clone)]
+pub(crate) struct ConnMeta {
+    pub ip: IpAddr,
+    pub port: u16,
+    pub peer: Option<IpAddr>,
+    pub proto: String,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub incoming: u64,
+}
+
+impl Default for ConnMeta {
+    fn default() -> Self {
+        Self {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            peer: None,
+            proto: "HTTP/1.1".into(),
+            method: String::new(),
+            host: String::new(),
+            path: String::new(),
+            incoming: 0,
+        }
+    }
+}
+
+/// 断开句柄：置 killed 并关闭已登记的上下游 socket，让阻塞中的读写立即失败。
+#[derive(Clone, Default)]
+pub(crate) struct ConnectionHandle {
+    killed: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl ConnectionHandle {
+    pub(crate) fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register(&self, stream: &TcpStream) {
+        if let Ok(clone) = stream.try_clone() {
+            if let Ok(mut streams) = self.streams.lock() {
+                streams.push(clone);
+            }
+        }
+    }
+
+    pub(crate) fn kill(&self) -> bool {
+        if self.killed.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Ok(streams) = self.streams.lock() {
+            for stream in streams.iter() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        true
+    }
+
+    fn clear(&self) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.clear();
+        }
+    }
+}
+
+const CONN_HISTORY_SIZE: usize = 200;
+
 struct ActiveEntry {
-    ip: IpAddr,
-    start: i64,
+    id: u64,
+    meta: ConnMeta,
+    handle: ConnectionHandle,
+    start: SystemTime,
+    started: Instant,
+    start_sec: i64,
+    down: AtomicI64,
+    up: AtomicI64,
+    websocket: AtomicBool,
     upstream: Option<String>,
+}
+
+impl ActiveEntry {
+    fn view(&self, now: Instant, now_time: SystemTime) -> (ConnView, SystemTime) {
+        let duration = now
+            .checked_duration_since(self.started)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let view = ConnView {
+            id: self.id.to_string(),
+            ip: self.meta.ip.to_string(),
+            port: self.meta.port,
+            peer: self.meta.peer.map(|addr| addr.to_string()),
+            proto: self.meta.proto.clone(),
+            method: self.meta.method.clone(),
+            host: self.meta.host.clone(),
+            path: self.meta.path.clone(),
+            websocket: self.websocket.load(Ordering::Acquire),
+            start: gately_banlist::format_rfc3339(self.start).unwrap_or_default(),
+            end: Some(gately_banlist::format_rfc3339(now_time).unwrap_or_default()),
+            duration_ms: duration,
+            down: self.down.load(Ordering::Relaxed),
+            up: self.up.load(Ordering::Relaxed),
+            result: None,
+        };
+        (view, self.start)
+    }
 }
 
 pub struct TrafficStats {
@@ -866,6 +1020,8 @@ pub struct TrafficStats {
     recent: RecentIps,
     active_seq: AtomicU64,
     active_reqs: Mutex<HashMap<u64, ActiveEntry>>,
+    conn_history: Mutex<VecDeque<ConnView>>,
+    conn_closed: AtomicU64,
 }
 
 impl Default for TrafficStats {
@@ -882,7 +1038,32 @@ impl Default for TrafficStats {
             recent: RecentIps::new(),
             active_seq: AtomicU64::new(0),
             active_reqs: Mutex::new(HashMap::new()),
+            conn_history: Mutex::new(VecDeque::new()),
+            conn_closed: AtomicU64::new(0),
         }
+    }
+}
+
+fn conn_matches(view: &ConnView, query: &str) -> bool {
+    query.is_empty()
+        || view.ip.contains(query)
+        || view
+            .peer
+            .as_deref()
+            .is_some_and(|peer| peer.contains(query))
+}
+
+fn conn_limit_key(addr: IpAddr) -> String {
+    let addr = match addr {
+        IpAddr::V6(value) => value
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(value)),
+        addr => addr,
+    };
+    match addr {
+        IpAddr::V6(_) => iplist::Prefix::from_parts(addr, 64).masked().to_string(),
+        addr => addr.to_string(),
     }
 }
 
@@ -907,9 +1088,17 @@ impl TrafficStats {
         self.active.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Go `connTracker.beginCtx`：登记一个进行中的请求，返回注销用的编号。
-    pub(crate) fn begin_request(&self, ip: IpAddr, sec: i64) -> u64 {
+    /// Go `connTracker.beginCtx`：登记一个进行中的请求，返回编号与断开句柄。
+    pub(crate) fn begin_conn(&self, meta: ConnMeta, sec: i64) -> (u64, ConnectionHandle) {
         let id = self.active_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let handle = ConnectionHandle::default();
+        let meta = ConnMeta {
+            method: conn_clip(&meta.method, 32),
+            host: conn_clip(&meta.host, 255),
+            path: conn_clip(&meta.path, 512),
+            ..meta
+        };
+        let up = meta.incoming as i64;
         self.active.fetch_add(1, Ordering::Relaxed);
         self.active_reqs
             .lock()
@@ -917,24 +1106,60 @@ impl TrafficStats {
             .insert(
                 id,
                 ActiveEntry {
-                    ip,
-                    start: sec,
+                    id,
+                    meta,
+                    handle: handle.clone(),
+                    start: SystemTime::now(),
+                    started: Instant::now(),
+                    start_sec: sec,
+                    down: AtomicI64::new(0),
+                    up: AtomicI64::new(up),
+                    websocket: AtomicBool::new(false),
                     upstream: None,
                 },
             );
-        id
+        (id, handle)
     }
 
-    /// Go `connTracker.end`：注销请求；重复注销不会把活跃计数减到负数。
+    /// 测试与拓扑路径使用的简化登记入口。
+    #[cfg(test)]
+    pub(crate) fn begin_request(&self, ip: IpAddr, sec: i64) -> u64 {
+        self.begin_conn(
+            ConnMeta {
+                ip,
+                ..ConnMeta::default()
+            },
+            sec,
+        )
+        .0
+    }
+
+    /// Go `connTracker.end`：注销请求；达到 1 秒或被断开的请求写入历史环。
     pub(crate) fn end_request(&self, id: u64) {
-        let removed = self
+        let entry = self
             .active_reqs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(&id)
-            .is_some();
-        if removed {
-            self.active.fetch_sub(1, Ordering::Relaxed);
+            .remove(&id);
+        let Some(entry) = entry else {
+            return;
+        };
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        entry.handle.clear();
+        let killed = entry.handle.is_killed();
+        if !killed && entry.started.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let now = SystemTime::now();
+        let (mut view, _) = entry.view(Instant::now(), now);
+        view.result = Some(if killed { "closed" } else { "done" }.into());
+        let mut history = self
+            .conn_history
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        history.push_back(view);
+        while history.len() > CONN_HISTORY_SIZE {
+            history.pop_front();
         }
     }
 
@@ -955,8 +1180,111 @@ impl TrafficStats {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .values()
-            .map(|entry| (entry.ip, entry.start, entry.upstream.clone()))
+            .map(|entry| (entry.meta.ip, entry.start_sec, entry.upstream.clone()))
             .collect()
+    }
+
+    pub(crate) fn note_conn_down(&self, id: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+        {
+            entry.down.fetch_add(bytes as i64, Ordering::Relaxed);
+        }
+    }
+
+    /// Go `connTracker.find`：只按编号返回当前站点的进行中请求与访客地址。
+    pub(crate) fn find_conn(&self, id: u64) -> Option<(ConnView, IpAddr)> {
+        let now = SystemTime::now();
+        self.active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+            .map(|entry| {
+                let (mut view, _) = entry.view(Instant::now(), now);
+                view.end = None;
+                (view, entry.meta.ip)
+            })
+    }
+
+    /// Go `connTracker.closeConn`：断开指定请求并累加手动断开数。
+    pub(crate) fn close_request(&self, id: u64) -> bool {
+        let closed = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+            .is_some_and(|entry| entry.handle.kill());
+        if closed {
+            self.conn_closed.fetch_add(1, Ordering::Relaxed);
+        }
+        closed
+    }
+
+    /// Go `closeConnsByKey`：断开所有访客地址属于该封禁键的进行中请求。
+    pub(crate) fn close_by_key(&self, key: &str) -> usize {
+        let ids: Vec<u64> = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|(_, entry)| conn_limit_key(entry.meta.ip) == key)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter().filter(|id| self.close_request(*id)).count()
+    }
+
+    /// Go `connTracker.snapshot`：排序、筛选并按 500 条上限返回进行中请求。
+    pub(crate) fn connections_snapshot(&self, query: &str) -> ConnsView {
+        let query = conn_clip(query.trim(), 64);
+        let now = SystemTime::now();
+        let instant = Instant::now();
+        let mut rows: Vec<(ConnView, SystemTime, u64)> = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .map(|entry| {
+                let (mut view, start) = entry.view(instant, now);
+                view.end = None;
+                view.result = None;
+                (view, start, entry.id)
+            })
+            .collect();
+        rows.sort_by(|left, right| left.1.cmp(&right.1).then(left.2.cmp(&right.2)));
+        let total = rows.len();
+        let mut matched = 0;
+        let mut active = Vec::new();
+        for (view, _, _) in rows {
+            if !conn_matches(&view, &query) {
+                continue;
+            }
+            matched += 1;
+            if active.len() < 500 {
+                active.push(view);
+            }
+        }
+        let history = self
+            .conn_history
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .rev()
+            .filter(|view| conn_matches(view, &query))
+            .cloned()
+            .collect();
+        ConnsView {
+            total,
+            matched,
+            active,
+            history,
+            closed: self.conn_closed.load(Ordering::Relaxed),
+        }
     }
 
     pub fn record_error(&self) {
@@ -3465,6 +3793,121 @@ mod tests {
         assert_eq!(site.qps, 1.0);
         assert_eq!(site.bps, 6.0);
         assert_eq!(site.up_bps, 4.0);
+    }
+
+    #[test]
+    fn conn_snapshot_exposes_go_fields_and_filters_by_address() {
+        let stats = TrafficStats::default();
+        let (first, _) = stats.begin_conn(
+            ConnMeta {
+                ip: "192.0.2.1".parse().unwrap(),
+                port: 1111,
+                peer: Some("198.51.100.1".parse().unwrap()),
+                method: "GET".into(),
+                host: "app.test".into(),
+                path: "/a".into(),
+                incoming: 5,
+                ..ConnMeta::default()
+            },
+            7,
+        );
+        let (second, _) = stats.begin_conn(
+            ConnMeta {
+                ip: "203.0.113.9".parse().unwrap(),
+                port: 2222,
+                method: "POST".into(),
+                host: "app.test".into(),
+                path: "/b".into(),
+                incoming: 3,
+                ..ConnMeta::default()
+            },
+            7,
+        );
+        stats.note_conn_down(first, 7);
+        let view = stats.connections_snapshot("");
+        assert_eq!((view.total, view.matched, view.active.len()), (2, 2, 2));
+        assert_eq!(view.active[0].id, first.to_string());
+        assert_eq!(view.active[0].ip, "192.0.2.1");
+        assert_eq!(view.active[0].port, 1111);
+        assert_eq!(view.active[0].peer.as_deref(), Some("198.51.100.1"));
+        assert_eq!(view.active[0].proto, "HTTP/1.1");
+        assert_eq!(view.active[0].method, "GET");
+        assert_eq!(view.active[0].host, "app.test");
+        assert_eq!(view.active[0].path, "/a");
+        assert_eq!((view.active[0].up, view.active[0].down), (5, 7));
+        assert!(view.active[0].end.is_none());
+        assert!(view.active[0].result.is_none());
+        let json = serde_json::to_value(&view.active[0]).unwrap();
+        assert!(json.get("websocket").is_none());
+        assert!(json.get("end").is_none());
+
+        let filtered = stats.connections_snapshot("198.51.100");
+        assert_eq!((filtered.total, filtered.matched), (2, 1));
+        assert_eq!(filtered.active[0].ip, "192.0.2.1");
+        assert_eq!(stats.connections_snapshot("APP").matched, 0);
+        assert!(second > first);
+    }
+
+    #[test]
+    fn conn_snapshot_caps_active_at_five_hundred() {
+        let stats = TrafficStats::default();
+        for index in 0..501 {
+            stats.begin_conn(
+                ConnMeta {
+                    ip: format!("192.0.2.{}", index % 250).parse().unwrap(),
+                    ..ConnMeta::default()
+                },
+                1,
+            );
+        }
+        let view = stats.connections_snapshot("");
+        assert_eq!((view.total, view.matched), (501, 501));
+        assert_eq!(view.active.len(), 500);
+    }
+
+    #[test]
+    fn conn_history_records_long_and_killed_requests() {
+        let stats = TrafficStats::default();
+        let (short, _) = stats.begin_conn(ConnMeta::default(), 1);
+        stats.end_request(short);
+        assert!(stats.connections_snapshot("").history.is_empty());
+
+        let (long, _) = stats.begin_conn(ConnMeta::default(), 1);
+        std::thread::sleep(Duration::from_millis(1100));
+        stats.end_request(long);
+        let (killed, _) = stats.begin_conn(ConnMeta::default(), 1);
+        assert!(stats.close_request(killed));
+        stats.end_request(killed);
+        let view = stats.connections_snapshot("");
+        assert_eq!(view.history.len(), 2);
+        assert_eq!(view.history[0].result.as_deref(), Some("closed"));
+        assert_eq!(view.history[1].result.as_deref(), Some("done"));
+        assert!(view.history[0].end.is_some());
+        assert_eq!(view.closed, 1);
+    }
+
+    #[test]
+    fn conn_close_by_key_matches_ipv6_prefix() {
+        let stats = TrafficStats::default();
+        let addr: IpAddr = "2001:db8:1234::5".parse().unwrap();
+        let (first, _) = stats.begin_conn(
+            ConnMeta {
+                ip: addr,
+                ..ConnMeta::default()
+            },
+            1,
+        );
+        let (second, _) = stats.begin_conn(
+            ConnMeta {
+                ip: "2001:db8:1234::99".parse().unwrap(),
+                ..ConnMeta::default()
+            },
+            1,
+        );
+        assert!(stats.close_request(first));
+        assert_eq!(stats.close_by_key(&conn_limit_key(addr)), 1);
+        assert_eq!(stats.connections_snapshot("").closed, 2);
+        assert!(second > first);
     }
 
     #[test]
