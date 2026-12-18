@@ -1394,6 +1394,9 @@ impl Module {
             }) {
                 agg.ip_truncated = true;
             }
+            for (ip, start, upstream) in stats.active_requests() {
+                agg.add_active(ip, start, &id, upstream.as_deref(), want_ip);
+            }
         }
         let upstreams = if site_running {
             Self::topology_runtime_upstreams(
@@ -3690,6 +3693,8 @@ fn topo_rate() -> Value {
 #[derive(Default)]
 struct TopoIpAgg {
     nodes: BTreeSet<String>,
+    active: i32,
+    active_at: BTreeMap<String, i32>,
     last: i64,
 }
 
@@ -3734,6 +3739,33 @@ impl TopoAgg {
         }
     }
 
+    /// Go topology 的进行中请求：即使汇总地址已满也必须收录，并按站点与后端分别计数。
+    fn add_active(
+        &mut self,
+        ip: IpAddr,
+        start: i64,
+        site_id: &str,
+        upstream: Option<&str>,
+        want_ip: Option<IpAddr>,
+    ) {
+        if !self.ips.contains_key(&ip) && self.ips.len() >= TOPO_MAX_AGG_IPS && Some(ip) != want_ip
+        {
+            self.ip_truncated = true;
+            return;
+        }
+        let entry = self.ips.entry(ip).or_default();
+        entry.nodes.insert(site_id.to_owned());
+        entry.active += 1;
+        *entry.active_at.entry(site_id.to_owned()).or_default() += 1;
+        if let Some(upstream) = upstream {
+            entry.nodes.insert(upstream.to_owned());
+            *entry.active_at.entry(upstream.to_owned()).or_default() += 1;
+        }
+        if start > entry.last {
+            entry.last = start;
+        }
+    }
+
     fn finish_ips(&mut self, want_ip: Option<IpAddr>) -> (Vec<Value>, usize) {
         let mut list: Vec<Value> = self
             .ips
@@ -3741,17 +3773,30 @@ impl TopoAgg {
             .map(|(ip, item)| {
                 let mut nodes: Vec<String> = item.nodes.iter().cloned().collect();
                 nodes.sort();
-                json!({"ip": ip.to_string(), "nodes": nodes, "active": 0, "last": item.last})
+                let mut value = json!({
+                    "ip": ip.to_string(),
+                    "nodes": nodes,
+                    "active": item.active,
+                    "last": item.last,
+                });
+                if !item.active_at.is_empty() {
+                    value["activeAt"] = json!(item.active_at);
+                }
+                value
             })
             .collect();
         list.sort_by(|left, right| {
+            let left_active = left["active"].as_i64().unwrap_or(0);
+            let right_active = right["active"].as_i64().unwrap_or(0);
             let left_last = left["last"].as_i64().unwrap_or(0);
             let right_last = right["last"].as_i64().unwrap_or(0);
-            right_last.cmp(&left_last).then_with(|| {
-                left["ip"]
-                    .as_str()
-                    .unwrap_or("")
-                    .cmp(right["ip"].as_str().unwrap_or(""))
+            right_active.cmp(&left_active).then_with(|| {
+                right_last.cmp(&left_last).then_with(|| {
+                    left["ip"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(right["ip"].as_str().unwrap_or(""))
+                })
             })
         });
         let total = list.len();
@@ -5526,6 +5571,8 @@ mod tests {
         let now = runtime::now_ns() / 1_000_000_000 - 1;
         let visitor: IpAddr = "192.0.2.1".parse().unwrap();
         let action_ip: IpAddr = "192.0.2.2".parse().unwrap();
+        let stats = Arc::new(TrafficStats::default());
+        let active_id: u64;
         {
             let mut state = Module::lock(&module.state);
             state.started = true;
@@ -5547,7 +5594,6 @@ mod tests {
                 ..Listener::default()
             }];
 
-            let stats = Arc::new(TrafficStats::default());
             stats.note_request(visitor, now, 0);
             stats.note_down(now, 100);
             stats.record_request(
@@ -5558,7 +5604,11 @@ mod tests {
                 None,
                 runtime::now_minute(),
             );
-            state.site_traffic.insert("l1/app".into(), stats);
+            active_id = stats.begin_request(visitor, now);
+            stats.set_active_upstream(active_id, "u:l1/app/0".into());
+            state
+                .site_traffic
+                .insert("l1/app".into(), Arc::clone(&stats));
 
             let pool = Arc::new(UpstreamPool::new(&["http://10.0.0.1:80".into()], "").unwrap());
             pool.note_use(0, Some(visitor), now);
@@ -5609,8 +5659,23 @@ mod tests {
         assert_eq!(ips[0]["ip"].as_str(), Some("192.0.2.1"));
         assert_eq!(ips[0]["nodes"], json!(["s:l1/app", "u:l1/app/0"]));
         assert_eq!(ips[0]["last"].as_i64(), Some(now));
+        assert_eq!(ips[0]["active"].as_i64(), Some(1));
+        assert_eq!(ips[0]["activeAt"], json!({"s:l1/app": 1, "u:l1/app/0": 1}));
         assert_eq!(ips[1]["ip"].as_str(), Some("192.0.2.2"));
         assert_eq!(ips[1]["nodes"], json!(["a:l1/notfound"]));
+        assert_eq!(ips[1]["active"].as_i64(), Some(0));
+        assert!(ips[1]["activeAt"].is_null());
+
+        stats.end_request(active_id);
+        let after = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology",
+            "focus=l%3Al1&window=1",
+            json!({}),
+        )));
+        let after_ips = after["ips"].as_array().unwrap();
+        assert_eq!(after_ips[0]["active"].as_i64(), Some(0));
+        assert!(after_ips[0]["activeAt"].is_null());
     }
 
     #[test]

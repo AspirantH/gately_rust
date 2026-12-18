@@ -835,6 +835,13 @@ pub(crate) struct TrafficView {
     pub top_countries: Vec<TopItem>,
 }
 
+#[derive(Clone)]
+struct ActiveEntry {
+    ip: IpAddr,
+    start: i64,
+    upstream: Option<String>,
+}
+
 pub struct TrafficStats {
     requests: AtomicU64,
     active: AtomicU64,
@@ -845,6 +852,8 @@ pub struct TrafficStats {
     metrics: Mutex<SiteMetrics>,
     rate: RateRing,
     recent: RecentIps,
+    active_seq: AtomicU64,
+    active_reqs: Mutex<HashMap<u64, ActiveEntry>>,
 }
 
 impl Default for TrafficStats {
@@ -859,6 +868,8 @@ impl Default for TrafficStats {
             metrics: Mutex::new(SiteMetrics::default()),
             rate: RateRing::new(),
             recent: RecentIps::new(),
+            active_seq: AtomicU64::new(0),
+            active_reqs: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -874,12 +885,66 @@ impl TrafficStats {
     }
 
     /// 站点级活跃计数；请求数由 `record_request` 登记，避免与 `begin` 重复。
+    #[allow(dead_code)]
     pub(crate) fn begin_active(&self) {
         self.active.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn end_active(&self) {
         self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Go `connTracker.beginCtx`：登记一个进行中的请求，返回注销用的编号。
+    pub(crate) fn begin_request(&self, ip: IpAddr, sec: i64) -> u64 {
+        let id = self.active_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.active.fetch_add(1, Ordering::Relaxed);
+        self.active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                id,
+                ActiveEntry {
+                    ip,
+                    start: sec,
+                    upstream: None,
+                },
+            );
+        id
+    }
+
+    /// Go `connTracker.end`：注销请求；重复注销不会把活跃计数减到负数。
+    pub(crate) fn end_request(&self, id: u64) {
+        let removed = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id)
+            .is_some();
+        if removed {
+            self.active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Go `proxyAttempt.use`：把进行中的请求归到选中的后端节点。
+    pub(crate) fn set_active_upstream(&self, id: u64, node: String) {
+        if let Some(entry) = self
+            .active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(&id)
+        {
+            entry.upstream = Some(node);
+        }
+    }
+
+    pub(crate) fn active_requests(&self) -> Vec<(IpAddr, i64, Option<String>)> {
+        self.active_reqs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .map(|entry| (entry.ip, entry.start, entry.upstream.clone()))
+            .collect()
     }
 
     pub fn record_error(&self) {

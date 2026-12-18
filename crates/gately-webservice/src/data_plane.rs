@@ -203,6 +203,8 @@ pub fn forward(
 
 fn pick_untried(
     pool: &UpstreamPool,
+    key: &str,
+    active: Option<&RequestActive>,
     client_ip: Option<IpAddr>,
     now: i64,
     tried: &[usize],
@@ -220,11 +222,51 @@ fn pick_untried(
         let index = pool.pick(client_ip, now)?;
         if !tried.contains(&index) {
             pool.note_use(index, client_ip, now / 1_000_000_000);
+            if let Some(active) = active {
+                active.set_upstream(key, index);
+            }
             return Some(index);
         }
         pool.release(index);
     }
     None
+}
+
+/// 与 Go `siteHandler` 的后端池展开顺序一致，供活动请求定位后端节点编号。
+fn upstream_pool_keys(listener_key: &str, site: &Site, is_default: bool) -> Vec<String> {
+    let key = if is_default { "default" } else { &site.key };
+    let mut keys = vec![pool_key(listener_key, key, None, None)];
+    for location in &site.locations {
+        if !location.targets.is_empty() {
+            keys.push(pool_key(listener_key, key, None, Some(&location.prefix)));
+        }
+    }
+    for (index, route) in site.user_routes.iter().enumerate() {
+        if !route.targets.is_empty() {
+            keys.push(pool_key(listener_key, key, Some(index), None));
+        }
+    }
+    keys
+}
+
+#[derive(Clone)]
+pub(crate) struct RequestActive {
+    stats: Arc<TrafficStats>,
+    id: u64,
+    node_base: String,
+    pool_keys: Vec<String>,
+}
+
+impl RequestActive {
+    fn set_upstream(&self, key: &str, index: usize) {
+        let offset = self
+            .pool_keys
+            .iter()
+            .position(|item| item == key)
+            .unwrap_or(0);
+        self.stats
+            .set_active_upstream(self.id, format!("u:{}/{}", self.node_base, offset + index));
+    }
 }
 
 /// 一次请求的规划输入；重试时从同一份原始请求重新调用 `plan_proxy`，不叠加 location 前缀。
@@ -238,6 +280,8 @@ pub struct ProxyAttempt<'a> {
     pub https: bool,
     pub hop: Option<(AdminDest, &'a HopContext)>,
     pub pool: &'a UpstreamPool,
+    pub(crate) pool_key: String,
+    pub(crate) active: Option<RequestActive>,
     pub connect_timeout: Duration,
     pub response_timeout: Duration,
 }
@@ -257,7 +301,14 @@ impl ProxyAttempt<'_> {
         let mut last_error = ProxyError::Dial;
         while tried.len() < MAX_PROXY_ATTEMPTS {
             let now = now_ns();
-            let Some(index) = pick_untried(self.pool, client_ip, now, &tried) else {
+            let Some(index) = pick_untried(
+                self.pool,
+                &self.pool_key,
+                self.active.as_ref(),
+                client_ip,
+                now,
+                &tried,
+            ) else {
                 break;
             };
             tried.push(index);
@@ -320,7 +371,14 @@ impl ProxyAttempt<'_> {
         let mut last_error = ProxyError::Dial;
         while tried.len() < MAX_PROXY_ATTEMPTS {
             let now = now_ns();
-            let Some(index) = pick_untried(self.pool, client_ip, now, &tried) else {
+            let Some(index) = pick_untried(
+                self.pool,
+                &self.pool_key,
+                self.active.as_ref(),
+                client_ip,
+                now,
+                &tried,
+            ) else {
                 break;
             };
             tried.push(index);
@@ -617,6 +675,8 @@ impl ProxyHandler {
         site: &'a Site,
         location: Option<&'a Location>,
         pool: &'a UpstreamPool,
+        key: String,
+        active: Option<RequestActive>,
         request: &'a Request,
         host: &'a str,
         visitor_addr: &'a str,
@@ -636,6 +696,8 @@ impl ProxyHandler {
             https: client.https,
             hop: Some((dest, hop_context)),
             pool,
+            pool_key: key,
+            active,
             connect_timeout,
             response_timeout,
         }
@@ -676,9 +738,24 @@ impl HttpHandler for ProxyHandler {
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
+        let mut active_id = None;
+        let mut request_active = None;
         if let Some(site_stats) = &site_stats {
-            site_stats.begin_active();
+            let id = site_stats.begin_request(client.addr, start_sec);
             site_stats.note_request(client.addr, start_sec, incoming);
+            let is_default = std::ptr::eq(site, &snapshot.listener.default);
+            let node_key = if is_default {
+                "default".to_owned()
+            } else {
+                site.key.clone()
+            };
+            request_active = Some(RequestActive {
+                stats: Arc::clone(site_stats),
+                id,
+                node_base: format!("{}/{}", self.listener_key, node_key),
+                pool_keys: upstream_pool_keys(&self.listener_key, site, is_default),
+            });
+            active_id = Some(id);
         }
 
         let local_port = socket_addr_port(&listen).map_or(0, |addr| addr.port());
@@ -716,6 +793,8 @@ impl HttpHandler for ProxyHandler {
             site,
             location.as_ref(),
             &pool,
+            key.clone(),
+            request_active,
             &forwarded_request,
             host,
             &visitor_addr,
@@ -786,7 +865,9 @@ impl HttpHandler for ProxyHandler {
                 latency_ms,
                 now_minute(),
             );
-            site_stats.end_active();
+            if let Some(id) = active_id {
+                site_stats.end_request(id);
+            }
         }
         if let Some(traffic) = traffic {
             traffic.begin();
@@ -831,9 +912,24 @@ impl HttpHandler for ProxyHandler {
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
+        let mut active_id = None;
+        let mut request_active = None;
         if let Some(site_stats) = &site_stats {
-            site_stats.begin_active();
+            let id = site_stats.begin_request(client.addr, start_sec);
             site_stats.note_request(client.addr, start_sec, incoming);
+            let is_default = std::ptr::eq(site, &snapshot.listener.default);
+            let node_key = if is_default {
+                "default".to_owned()
+            } else {
+                site.key.clone()
+            };
+            request_active = Some(RequestActive {
+                stats: Arc::clone(site_stats),
+                id,
+                node_base: format!("{}/{}", self.listener_key, node_key),
+                pool_keys: upstream_pool_keys(&self.listener_key, site, is_default),
+            });
+            active_id = Some(id);
         }
         let hop_context = HopContext {
             listener_key: self.listener_key.clone(),
@@ -866,6 +962,8 @@ impl HttpHandler for ProxyHandler {
             site,
             location.as_ref(),
             &pool,
+            key.clone(),
+            request_active,
             &forwarded_request,
             host,
             &visitor_addr,
@@ -892,7 +990,9 @@ impl HttpHandler for ProxyHandler {
                         Some(started.elapsed().as_secs_f64() * 1000.0),
                         now_minute(),
                     );
-                    site_stats.end_active();
+                    if let Some(id) = active_id {
+                        site_stats.end_request(id);
+                    }
                 }
                 let encoded = gately_http::encode_response(&response, &request.method);
                 return Some(stream.write_all(&encoded));
@@ -987,7 +1087,9 @@ impl HttpHandler for ProxyHandler {
                         latency_ms,
                         now_minute(),
                     );
-                    site_stats.end_active();
+                    if let Some(id) = active_id {
+                        site_stats.end_request(id);
+                    }
                 }
                 if let Some(traffic) = traffic {
                     traffic.begin();
@@ -1007,7 +1109,9 @@ impl HttpHandler for ProxyHandler {
                         None,
                         now_minute(),
                     );
-                    site_stats.end_active();
+                    if let Some(id) = active_id {
+                        site_stats.end_request(id);
+                    }
                 }
                 return Some(Err(error));
             }
@@ -1141,6 +1245,35 @@ mod tests {
         };
         site.fill_defaults();
         site
+    }
+
+    #[test]
+    fn active_request_maps_location_pool_to_upstream_node() {
+        let mut test_site = site("http://10.0.0.1:80");
+        test_site.locations.push(Location {
+            prefix: "/api".into(),
+            targets: vec!["http://10.0.0.2:80".into()],
+            ..Location::default()
+        });
+        let stats = Arc::new(TrafficStats::default());
+        let id = stats.begin_request("192.0.2.1".parse().unwrap(), 123);
+        let active = RequestActive {
+            stats: Arc::clone(&stats),
+            id,
+            node_base: "l1/s1".into(),
+            pool_keys: upstream_pool_keys("l1", &test_site, false),
+        };
+        active.set_upstream(&pool_key("l1", "s1", None, Some("/api")), 0);
+        assert_eq!(
+            stats.active_requests(),
+            vec![(
+                "192.0.2.1".parse().unwrap(),
+                123,
+                Some("u:l1/s1/1".to_owned())
+            )]
+        );
+        stats.end_request(id);
+        assert!(stats.active_requests().is_empty());
     }
 
     fn fake_upstream(body: &[u8]) -> (SocketAddr, JoinHandle<()>) {
@@ -1282,6 +1415,8 @@ mod tests {
             https: false,
             hop: Some((AdminDest::Other, &hop_context)),
             pool: &pool,
+            pool_key: "l1/app/".into(),
+            active: None,
             connect_timeout: Duration::from_millis(200),
             response_timeout: Duration::from_millis(200),
         };
@@ -1308,6 +1443,8 @@ mod tests {
             https: false,
             hop: None,
             pool: &pool,
+            pool_key: "l1/app/".into(),
+            active: None,
             connect_timeout: Duration::from_secs(2),
             response_timeout: Duration::from_secs(2),
         };
@@ -1334,6 +1471,8 @@ mod tests {
             https: false,
             hop: None,
             pool: &timeout_pool,
+            pool_key: "l1/app/".into(),
+            active: None,
             connect_timeout: Duration::from_millis(200),
             response_timeout: Duration::from_millis(200),
         };
