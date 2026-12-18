@@ -42,19 +42,23 @@ pub(crate) struct LogQuery {
 }
 
 impl LogQuery {
+    #[allow(dead_code)]
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_with_lang(raw, Lang::ZhCN)
+    }
+
+    pub(crate) fn parse_with_lang(raw: &str, lang: Lang) -> Result<Self, String> {
         let query = parse_query(raw);
         Ok(Self {
             since: parse_seq(get(&query, "since"), "since")?,
             before: parse_seq(get(&query, "before"), "before")?,
             limit: parse_limit(get(&query, "limit"))?,
-            filter: LogFilter::parse(&query)?,
+            filter: LogFilter::parse_with_lang(&query, lang)?,
         })
     }
 }
 
 /// 日志接口共用的过滤条件，各条件之间为“且”的关系。
-#[derive(Default)]
 pub(crate) struct LogFilter {
     min_level: Option<u8>,
     source: String,
@@ -69,11 +73,38 @@ pub(crate) struct LogFilter {
     hide_admin: bool,
     from: Option<i64>,
     to: Option<i64>,
+    lang: Lang,
+}
+
+impl Default for LogFilter {
+    fn default() -> Self {
+        Self {
+            min_level: None,
+            source: String::new(),
+            terms: Vec::new(),
+            excludes: Vec::new(),
+            ip: None,
+            host: String::new(),
+            site: String::new(),
+            listener: String::new(),
+            statuses: Vec::new(),
+            hide_banned: false,
+            hide_admin: false,
+            from: None,
+            to: None,
+            lang: Lang::ZhCN,
+        }
+    }
 }
 
 /// 解析导出接口使用的过滤参数（不解析 `since`/`before`/`limit`）。
+#[allow(dead_code)]
 pub(crate) fn parse_filter(raw: &str) -> Result<LogFilter, String> {
-    LogFilter::parse(&parse_query(raw))
+    parse_filter_with_lang(raw, Lang::ZhCN)
+}
+
+pub(crate) fn parse_filter_with_lang(raw: &str, lang: Lang) -> Result<LogFilter, String> {
+    LogFilter::parse_with_lang(&parse_query(raw), lang)
 }
 
 /// 读取一个查询参数；重复参数取第一个，和 Go 版 `url.Values.Get` 一致。
@@ -82,7 +113,12 @@ pub(crate) fn query_value(raw: &str, key: &str) -> String {
 }
 
 impl LogFilter {
+    #[allow(dead_code)]
     fn parse(query: &HashMap<String, String>) -> Result<Self, String> {
+        Self::parse_with_lang(query, Lang::ZhCN)
+    }
+
+    fn parse_with_lang(query: &HashMap<String, String>, lang: Lang) -> Result<Self, String> {
         let level = get(query, "level");
         let min_level = match level {
             "" | "all" => None,
@@ -125,6 +161,7 @@ impl LogFilter {
             hide_admin: parse_bool(get(query, "hideAdmin")),
             from,
             to,
+            lang,
         })
     }
 
@@ -135,7 +172,11 @@ impl LogFilter {
                 return false;
             }
         }
-        if !self.source.is_empty() && !entry.source.eq_ignore_ascii_case(&self.source) {
+        if !self.source.is_empty()
+            && !entry.source.eq_ignore_ascii_case(&self.source)
+            && !(self.lang != Lang::ZhCN
+                && gately_i18n::tr(self.lang, &entry.source).eq_ignore_ascii_case(&self.source))
+        {
             return false;
         }
         if let Some(from) = self.from {
@@ -234,6 +275,19 @@ impl LogFilter {
         text.push_str(&entry.source);
         text.push('\n');
         text.push_str(&entry.message);
+        if self.lang != Lang::ZhCN {
+            // 用户在界面上看到的是译文；关键词既要能命中原文，也要能命中译文。
+            let source = gately_i18n::tr(self.lang, &entry.source);
+            if source != entry.source {
+                text.push('\n');
+                text.push_str(&source);
+            }
+            let message = gately_i18n::tr_lines(self.lang, &entry.message);
+            if message != entry.message {
+                text.push('\n');
+                text.push_str(&message);
+            }
+        }
         for (key, value) in &entry.fields {
             // 监听器 key 是内部随机串，界面上看不到，不参与关键词匹配。
             if key == FIELD_LISTENER {
@@ -1124,6 +1178,37 @@ mod tests {
         assert_eq!(translated.fields["site"], "Dynamic DNS");
         assert_eq!(entry.source, "动态域名");
         assert_eq!(translate_log_entry(Lang::ZhCN, &entry).source, "动态域名");
+    }
+
+    #[test]
+    fn translation_aware_filter_matches_original_and_translated_text() {
+        let entry = |seq: u64, source: &str, message: &str| LogEntry {
+            seq,
+            time: 1,
+            level: "info".to_owned(),
+            source: source.to_owned(),
+            message: message.to_owned(),
+            fields: HashMap::new(),
+        };
+        let entries = [
+            entry(1, "动态域名", "动态域名"),
+            entry(2, "request", "动态域名"),
+            entry(3, "request", "404 not found"),
+        ];
+        let count = |filter: LogFilter| {
+            entries
+                .iter()
+                .filter(|entry| filter.matches_with(entry, &|_| false))
+                .count()
+        };
+        let en = |raw: &str| parse_filter_with_lang(raw, Lang::En).unwrap();
+
+        assert_eq!(count(en("q=dynamic")), 2);
+        assert_eq!(count(en("q=404")), 1);
+        assert_eq!(count(en("source=Dynamic+DNS")), 1);
+        assert_eq!(count(en("source=%E5%8A%A8%E6%80%81%E5%9F%9F%E5%90%8D")), 1);
+        assert_eq!(count(parse_filter("q=dynamic").unwrap()), 0);
+        assert_eq!(count(parse_filter("source=Dynamic+DNS").unwrap()), 0);
     }
 
     #[test]

@@ -3660,7 +3660,8 @@ impl App {
     }
 
     fn logs_get(&self, buffer: &LogBuffer, name: &str, request: &Request) -> Response {
-        let query = match log_api::LogQuery::parse(&request.query) {
+        let lang = log_lang(request);
+        let query = match log_api::LogQuery::parse_with_lang(&request.query, lang) {
             Ok(query) => query,
             Err(message) => return json_error(400, &message),
         };
@@ -3670,7 +3671,6 @@ impl App {
                 query.filter.matches_with(entry, &|ip| store.banned(ip))
             });
         let redact = needs_log_redaction(request, name);
-        let lang = log_lang(request);
         for entry in &mut entries {
             if redact {
                 *entry = log_api::redact_log_entry(entry);
@@ -3692,12 +3692,12 @@ impl App {
         if format != "jsonl" && format != "csv" {
             return json_error(400, "format 参数无效，可选 jsonl 或 csv");
         }
-        let filter = match log_api::parse_filter(raw_query) {
+        let lang = Lang::parse(&log_api::query_value(raw_query, "lang"))
+            .unwrap_or_else(|| log_lang(request));
+        let filter = match log_api::parse_filter_with_lang(raw_query, lang) {
             Ok(filter) => filter,
             Err(message) => return json_error(400, &message),
         };
-        let lang = Lang::parse(&log_api::query_value(raw_query, "lang"))
-            .unwrap_or_else(|| log_lang(request));
         let store = gately_banlist::default_store();
         let mut entries = buffer.query_with_history(0, 0, 0, |entry| {
             filter.matches_with(entry, &|ip| store.banned(ip))
@@ -12070,6 +12070,61 @@ mod tests {
         let exported = String::from_utf8_lossy(&exported.body);
         assert!(exported.contains("\"message\":\"Dynamic DNS\""));
         assert!(exported.contains("\"password\":\"********\""));
+    }
+
+    #[test]
+    fn logs_filter_uses_request_language_and_export_lang_parameter() {
+        let mut opts = Options::new(temp_config_dir("logs-translation-filter"));
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        let app = App::new(opts).unwrap();
+        let logs = Arc::clone(app.module_logs("cron").unwrap());
+        logs.push("info", "动态域名", "动态域名");
+        logs.push("info", "request", "动态域名");
+        logs.push("info", "request", "404 not found");
+        let handler = AppHandler::new(app);
+
+        let get = |query: &str| {
+            let mut request = log_request("GET", "/api/cron/logs", query);
+            request
+                .headers
+                .push(("accept-language".to_owned(), "en".to_owned()));
+            let response = handler.handle(&request);
+            assert_eq!(response.status, 200);
+            serde_json::from_slice::<Value>(&response.body).unwrap()
+        };
+
+        let translated = get("q=dynamic");
+        assert_eq!(translated.as_array().unwrap().len(), 2);
+        assert!(translated
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["message"] == "Dynamic DNS"));
+
+        let original = get("q=404");
+        assert_eq!(original.as_array().unwrap().len(), 1);
+
+        let source = get("source=Dynamic+DNS");
+        assert_eq!(source.as_array().unwrap().len(), 1);
+        assert_eq!(source[0]["source"], "Dynamic DNS");
+
+        let mut export_request = log_request(
+            "GET",
+            "/api/cron/logs/export",
+            "format=jsonl&lang=en&q=dynamic",
+        );
+        export_request
+            .headers
+            .push(("accept-language".to_owned(), "zh-CN".to_owned()));
+        let exported = handler.handle(&export_request);
+        assert_eq!(exported.status, 200);
+        let exported = String::from_utf8_lossy(&exported.body);
+        assert_eq!(exported.lines().count(), 2);
+        assert!(exported.contains("\"message\":\"Dynamic DNS\""));
+        assert!(!exported.contains("404 not found"));
     }
 
     #[test]
