@@ -1256,64 +1256,254 @@ impl Module {
         response
     }
 
-    fn topology_snapshot_locked(state: &State, qps: f64, bps: f64) -> Value {
-        let mut requests = 0u64;
-        let mut active = 0u64;
-        for stats in state.traffic.values() {
+    fn topology_runtime_upstreams(
+        state: &State,
+        listener: &Listener,
+        site: &Site,
+        site_key: &str,
+        site_id: &str,
+    ) -> Vec<Value> {
+        let mut keys = vec![pool_key(&listener.key, site_key, None, None)];
+        for location in &site.locations {
+            if !location.targets.is_empty() {
+                keys.push(pool_key(
+                    &listener.key,
+                    site_key,
+                    None,
+                    Some(&location.prefix),
+                ));
+            }
+        }
+        for (index, route) in site.user_routes.iter().enumerate() {
+            if !route.targets.is_empty() {
+                keys.push(pool_key(&listener.key, site_key, Some(index), None));
+            }
+        }
+        let base = site_id.strip_prefix("s:").unwrap_or(site_id);
+        let mut out = Vec::new();
+        for key in keys {
+            let Some(pool) = state.pools.get(&key) else {
+                continue;
+            };
+            for upstream in pool.status() {
+                let mut value = json!({
+                    "id": format!("u:{base}/{}", out.len()),
+                    "url": upstream.url,
+                    "weight": upstream.weight,
+                    "conns": upstream.conns,
+                    "requests": upstream.requests,
+                    "bytes": upstream.bytes,
+                    "healthy": upstream.healthy,
+                    "rate": topo_rate(),
+                });
+                if !upstream.scope.is_empty() {
+                    value["scope"] = json!(upstream.scope);
+                }
+                if !upstream.match_.is_empty() {
+                    value["match"] = json!(upstream.match_);
+                }
+                if upstream.backup {
+                    value["backup"] = json!(true);
+                }
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    fn topology_site_snapshot(
+        state: &State,
+        listener: &Listener,
+        site: &Site,
+        is_default: bool,
+        listener_running: bool,
+    ) -> Value {
+        let key = if is_default { "default" } else { &site.key };
+        let id = format!("s:{}/{}", listener.key, key);
+        let site_running = listener_running && site.enable;
+        let stats = if site_running {
+            state.site_traffic.get(&format!("{}/{}", listener.key, key))
+        } else {
+            None
+        };
+        let zero_status = json!({"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0});
+        let zero_blocked = json!({"ban": 0, "ip": 0, "country": 0, "rateLimit": 0, "waf": 0});
+        let (requests, active, errors, status, blocked) = if let Some(stats) = stats {
             let snapshot = stats.snapshot();
-            requests = requests.saturating_add(snapshot["requests"].as_u64().unwrap_or(0));
-            active = active.saturating_add(snapshot["active"].as_u64().unwrap_or(0));
-        }
-        let listeners: Vec<Value> = state
-            .cfg
-            .listeners
-            .iter()
-            .map(|listener| {
-                let error = state.errors.get(&listener.key).cloned().unwrap_or_default();
+            let counts = stats.status_counts();
+            (
+                snapshot["requests"].as_u64().unwrap_or(0),
+                snapshot["active"].as_u64().unwrap_or(0),
+                snapshot["errors"].as_u64().unwrap_or(0),
                 json!({
-                    "id": format!("l:{}", listener.key),
-                    "key": listener.key,
-                    "name": listener.name,
-                    "enable": listener.enable,
-                    "running": state.started && listener.enable && error.is_empty(),
-                    "error": error,
-                    "port": listener.port,
-                    "requests": 0,
-                    "active": 0,
-                    "rate": {"qps": 0.0, "bps": 0.0},
-                    "sites": listener.sites.iter().map(|site| json!({
-                        "id": format!("s:{}/{}", listener.key, site.key),
-                        "key": site.key,
-                        "name": site.label(),
-                        "enable": site.enable,
-                        "type": site.type_,
-                        "requests": 0,
-                        "active": 0,
-                        "rate": {"qps": 0.0, "bps": 0.0},
-                        "upstreams": [],
-                    })).collect::<Vec<_>>(),
-                    "actions": [],
-                })
-            })
-            .collect();
-        let mut upstreams = Vec::new();
-        for pool in state.pools.values() {
-            upstreams.extend(pool.status());
-        }
-        json!({
-            "time": 0,
-            "window": 10,
-            "enabled": state.started && state.cfg.settings.enable,
+                    "2xx": counts[2], "3xx": counts[3], "4xx": counts[4], "5xx": counts[5],
+                }),
+                stats.blocked_value(),
+            )
+        } else {
+            (0, 0, 0, zero_status, zero_blocked)
+        };
+        let upstreams = if site_running {
+            Self::topology_runtime_upstreams(state, listener, site, key, &id)
+        } else {
+            topology_config_upstreams(site, &id)
+        };
+        let mut value = json!({
+            "id": id,
+            "key": key,
+            "name": site.label(),
+            "type": site.type_,
+            "domains": site.domains,
+            "enable": site.enable,
+            "running": site_running,
+            "accessLog": site.access_log,
             "requests": requests,
             "active": active,
+            "errors": errors,
+            "closed": 0,
+            "rate": topo_rate(),
+            "status": status,
+            "blocked": blocked,
+            "guards": topology_site_guards(site),
+            "upstreams": upstreams,
+        });
+        {
+            let object = value.as_object_mut().unwrap();
+            if !site.group.is_empty() {
+                object.insert("group".into(), json!(site.group));
+            }
+            if is_default {
+                object.insert("default".into(), json!(true));
+            }
+            let target = topology_site_target(site);
+            if !target.is_empty() {
+                object.insert("target".into(), json!(target));
+            }
+        }
+        value
+    }
+
+    fn topology_snapshot_locked(
+        state: &State,
+        qps: f64,
+        bps: f64,
+        now: i64,
+        focus: String,
+        window: usize,
+    ) -> Value {
+        let mut total_requests = 0u64;
+        let mut total_active = 0u64;
+        let mut listeners = Vec::new();
+        for listener in &state.cfg.listeners {
+            let error = state.errors.get(&listener.key).cloned().unwrap_or_default();
+            let running = state.started && listener.enable && error.is_empty();
+            let mut listener_requests = 0u64;
+            let mut listener_active = 0u64;
+            let mut sites = Vec::new();
+            for site in &listener.sites {
+                let value = Self::topology_site_snapshot(state, listener, site, false, running);
+                listener_requests =
+                    listener_requests.saturating_add(value["requests"].as_u64().unwrap_or(0));
+                listener_active =
+                    listener_active.saturating_add(value["active"].as_u64().unwrap_or(0));
+                sites.push(value);
+            }
+            if listener.default.enable {
+                let value =
+                    Self::topology_site_snapshot(state, listener, &listener.default, true, running);
+                listener_requests =
+                    listener_requests.saturating_add(value["requests"].as_u64().unwrap_or(0));
+                listener_active =
+                    listener_active.saturating_add(value["active"].as_u64().unwrap_or(0));
+                sites.push(value);
+            }
+
+            let (redirect, not_found) = state
+                .actions
+                .get(&listener.key)
+                .map(|actions| actions.counts())
+                .unwrap_or_default();
+            let mut actions = Vec::new();
+            if running
+                && listener.tls
+                && (listener.plain_http == "redirect"
+                    || (listener.http_port > 0 && listener.http_port_mode == "redirect"))
+            {
+                actions.push(json!({
+                    "id": format!("a:{}/redirect", listener.key),
+                    "kind": "redirect",
+                    "requests": redirect,
+                    "rate": topo_rate(),
+                }));
+            }
+            if running && !listener.default.enable {
+                actions.push(json!({
+                    "id": format!("a:{}/notfound", listener.key),
+                    "kind": "notFound",
+                    "requests": not_found,
+                    "rate": topo_rate(),
+                }));
+            }
+            for action in &actions {
+                listener_requests =
+                    listener_requests.saturating_add(action["requests"].as_u64().unwrap_or(0));
+            }
+            total_requests = total_requests.saturating_add(listener_requests);
+            total_active = total_active.saturating_add(listener_active);
+
+            let mut value = json!({
+                "id": format!("l:{}", listener.key),
+                "key": listener.key,
+                "name": listener.name,
+                "enable": listener.enable,
+                "running": running,
+                "error": error,
+                "network": listener.network,
+                "listenIp": listener.listen_ip,
+                "port": listener.port,
+                "tls": listener.tls,
+                "http3": listener.http3,
+                "plainHttp": listener.plain_http,
+                "httpPort": listener.http_port,
+                "httpPortMode": listener.http_port_mode,
+                "proxyProtocol": listener.accept_proxy_protocol,
+                "requests": listener_requests,
+                "active": listener_active,
+                "rate": topo_rate(),
+                "sites": sites,
+                "actions": actions,
+            });
+            {
+                let object = value.as_object_mut().unwrap();
+                if error.is_empty() {
+                    object.remove("error");
+                }
+                if listener.http_port == 0 {
+                    object.remove("httpPort");
+                }
+                if listener.http_port_mode.is_empty() {
+                    object.remove("httpPortMode");
+                }
+            }
+            listeners.push(value);
+        }
+
+        let mut value = json!({
+            "time": now,
+            "window": window,
+            "enabled": state.cfg.settings.enable,
+            "requests": total_requests,
+            "active": total_active,
             "rate": {"qps": qps, "bps": bps, "upBps": 0.0, "qps60": qps},
             "listeners": listeners,
-            "upstreams": upstreams,
-            "actions": [],
             "ips": [],
-            "ipTotal": state.traffic.len(),
+            "ipTotal": 0,
             "ipTruncated": false,
-        })
+        });
+        if !focus.is_empty() {
+            value["focus"] = json!(focus);
+        }
+        value
     }
 
     fn stop_replay_sampler(&self) {
@@ -1405,7 +1595,14 @@ impl Module {
                         let seconds = runtime::now_ns() / 1_000_000_000;
                         let stamp = (seconds + REPLAY_STEP / 2) / REPLAY_STEP * REPLAY_STEP;
                         Some((
-                            Module::topology_snapshot_locked(&state, qps, bps),
+                            Module::topology_snapshot_locked(
+                                &state,
+                                qps,
+                                bps,
+                                seconds,
+                                String::new(),
+                                10,
+                            ),
                             summary,
                             stamp,
                             requests,
@@ -1429,9 +1626,28 @@ impl Module {
             .unwrap_or_else(|error| error.into_inner()) = Some(handle);
     }
 
-    fn handle_topology(&self) -> Response {
+    fn handle_topology(&self, request: &Request) -> Response {
+        let focus = topo_clip(
+            &query_param_decoded(request, "focus").unwrap_or_default(),
+            512,
+        );
+        if let Some(ip) = query_param_decoded(request, "ip") {
+            if !ip.trim().is_empty() && ip.parse::<IpAddr>().is_err() {
+                return json_error(400, "IP 地址无效");
+            }
+        }
+        let window = match query_param_decoded(request, "window") {
+            Some(value) if !value.trim().is_empty() => match value.parse::<i64>() {
+                Ok(value) if (1..=60).contains(&value) => value as usize,
+                _ => return json_error(400, "统计时间段无效"),
+            },
+            _ => 10,
+        };
+        let now = runtime::now_ns() / 1_000_000_000;
         let state = Self::lock(&self.state);
-        json_response(Self::topology_snapshot_locked(&state, 0.0, 0.0))
+        json_response(Self::topology_snapshot_locked(
+            &state, 0.0, 0.0, now, focus, window,
+        ))
     }
 
     fn handle_replay(&self, request: &Request, action: &str) -> Response {
@@ -3192,6 +3408,113 @@ fn json_error(status: u16, message: impl Into<String>) -> Response {
     Response::json(status, json!({"error": message.into()}).to_string())
 }
 
+fn topo_clip(value: &str, limit: usize) -> String {
+    value.chars().take(limit).collect()
+}
+
+fn topo_rate() -> Value {
+    json!({"qps": 0.0, "bps": 0.0, "upBps": 0.0, "qps60": 0.0})
+}
+
+fn topology_site_guards(site: &Site) -> Vec<String> {
+    let mut guards = Vec::new();
+    if site.type_ == config::TYPE_CLOSE {
+        return guards;
+    }
+    if site.basic_auth || site.web_auth || !site.forward_auth.url.is_empty() {
+        guards.push("auth".to_owned());
+    }
+    if !site.waf.is_empty() {
+        guards.push("waf".to_owned());
+    }
+    if !site.ip_mode.is_empty() || !site.ip_deny_list.is_empty() || !site.ip_deny_sets.is_empty() {
+        guards.push("ip".to_owned());
+    }
+    if !site.country_mode.is_empty() && !site.countries.is_empty() {
+        guards.push("country".to_owned());
+    }
+    if site.rate_limit.enable {
+        guards.push("rateLimit".to_owned());
+    }
+    if site.deny_close {
+        guards.push("denyClose".to_owned());
+    }
+    guards
+}
+
+fn topology_site_target(site: &Site) -> String {
+    match site.type_.as_str() {
+        config::TYPE_REDIRECT => topo_clip(&site.redirect_to, 256),
+        config::TYPE_STATIC => topo_clip(&site.root, 256),
+        config::TYPE_TEXT => site.status_code.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn topology_config_upstreams(site: &Site, site_id: &str) -> Vec<Value> {
+    if site.type_ == config::TYPE_CLOSE
+        || (site.type_ != config::TYPE_PROXY && site.user_routes.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut targets: Vec<(&str, &str, String)> = Vec::new();
+    if site.type_ == config::TYPE_PROXY {
+        targets.extend(
+            site.targets
+                .iter()
+                .map(|target| (target.as_str(), "", String::new())),
+        );
+    }
+    for location in &site.locations {
+        if !location.targets.is_empty() {
+            targets.extend(
+                location
+                    .targets
+                    .iter()
+                    .map(|target| (target.as_str(), "location", location.prefix.clone())),
+            );
+        }
+    }
+    for route in &site.user_routes {
+        if !route.targets.is_empty() {
+            let matched = route.users.join(",");
+            targets.extend(
+                route
+                    .targets
+                    .iter()
+                    .map(|target| (target.as_str(), "user", matched.clone())),
+            );
+        }
+    }
+    let base = site_id.strip_prefix("s:").unwrap_or(site_id);
+    let mut out = Vec::new();
+    for (target, scope, matched) in targets {
+        let Ok(spec) = runtime::parse_upstream(target) else {
+            continue;
+        };
+        let mut value = json!({
+            "id": format!("u:{base}/{}", out.len()),
+            "url": spec.display_url,
+            "weight": spec.weight,
+            "conns": 0,
+            "requests": 0,
+            "bytes": 0,
+            "rate": topo_rate(),
+        });
+        if !scope.is_empty() {
+            value["scope"] = json!(scope);
+        }
+        if !matched.is_empty() {
+            value["match"] = json!(matched);
+        }
+        if spec.backup {
+            value["backup"] = json!(true);
+        }
+        out.push(value);
+    }
+    out
+}
+
 #[derive(serde::Deserialize)]
 struct BuiltinIcon {
     id: String,
@@ -3522,7 +3845,7 @@ impl ModuleTrait for Module {
             }
             ("GET", ["stats"]) => Some(self.handle_stats(request)),
             ("GET", ["metrics"]) => Some(self.handle_metrics()),
-            ("GET", ["topology"]) => Some(self.handle_topology()),
+            ("GET", ["topology"]) => Some(self.handle_topology(request)),
             ("GET", ["topology", "replay"]) => Some(self.handle_replay(request, "index")),
             ("GET", ["topology", "replay", "frame"]) => Some(self.handle_replay(request, "frame")),
             ("PUT", ["topology", "replay", "settings"]) => {
@@ -4521,6 +4844,284 @@ mod tests {
         let topology = json_body(module.handle(&Request::new("GET", "/api/webservice/topology")));
         assert_eq!(topology["listeners"].as_array().unwrap().len(), 1);
         module.stop().unwrap();
+    }
+
+    #[test]
+    fn topology_counts_and_nodes_match_go() {
+        let module = setup();
+        let now = runtime::now_ns() / 1_000_000_000;
+        let minute = runtime::now_minute();
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+
+            let mut app = Site {
+                key: "app".into(),
+                name: "App".into(),
+                enable: true,
+                group: "web".into(),
+                type_: config::TYPE_PROXY.into(),
+                targets: vec!["http://10.0.0.1:80".into()],
+                locations: vec![config::Location {
+                    prefix: "/api".into(),
+                    targets: vec!["http://10.0.0.2:80".into()],
+                    ..config::Location::default()
+                }],
+                user_routes: vec![config::UserRoute {
+                    users: vec!["alice".into(), "bob".into()],
+                    targets: vec!["http://10.0.0.3:80".into()],
+                }],
+                basic_auth: true,
+                waf: "captcha".into(),
+                rate_limit: config::RateLimit {
+                    enable: true,
+                    ..config::RateLimit::default()
+                },
+                access_log: true,
+                ..Site::default()
+            };
+            app.fill_defaults();
+
+            let mut text = Site {
+                key: "text".into(),
+                name: "Text".into(),
+                enable: false,
+                type_: config::TYPE_TEXT.into(),
+                status_code: 418,
+                basic_auth: true,
+                waf: "captcha".into(),
+                ip_deny_list: vec!["192.0.2.9".into()],
+                country_mode: "allow".into(),
+                countries: vec!["CN".into()],
+                deny_close: true,
+                rate_limit: config::RateLimit {
+                    enable: true,
+                    ..config::RateLimit::default()
+                },
+                locations: vec![config::Location {
+                    prefix: "/ignored".into(),
+                    targets: vec!["http://10.0.0.9:80".into()],
+                    ..config::Location::default()
+                }],
+                ..Site::default()
+            };
+            text.fill_defaults();
+
+            let mut fallback = Site {
+                key: "fallback".into(),
+                name: "Fallback".into(),
+                enable: true,
+                type_: config::TYPE_TEXT.into(),
+                status_code: 404,
+                ..Site::default()
+            };
+            fallback.fill_defaults();
+
+            state.cfg.listeners = vec![
+                Listener {
+                    key: "l1".into(),
+                    name: "web".into(),
+                    enable: true,
+                    network: "tcp".into(),
+                    port: 8080,
+                    sites: vec![app, text],
+                    default: Site::default(),
+                    ..Listener::default()
+                },
+                Listener {
+                    key: "l2".into(),
+                    name: "fallback".into(),
+                    enable: true,
+                    network: "tcp".into(),
+                    port: 8081,
+                    default: fallback,
+                    ..Listener::default()
+                },
+            ];
+
+            let app_stats = Arc::new(TrafficStats::default());
+            for (ip, status) in [
+                ("192.0.2.1", 200),
+                ("192.0.2.1", 404),
+                ("192.0.2.2", 500),
+                ("192.0.2.3", 200),
+            ] {
+                app_stats.record_request(ip, status, 0, 10, None, minute);
+            }
+            app_stats.record_error();
+            for _ in 0..3 {
+                app_stats.begin_active();
+            }
+            app_stats.block("ip");
+            app_stats.block("waf");
+            state.site_traffic.insert("l1/app".into(), app_stats);
+
+            let fallback_stats = Arc::new(TrafficStats::default());
+            fallback_stats.record_request("192.0.2.4", 404, 0, 5, None, minute);
+            fallback_stats.begin_active();
+            state
+                .site_traffic
+                .insert("l2/default".into(), fallback_stats);
+
+            let base = Arc::new(UpstreamPool::new(&["http://10.0.0.1:80".into()], "").unwrap());
+            base.pick(None, now);
+            base.record_bytes(0, 10);
+            let location = Arc::new(
+                UpstreamPool::new(&["http://10.0.0.2:80".into()], "")
+                    .unwrap()
+                    .with_scope("location", "/api"),
+            );
+            location.pick(None, now);
+            location.record_bytes(0, 20);
+            location.set_down(0, true, now);
+            let user = Arc::new(
+                UpstreamPool::new(&["http://10.0.0.3:80".into()], "")
+                    .unwrap()
+                    .with_scope("user", "alice,bob"),
+            );
+            user.pick(None, now);
+            user.record_bytes(0, 30);
+            state.pools.insert(pool_key("l1", "app", None, None), base);
+            state
+                .pools
+                .insert(pool_key("l1", "app", None, Some("/api")), location);
+            state
+                .pools
+                .insert(pool_key("l1", "app", Some(0), None), user);
+
+            let actions = Arc::new(runtime::ListenerActions::default());
+            for _ in 0..4 {
+                actions.record_not_found();
+            }
+            state.actions.insert("l1".into(), actions);
+        }
+
+        let view = json_body(module.handle(&Request::new("GET", "/api/webservice/topology")));
+        assert_eq!(view["enabled"].as_bool(), Some(true));
+        assert_eq!(view["window"].as_u64(), Some(10));
+        assert!(view["time"].as_i64().unwrap() > 0);
+        assert_eq!(view["requests"].as_u64(), Some(9));
+        assert_eq!(view["active"].as_u64(), Some(4));
+        assert_eq!(view["ips"].as_array().unwrap().len(), 0);
+        assert_eq!(view["ipTotal"].as_u64(), Some(0));
+        assert!(view["focus"].is_null());
+
+        let listeners = view["listeners"].as_array().unwrap();
+        assert_eq!(listeners.len(), 2);
+        let listener = &listeners[0];
+        assert_eq!(listener["id"].as_str(), Some("l:l1"));
+        assert_eq!(listener["network"].as_str(), Some("tcp"));
+        assert_eq!(listener["running"].as_bool(), Some(true));
+        assert_eq!(listener["requests"].as_u64(), Some(8));
+        assert_eq!(listener["active"].as_u64(), Some(3));
+        assert!(listener["error"].is_null());
+        assert!(listener["httpPort"].is_null());
+        assert!(listener["httpPortMode"].is_null());
+
+        let fallback_listener = &listeners[1];
+        assert_eq!(fallback_listener["id"].as_str(), Some("l:l2"));
+        assert_eq!(fallback_listener["requests"].as_u64(), Some(1));
+        assert_eq!(fallback_listener["active"].as_u64(), Some(1));
+        assert_eq!(fallback_listener["actions"].as_array().unwrap().len(), 0);
+
+        let actions = listener["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["id"].as_str(), Some("a:l1/notfound"));
+        assert_eq!(actions[0]["kind"].as_str(), Some("notFound"));
+        assert_eq!(actions[0]["requests"].as_u64(), Some(4));
+
+        let sites = listener["sites"].as_array().unwrap();
+        assert_eq!(sites.len(), 2);
+        let app = &sites[0];
+        assert_eq!(app["id"].as_str(), Some("s:l1/app"));
+        assert_eq!(app["group"].as_str(), Some("web"));
+        assert_eq!(app["running"].as_bool(), Some(true));
+        assert_eq!(app["requests"].as_u64(), Some(4));
+        assert_eq!(app["active"].as_u64(), Some(3));
+        assert_eq!(app["errors"].as_u64(), Some(1));
+        assert_eq!(app["status"]["2xx"].as_u64(), Some(2));
+        assert_eq!(app["status"]["3xx"].as_u64(), Some(0));
+        assert_eq!(app["status"]["4xx"].as_u64(), Some(1));
+        assert_eq!(app["status"]["5xx"].as_u64(), Some(1));
+        assert_eq!(app["blocked"]["ban"].as_u64(), Some(0));
+        assert_eq!(app["blocked"]["ip"].as_u64(), Some(1));
+        assert_eq!(app["blocked"]["waf"].as_u64(), Some(1));
+        assert_eq!(app["accessLog"].as_bool(), Some(true));
+        assert_eq!(app["guards"], json!(["auth", "waf", "rateLimit"]));
+
+        let upstreams = app["upstreams"].as_array().unwrap();
+        assert_eq!(upstreams.len(), 3);
+        assert_eq!(upstreams[0]["id"].as_str(), Some("u:l1/app/0"));
+        assert_eq!(upstreams[0]["url"].as_str(), Some("http://10.0.0.1:80"));
+        assert!(upstreams[0]["scope"].is_null());
+        assert!(upstreams[0]["match"].is_null());
+        assert_eq!(upstreams[0]["healthy"].as_bool(), Some(true));
+        assert_eq!(upstreams[0]["conns"].as_i64(), Some(1));
+        assert_eq!(upstreams[0]["requests"].as_i64(), Some(1));
+        assert_eq!(upstreams[0]["bytes"].as_i64(), Some(10));
+        assert_eq!(upstreams[1]["id"].as_str(), Some("u:l1/app/1"));
+        assert_eq!(upstreams[1]["scope"].as_str(), Some("location"));
+        assert_eq!(upstreams[1]["match"].as_str(), Some("/api"));
+        assert_eq!(upstreams[1]["healthy"].as_bool(), Some(false));
+        assert_eq!(upstreams[2]["id"].as_str(), Some("u:l1/app/2"));
+        assert_eq!(upstreams[2]["scope"].as_str(), Some("user"));
+        assert_eq!(upstreams[2]["match"].as_str(), Some("alice,bob"));
+
+        let text = &sites[1];
+        assert_eq!(text["id"].as_str(), Some("s:l1/text"));
+        assert_eq!(text["target"].as_str(), Some("418"));
+        assert_eq!(text["running"].as_bool(), Some(false));
+        assert_eq!(text["requests"].as_u64(), Some(0));
+        assert_eq!(text["upstreams"].as_array().unwrap().len(), 0);
+        let guards = text["guards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            guards,
+            vec!["auth", "waf", "ip", "country", "rateLimit", "denyClose"]
+        );
+
+        let fallback_sites = fallback_listener["sites"].as_array().unwrap();
+        assert_eq!(fallback_sites.len(), 1);
+        let fallback = &fallback_sites[0];
+        assert_eq!(fallback["id"].as_str(), Some("s:l2/default"));
+        assert_eq!(fallback["key"].as_str(), Some("default"));
+        assert_eq!(fallback["default"].as_bool(), Some(true));
+        assert_eq!(fallback["target"].as_str(), Some("404"));
+        assert_eq!(fallback["requests"].as_u64(), Some(1));
+        assert_eq!(fallback["active"].as_u64(), Some(1));
+        assert_eq!(fallback["upstreams"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn topology_query_validation_and_focus() {
+        let module = setup();
+        for query in ["window=0", "window=61", "window=abc", "ip=not-an-ip"] {
+            let response = module
+                .handle(&query_request(
+                    "GET",
+                    "/api/webservice/topology",
+                    query,
+                    json!({}),
+                ))
+                .unwrap();
+            assert_eq!(response.status, 400);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert!(body["error"].as_str().is_some());
+        }
+        let view = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology",
+            "focus=s%3Al1%2Fapp&window=1&ip=192.0.2.1",
+            json!({}),
+        )));
+        assert_eq!(view["window"].as_u64(), Some(1));
+        assert_eq!(view["focus"].as_str(), Some("s:l1/app"));
+        assert_eq!(view["listeners"].as_array().unwrap().len(), 0);
     }
 
     #[test]
