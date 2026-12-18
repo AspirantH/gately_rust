@@ -55,6 +55,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -158,7 +159,7 @@ impl Default for State {
             replay: ReplayRing::new(1),
             bans: Vec::new(),
             connections: Vec::new(),
-            geoip: json!({"available": false, "path": ""}),
+            geoip: json!({"loaded": false}),
             started: false,
         }
     }
@@ -1912,7 +1913,10 @@ impl Module {
         match action {
             "info" => json_response(state.geoip.clone()),
             "delete" => {
-                state.geoip = json!({"available": false, "path": ""});
+                if let Some(store) = &state.store {
+                    let _ = fs::remove_file(store.dir().join("geoip").join("country.mmdb"));
+                }
+                state.geoip = json!({"loaded": false});
                 json_response(state.geoip.clone())
             }
             "upload" | "download" => placeholder(&format!("geoip/{action}")),
@@ -5847,6 +5851,35 @@ mod tests {
         }
         let sources: Vec<String> = gately_module::LogSourcer::log_sources(&module);
         assert_eq!(sources, expected);
+    }
+
+    #[test]
+    fn geoip_info_matches_contract_zero_value() {
+        let module = setup();
+        let response = module
+            .handle(&request("GET", "/api/webservice/geoip", json!({})))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(Some(response)), json!({"loaded": false}));
+    }
+
+    #[test]
+    fn geoip_delete_removes_database_file() {
+        let module = setup();
+        let dir = {
+            let state = Module::lock(&module.state);
+            state.store.as_ref().unwrap().dir().to_path_buf()
+        };
+        let path = dir.join("geoip").join("country.mmdb");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"stub").unwrap();
+
+        let response = module
+            .handle(&request("DELETE", "/api/webservice/geoip", json!({})))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(Some(response)), json!({"loaded": false}));
+        assert!(!path.exists());
     }
 
     #[test]
