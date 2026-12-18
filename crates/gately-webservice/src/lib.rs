@@ -44,7 +44,9 @@ pub use runtime::{
 use gately_config::Store;
 use gately_http::REMOTE_ADDR_HEADER;
 use gately_iplist as iplist;
-use gately_logbuf::LogBuffer;
+use gately_logbuf::{
+    parse_keywords, parse_status, valid_level, FieldCond, Filter, IpMatcher, LogBuffer,
+};
 use gately_module::{
     Env, LogSourcer, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
     Summarizer,
@@ -2294,35 +2296,69 @@ impl Module {
             return json_response(json!({"lines": [], "sources": []}));
         };
         match action {
-            "list" => json_response(serde_json::to_value(logs.lines(500)).unwrap_or(Value::Null)),
+            "list" => {
+                let since = match parse_log_seq(request, "since") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let before = match parse_log_seq(request, "before") {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let limit = match parse_log_limit(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let filter = match parse_log_filter(request, &state) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let lines = match filter {
+                    Some(filter) => logs.query(since, before, limit, |entry| filter.matches(entry)),
+                    None => logs.query(since, before, limit, |_| true),
+                };
+                json_response(serde_json::to_value(lines).unwrap_or(Value::Null))
+            }
             "sources" => json_response(serde_json::to_value(logs.sources()).unwrap_or(Value::Null)),
             "delete" => {
                 logs.clear();
                 json_response(json!({"ok": true}))
             }
             "export" => {
-                let format = query_param(request, "format").unwrap_or("jsonl");
-                let lines = logs.lines(usize::MAX);
-                let body = match format {
-                    "csv" => {
-                        let mut text = "seq,time,level,source,message\n".to_owned();
-                        for line in lines {
-                            text.push_str(&format!(
-                                "{},{},{},{},{}\n",
-                                line.seq,
-                                line.time,
-                                line.level,
-                                line.source,
-                                line.message.replace('"', "\"\"")
-                            ));
-                        }
-                        text
+                let format = query_param_decoded(request, "format")
+                    .unwrap_or_else(|| "jsonl".to_owned())
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(format.as_str(), "jsonl" | "csv") {
+                    return json_error(400, "format 参数无效，可选 jsonl 或 csv");
+                }
+                let filter = match parse_log_filter(request, &state) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let lines = match filter {
+                    Some(filter) => logs.query(0, 0, 0, |entry| filter.matches(entry)),
+                    None => logs.query(0, 0, 0, |_| true),
+                };
+                let body = if format == "csv" {
+                    let mut text = "seq,time,level,source,message\n".to_owned();
+                    for line in lines {
+                        text.push_str(&format!(
+                            "{},{},{},{},{}\n",
+                            line.seq,
+                            line.time,
+                            line.level,
+                            line.source,
+                            line.message.replace('"', "\"\"")
+                        ));
                     }
-                    _ => lines
+                    text
+                } else {
+                    lines
                         .iter()
                         .map(|line| serde_json::to_string(line).unwrap_or_default())
                         .collect::<Vec<_>>()
-                        .join("\n"),
+                        .join("\n")
                 };
                 Response::text(200, body)
             }
@@ -3268,6 +3304,158 @@ fn query_param_decoded(request: &Request, name: &str) -> Option<String> {
             None
         }
     })
+}
+
+fn parse_log_seq(request: &Request, name: &str) -> Result<u64, Response> {
+    let raw = query_param_decoded(request, name).unwrap_or_default();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    raw.parse::<u64>()
+        .map_err(|_| json_error(400, format!("{name} 参数无效")))
+}
+
+fn parse_log_limit(request: &Request) -> Result<usize, Response> {
+    let raw = query_param_decoded(request, "limit").unwrap_or_default();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    match raw.parse::<i64>() {
+        Ok(value) if value >= 0 => Ok(usize::try_from(value).unwrap_or(usize::MAX)),
+        _ => Err(json_error(400, "limit 参数无效")),
+    }
+}
+
+fn log_bool_param(value: &str) -> bool {
+    let value = value.trim();
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+fn system_time_millis(value: SystemTime) -> i64 {
+    value
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn parse_log_time_ms(value: &str) -> Result<Option<i64>, ()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(millis) = value.parse::<i64>() {
+        if value.trim_start_matches(['+', '-']).len() < 12 {
+            return Err(());
+        }
+        return Ok(Some(millis));
+    }
+    gately_banlist::parse_rfc3339(value)
+        .map(|time| Some(system_time_millis(time)))
+        .map_err(|_| ())
+}
+
+fn parse_log_ip(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    if let Ok(addr) = value.parse::<IpAddr>() {
+        return Some(unmap_ip(addr));
+    }
+    value
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|addr| unmap_ip(addr.ip()))
+}
+
+fn active_ban_prefixes(state: &State) -> Vec<iplist::Prefix> {
+    let now = SystemTime::now();
+    state
+        .bans
+        .iter()
+        .filter_map(|entry| {
+            if let Some(until) = entry["until"].as_str() {
+                let expires = gately_banlist::parse_rfc3339(until).ok()?;
+                if expires <= now {
+                    return None;
+                }
+            }
+            let key = entry["key"].as_str()?;
+            let prefix = if key.contains('/') {
+                iplist::Prefix::parse(key).ok()?
+            } else {
+                iplist::Prefix::from_addr(key.parse::<IpAddr>().ok()?)
+            };
+            Some(prefix.masked())
+        })
+        .collect()
+}
+
+fn parse_log_filter(request: &Request, state: &State) -> Result<Option<Filter>, Response> {
+    let mut filter = Filter::default();
+    let value = query_param_decoded(request, "level").unwrap_or_default();
+    let level = value.trim();
+    if !level.is_empty() && level != "all" {
+        if !valid_level(level) {
+            return Err(json_error(400, "level 参数无效"));
+        }
+        filter.min_level = level.to_owned();
+    }
+    filter.source = query_param_decoded(request, "source")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    filter.host = query_param_decoded(request, "host")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    filter.site = query_param_decoded(request, "site")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    filter.listener = query_param_decoded(request, "listener")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    filter.ip = IpMatcher::parse(&query_param_decoded(request, "ip").unwrap_or_default());
+
+    let (terms, excludes) = parse_keywords(&query_param_decoded(request, "q").unwrap_or_default());
+    filter.terms = terms;
+    filter.excludes = excludes;
+    let (exclude_terms, exclude_keywords) =
+        parse_keywords(&query_param_decoded(request, "exclude").unwrap_or_default());
+    filter.excludes.extend(exclude_terms);
+    filter.excludes.extend(exclude_keywords);
+
+    if log_bool_param(&query_param_decoded(request, "hideBanned").unwrap_or_default()) {
+        filter.hide.push(FieldCond::new("deny", "ban"));
+        let prefixes = active_ban_prefixes(state);
+        filter.hide_ip = Some(Arc::new(move |ip| {
+            let Some(addr) = parse_log_ip(ip) else {
+                return false;
+            };
+            prefixes.iter().any(|prefix| prefix.contains(addr))
+        }));
+    }
+    if log_bool_param(&query_param_decoded(request, "hideAdmin").unwrap_or_default()) {
+        filter.hide.push(FieldCond::new("admin", ""));
+    }
+
+    let status = query_param_decoded(request, "status").unwrap_or_default();
+    let status = status.trim();
+    if !status.is_empty() {
+        filter.status = parse_status(status)
+            .ok_or_else(|| json_error(400, "状态码格式无效，可填写 404、4xx 或 500-599"))?;
+    }
+    filter.from = parse_log_time_ms(&query_param_decoded(request, "from").unwrap_or_default())
+        .map_err(|_| json_error(400, "from 参数无效"))?;
+    filter.to = parse_log_time_ms(&query_param_decoded(request, "to").unwrap_or_default())
+        .map_err(|_| json_error(400, "to 参数无效"))?;
+    if let (Some(from), Some(to)) = (filter.from, filter.to) {
+        if from > to {
+            return Err(json_error(400, "from 不能晚于 to"));
+        }
+    }
+    Ok((!filter.is_empty()).then_some(filter))
 }
 
 fn query_nonneg_i64(request: &Request, name: &str) -> Result<i64, Response> {
@@ -5320,6 +5508,249 @@ mod tests {
         assert_eq!(response.status, 501);
         let value: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(value["placeholder"], true);
+    }
+
+    type TestLog = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+
+    fn push_test_logs(module: &Module, entries: &[TestLog]) {
+        let logs = module
+            .state
+            .lock()
+            .unwrap()
+            .logs
+            .as_ref()
+            .expect("log buffer")
+            .clone();
+        for (level, source, message, fields) in entries {
+            let mut map = HashMap::new();
+            for (key, value) in fields.iter() {
+                map.insert((*key).to_owned(), (*value).to_owned());
+            }
+            logs.push_fields(level, source, *message, map);
+        }
+    }
+
+    fn log_seqs(value: &Value) -> Vec<u64> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["seq"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn seed_logs(module: &Module) {
+        push_test_logs(
+            module,
+            &[
+                (
+                    "info",
+                    "web",
+                    "alpha",
+                    &[
+                        ("ip", "192.0.2.1"),
+                        ("status", "200"),
+                        ("site", "app"),
+                        ("listener", "l1"),
+                    ],
+                ),
+                (
+                    "warn",
+                    "guard",
+                    "beta",
+                    &[
+                        ("ip", "192.0.2.2"),
+                        ("status", "404"),
+                        ("site", "app"),
+                        ("listener", "l1"),
+                    ],
+                ),
+                (
+                    "error",
+                    "web",
+                    "gamma",
+                    &[
+                        ("ip", "198.51.100.8"),
+                        ("status", "500"),
+                        ("site", "admin"),
+                        ("listener", "l2"),
+                        ("deny", "ban"),
+                        ("admin", "root"),
+                    ],
+                ),
+                (
+                    "info",
+                    "web",
+                    "delta",
+                    &[
+                        ("ip", "192.0.2.3"),
+                        ("status", "200"),
+                        ("site", "app"),
+                        ("listener", "l1"),
+                    ],
+                ),
+                (
+                    "debug",
+                    "web",
+                    "epsilon",
+                    &[
+                        ("ip", "192.0.2.4"),
+                        ("status", "404"),
+                        ("site", "app"),
+                        ("listener", "l1"),
+                    ],
+                ),
+                (
+                    "info",
+                    "web",
+                    "zeta",
+                    &[
+                        ("ip", "203.0.113.9"),
+                        ("status", "200"),
+                        ("site", "app"),
+                        ("listener", "l1"),
+                        ("deny", "ban"),
+                    ],
+                ),
+            ],
+        );
+    }
+
+    fn logs_query(module: &Module, query: &str) -> Vec<u64> {
+        let response = module.handle(&query_request(
+            "GET",
+            "/api/webservice/logs",
+            query,
+            json!({}),
+        ));
+        log_seqs(&json_body(response))
+    }
+
+    #[test]
+    fn logs_list_matches_go_range_and_order() {
+        let module = setup();
+        seed_logs(&module);
+        assert_eq!(logs_query(&module, ""), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "since=2&before=5"), vec![3, 4]);
+        assert_eq!(logs_query(&module, "limit=2"), vec![5, 6]);
+        assert_eq!(logs_query(&module, "limit=0"), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "since=1&limit=2"), vec![5, 6]);
+    }
+
+    #[test]
+    fn logs_list_filters_match_go() {
+        let module = setup();
+        seed_logs(&module);
+        assert_eq!(logs_query(&module, "level=warn"), vec![2, 3]);
+        assert_eq!(logs_query(&module, "level=error"), vec![3]);
+        assert_eq!(logs_query(&module, "level=all"), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "source=WEB"), vec![1, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "listener=l1"), vec![1, 2, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "status=4xx"), vec![2, 5]);
+        assert_eq!(logs_query(&module, "status=500-599"), vec![3]);
+        assert_eq!(logs_query(&module, "site=admin"), vec![3]);
+        assert_eq!(logs_query(&module, "ip=192.0.2.0/24"), vec![1, 2, 4, 5]);
+        assert_eq!(logs_query(&module, "ip=!192.0.2.2"), vec![1, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "q=alpha"), vec![1]);
+        assert_eq!(logs_query(&module, "q=alpha%20-delta"), vec![1]);
+        assert_eq!(logs_query(&module, "exclude=beta"), vec![1, 3, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "host=app"), vec![1, 2, 4, 5, 6]);
+        assert_eq!(logs_query(&module, "hideAdmin=1"), vec![1, 2, 4, 5, 6]);
+
+        module.state.lock().unwrap().bans.push(json!({
+            "key": "198.51.100.8", "permanent": true,
+        }));
+        assert_eq!(logs_query(&module, "hideBanned=1"), vec![1, 2, 4, 5]);
+
+        let times = module
+            .state
+            .lock()
+            .unwrap()
+            .logs
+            .as_ref()
+            .unwrap()
+            .lines(usize::MAX);
+        let from = times.iter().map(|entry| entry.time).min().unwrap();
+        let to = times.iter().map(|entry| entry.time).max().unwrap();
+        assert_eq!(
+            logs_query(&module, &format!("from={from}&to={to}")),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn logs_list_rejects_invalid_query_params() {
+        let module = setup();
+        seed_logs(&module);
+        let reversed = format!("from={}&to={}", i64::MAX, i64::MIN);
+        let cases = [
+            ("since=x", "since 参数无效"),
+            ("before=-1", "before 参数无效"),
+            ("limit=abc", "limit 参数无效"),
+            ("limit=-1", "limit 参数无效"),
+            ("level=trace", "level 参数无效"),
+            ("status=700", "状态码格式无效，可填写 404、4xx 或 500-599"),
+            ("from=x", "from 参数无效"),
+            ("to=2026-99-99T00:00:00Z", "to 参数无效"),
+            (reversed.as_str(), "from 不能晚于 to"),
+        ];
+        for (query, message) in cases {
+            let response = module
+                .handle(&query_request(
+                    "GET",
+                    "/api/webservice/logs",
+                    query,
+                    json!({}),
+                ))
+                .unwrap();
+            assert_eq!(response.status, 400, "query={query}");
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["error"].as_str(), Some(message), "query={query}");
+        }
+    }
+
+    #[test]
+    fn logs_export_validates_format_and_applies_filters() {
+        let module = setup();
+        push_test_logs(
+            &module,
+            &[
+                ("info", "web", "alpha-export", &[]),
+                ("warn", "guard", "beta-export", &[]),
+            ],
+        );
+        let response = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/logs/export",
+                "format=csv&level=warn",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("beta-export"));
+        assert!(!body.contains("alpha-export"));
+
+        let response = module
+            .handle(&query_request(
+                "GET",
+                "/api/webservice/logs/export",
+                "format=xml",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            body["error"].as_str(),
+            Some("format 参数无效，可选 jsonl 或 csv")
+        );
     }
 
     #[test]

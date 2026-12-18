@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1087,26 +1088,471 @@ pub const LEVEL_DEBUG: &str = "debug";
 pub const LEVEL_INFO: &str = "info";
 pub const LEVEL_WARN: &str = "warn";
 pub const LEVEL_ERROR: &str = "error";
+pub const FIELD_IP: &str = "ip";
+pub const FIELD_HOST: &str = "host";
+pub const FIELD_SITE: &str = "site";
+pub const FIELD_STATUS: &str = "status";
 pub const FIELD_LISTENER: &str = "listener";
+pub const FIELD_DENY: &str = "deny";
+pub const FIELD_ADMIN: &str = "admin";
+pub const DENY_BAN: &str = "ban";
 
 pub type Fields = HashMap<String, String>;
 pub type NoiseFn = Arc<dyn Fn(&str) -> bool + Send + Sync + 'static>;
 pub type TlsHookFn = Arc<dyn Fn(&str, &str) + Send + Sync + 'static>;
 
-/// 日志过滤条件；目前实现监听器字段条件，其余条件留给后续网络层。
+pub type HideIpFn = Arc<dyn Fn(&str) -> bool + Send + Sync + 'static>;
+
+/// 按字段隐藏日志的条件：value 为空表示字段存在且非空即命中。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FieldCond {
+    pub key: String,
+    pub value: String,
+}
+
+impl FieldCond {
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn hit(&self, entry: &LogEntry) -> bool {
+        let value = entry
+            .fields
+            .get(&self.key)
+            .map(String::as_str)
+            .unwrap_or("");
+        if self.value.is_empty() {
+            !value.is_empty()
+        } else {
+            value == self.value
+        }
+    }
+}
+
+/// 状态码闭区间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusRange {
+    pub min: i32,
+    pub max: i32,
+}
+
 #[derive(Debug, Default, Clone)]
+struct IpSet {
+    prefixes: Vec<(IpAddr, u8)>,
+    texts: Vec<String>,
+}
+
+impl IpSet {
+    fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.texts.is_empty()
+    }
+
+    fn add(&mut self, item: &str) {
+        let item = item.trim();
+        if item.is_empty() {
+            return;
+        }
+        if let Some((addr, bits)) = parse_prefix(item) {
+            self.prefixes.push((unmap_addr(addr), bits));
+        } else if let Some(addr) = parse_addr_value(item) {
+            let addr = unmap_addr(addr);
+            let bits = if addr.is_ipv4() { 32 } else { 128 };
+            self.prefixes.push((addr, bits));
+        } else {
+            self.texts.push(item.to_lowercase());
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        if let Some(addr) = parse_addr_value(value) {
+            let addr = unmap_addr(addr);
+            for (prefix, bits) in &self.prefixes {
+                if prefix_contains(*prefix, *bits, addr) {
+                    return true;
+                }
+            }
+        }
+        let text = value.to_lowercase();
+        self.texts.iter().any(|item| text.contains(item))
+    }
+}
+
+/// 客户端地址条件：命中任意包含项且未命中排除项时通过。
+#[derive(Debug, Default, Clone)]
+pub struct IpMatcher {
+    include: IpSet,
+    exclude: IpSet,
+}
+
+impl IpMatcher {
+    /// 解析逗号/空格分隔的地址条件，前缀 `!` 或 `-` 表示排除；无有效项时返回 None。
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut matcher = Self::default();
+        for item in split_list(value) {
+            let (item, exclude) = if let Some(rest) = item.strip_prefix('!') {
+                (rest, true)
+            } else if let Some(rest) = item.strip_prefix('-') {
+                (rest, true)
+            } else {
+                (item, false)
+            };
+            if item.is_empty() {
+                continue;
+            }
+            if exclude {
+                matcher.exclude.add(item);
+            } else {
+                matcher.include.add(item);
+            }
+        }
+        (!matcher.include.is_empty() || !matcher.exclude.is_empty()).then_some(matcher)
+    }
+
+    pub fn matches_entry(&self, entry: &LogEntry) -> bool {
+        let addrs = if let Some(ip) = entry.fields.get(FIELD_IP) {
+            vec![ip.clone()]
+        } else {
+            addr_tokens(&entry.message)
+        };
+        if !self.exclude.is_empty() && addrs.iter().any(|item| self.exclude.matches(item)) {
+            return false;
+        }
+        self.include.is_empty() || addrs.iter().any(|item| self.include.matches(item))
+    }
+}
+
+/// 日志过滤条件；各条件之间为“且”的关系。
+#[derive(Default, Clone)]
 pub struct Filter {
+    pub min_level: String,
+    pub source: String,
+    pub terms: Vec<String>,
+    pub excludes: Vec<String>,
+    pub ip: Option<IpMatcher>,
+    pub host: String,
+    pub site: String,
     pub listener: String,
+    pub status: Vec<StatusRange>,
+    pub hide: Vec<FieldCond>,
+    pub hide_ip: Option<HideIpFn>,
+    /// 日志时间为 Unix 毫秒，含两端。
+    pub from: Option<i64>,
+    pub to: Option<i64>,
 }
 
 impl Filter {
-    pub fn matches(&self, entry: &LogEntry) -> bool {
-        self.listener.is_empty()
-            || entry
-                .fields
-                .get(FIELD_LISTENER)
-                .is_some_and(|value| value == &self.listener)
+    pub fn is_empty(&self) -> bool {
+        self.min_level.is_empty()
+            && self.source.is_empty()
+            && self.terms.is_empty()
+            && self.excludes.is_empty()
+            && self.ip.is_none()
+            && self.host.is_empty()
+            && self.site.is_empty()
+            && self.listener.is_empty()
+            && self.status.is_empty()
+            && self.hide.is_empty()
+            && self.hide_ip.is_none()
+            && self.from.is_none()
+            && self.to.is_none()
     }
+
+    pub fn matches(&self, entry: &LogEntry) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.min_level.is_empty() && level_rank(&entry.level) < level_rank(&self.min_level) {
+            return false;
+        }
+        if !self.source.is_empty() && !entry.source.eq_ignore_ascii_case(&self.source) {
+            return false;
+        }
+        if self.from.is_some_and(|from| entry.time < from) {
+            return false;
+        }
+        if self.to.is_some_and(|to| entry.time > to) {
+            return false;
+        }
+        if self.hide.iter().any(|cond| cond.hit(entry)) {
+            return false;
+        }
+        if let Some(hide_ip) = &self.hide_ip {
+            if let Some(ip) = entry.fields.get(FIELD_IP) {
+                if hide_ip(ip) {
+                    return false;
+                }
+            }
+        }
+        if !self.status.is_empty() && !self.match_status(entry) {
+            return false;
+        }
+        if !self.host.is_empty() && !self.match_host(entry) {
+            return false;
+        }
+        if !self.site.is_empty()
+            && !entry
+                .fields
+                .get(FIELD_SITE)
+                .is_some_and(|value| value.eq_ignore_ascii_case(&self.site))
+        {
+            return false;
+        }
+        if !self.listener.is_empty()
+            && entry.fields.get(FIELD_LISTENER).map(String::as_str) != Some(self.listener.as_str())
+        {
+            return false;
+        }
+        if self.ip.as_ref().is_some_and(|ip| !ip.matches_entry(entry)) {
+            return false;
+        }
+        if !self.terms.is_empty() || !self.excludes.is_empty() {
+            let text = self.search_text(entry);
+            if self.terms.iter().any(|term| !text.contains(term)) {
+                return false;
+            }
+            if self.excludes.iter().any(|term| text.contains(term)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn match_status(&self, entry: &LogEntry) -> bool {
+        let Ok(code) = entry
+            .fields
+            .get(FIELD_STATUS)
+            .map(String::as_str)
+            .unwrap_or("")
+            .parse::<i32>()
+        else {
+            return false;
+        };
+        self.status
+            .iter()
+            .any(|range| code >= range.min && code <= range.max)
+    }
+
+    fn match_host(&self, entry: &LogEntry) -> bool {
+        let host = entry.fields.get(FIELD_HOST);
+        let site = entry.fields.get(FIELD_SITE);
+        if host.is_none() && site.is_none() {
+            return entry.message.to_lowercase().contains(&self.host);
+        }
+        host.is_some_and(|value| value.to_lowercase().contains(&self.host))
+            || site.is_some_and(|value| value.to_lowercase().contains(&self.host))
+    }
+
+    fn search_text(&self, entry: &LogEntry) -> String {
+        let mut text = String::with_capacity(entry.source.len() + entry.message.len() + 32);
+        text.push_str(&entry.source);
+        text.push('\n');
+        text.push_str(&entry.message);
+        for (key, value) in &entry.fields {
+            if key == FIELD_LISTENER {
+                continue;
+            }
+            text.push('\n');
+            text.push_str(value);
+        }
+        text.to_lowercase()
+    }
+}
+
+fn level_rank(level: &str) -> i32 {
+    match level {
+        LEVEL_DEBUG => 0,
+        LEVEL_INFO => 1,
+        LEVEL_WARN => 2,
+        LEVEL_ERROR => 3,
+        _ => -1,
+    }
+}
+
+pub fn valid_level(level: &str) -> bool {
+    matches!(level, LEVEL_DEBUG | LEVEL_INFO | LEVEL_WARN | LEVEL_ERROR)
+}
+
+/// 解析状态码条件：`404`、`4xx`、`500-599`，多项以逗号或空格分隔。
+pub fn parse_status(value: &str) -> Option<Vec<StatusRange>> {
+    let mut out = Vec::new();
+    for item in split_list(value) {
+        let item = item.to_lowercase();
+        let bytes = item.as_bytes();
+        let range = if bytes.len() == 3 && &bytes[1..] == b"xx" && (b'1'..=b'5').contains(&bytes[0])
+        {
+            let min = i32::from(bytes[0] - b'0') * 100;
+            StatusRange { min, max: min + 99 }
+        } else if let Some((lo, hi)) = item.split_once('-') {
+            let min = lo.parse::<i32>().ok()?;
+            let max = hi.parse::<i32>().ok()?;
+            if min > max {
+                return None;
+            }
+            StatusRange { min, max }
+        } else {
+            let code = item.parse::<i32>().ok()?;
+            StatusRange {
+                min: code,
+                max: code,
+            }
+        };
+        if range.min < 100 || range.max > 599 {
+            return None;
+        }
+        out.push(range);
+    }
+    Some(out)
+}
+
+/// 把关键词拆成包含词与排除词；双引号包住短语，词首 `-` 表示排除。
+pub fn parse_keywords(value: &str) -> (Vec<String>, Vec<String>) {
+    fn emit(
+        current: &mut String,
+        negative: bool,
+        has: bool,
+        terms: &mut Vec<String>,
+        excludes: &mut Vec<String>,
+    ) {
+        if has && !current.is_empty() {
+            let word = current.to_lowercase();
+            if negative {
+                excludes.push(word);
+            } else {
+                terms.push(word);
+            }
+        }
+        current.clear();
+    }
+
+    let (mut terms, mut excludes) = (Vec::new(), Vec::new());
+    let (mut current, mut quoted, mut negative, mut has) = (String::new(), false, false, false);
+    for ch in value.chars() {
+        match ch {
+            '"' if quoted => {
+                emit(&mut current, negative, has, &mut terms, &mut excludes);
+                quoted = false;
+                negative = false;
+                has = false;
+            }
+            '"' => {
+                quoted = true;
+                has = true;
+            }
+            c if !quoted && matches!(c, ' ' | '\t' | '　') => {
+                emit(&mut current, negative, has, &mut terms, &mut excludes);
+                quoted = false;
+                negative = false;
+                has = false;
+            }
+            '-' if !quoted && !has => {
+                negative = true;
+                has = true;
+            }
+            c => {
+                current.push(c);
+                has = true;
+            }
+        }
+    }
+    emit(&mut current, negative, has, &mut terms, &mut excludes);
+    (terms, excludes)
+}
+
+fn split_list(value: &str) -> Vec<&str> {
+    value
+        .split([',', '，', ' ', '\t', ';'])
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn parse_prefix(value: &str) -> Option<(IpAddr, u8)> {
+    let (addr, bits) = value.split_once('/')?;
+    let addr = parse_addr_value(addr)?;
+    let bits = bits.parse::<u8>().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    (bits <= max).then_some((addr, bits))
+}
+
+fn parse_addr_value(value: &str) -> Option<IpAddr> {
+    let value = value.trim();
+    if let Ok(addr) = value.parse::<IpAddr>() {
+        return Some(addr);
+    }
+    value.parse::<SocketAddr>().ok().map(|addr| addr.ip())
+}
+
+fn unmap_addr(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(value) => value
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(value)),
+        addr => addr,
+    }
+}
+
+fn prefix_contains(prefix: IpAddr, bits: u8, target: IpAddr) -> bool {
+    match (unmap_addr(prefix), unmap_addr(target)) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn addr_tokens(message: &str) -> Vec<String> {
+    fn is_addr_char(ch: char) -> bool {
+        ch.is_ascii_hexdigit() || matches!(ch, '.' | ':' | '[' | ']')
+    }
+    let mut out = Vec::new();
+    let mut start = None;
+    for (index, ch) in message.char_indices() {
+        if is_addr_char(ch) {
+            if start.is_none() {
+                start = Some(index);
+            }
+            continue;
+        }
+        if let Some(begin) = start.take() {
+            let token = message[begin..index].trim_matches(|c| c == '.' || c == ':');
+            let token = if token.starts_with('[') && token.ends_with(']') && token.len() >= 2 {
+                &token[1..token.len() - 1]
+            } else {
+                token
+            };
+            if token.contains('.') || token.contains(':') {
+                out.push(token.to_owned());
+            }
+        }
+    }
+    if let Some(begin) = start {
+        let token = message[begin..].trim_matches(|c| c == '.' || c == ':');
+        let token = if token.starts_with('[') && token.ends_with(']') && token.len() >= 2 {
+            &token[1..token.len() - 1]
+        } else {
+            token
+        };
+        if token.contains('.') || token.contains(':') {
+            out.push(token.to_owned());
+        }
+    }
+    out
 }
 
 /// 绑定来源标签与结构化字段的日志写入器。
@@ -1478,6 +1924,7 @@ mod tests {
 
         let filter = Filter {
             listener: "v4key".to_owned(),
+            ..Filter::default()
         };
         for entry in ordered(&buf) {
             assert_eq!(
@@ -1486,6 +1933,54 @@ mod tests {
             );
             assert!(!filter.matches(&entry));
         }
+    }
+
+    #[test]
+    fn filter_helpers_match_go_syntax() {
+        assert_eq!(
+            parse_status("404, 4xx, 500-599").unwrap(),
+            vec![
+                StatusRange { min: 404, max: 404 },
+                StatusRange { min: 400, max: 499 },
+                StatusRange { min: 500, max: 599 },
+            ]
+        );
+        assert!(parse_status("700").is_none());
+        assert!(parse_status("599-500").is_none());
+        assert!(valid_level(LEVEL_WARN));
+        assert!(!valid_level("trace"));
+
+        let (terms, excludes) = parse_keywords("alpha \"beta gamma\" -delta");
+        assert_eq!(terms, vec!["alpha", "beta gamma"]);
+        assert_eq!(excludes, vec!["delta"]);
+
+        let matcher = IpMatcher::parse("192.0.2.0/24,!192.0.2.9").unwrap();
+        let entry = LogEntry {
+            seq: 1,
+            time: 0,
+            level: LEVEL_INFO.to_owned(),
+            source: "web".to_owned(),
+            message: String::new(),
+            fields: HashMap::from([(FIELD_IP.to_owned(), "192.0.2.1".to_owned())]),
+        };
+        assert!(matcher.matches_entry(&entry));
+        let excluded = LogEntry {
+            fields: HashMap::from([(FIELD_IP.to_owned(), "192.0.2.9".to_owned())]),
+            ..entry.clone()
+        };
+        assert!(!matcher.matches_entry(&excluded));
+
+        let filter = Filter {
+            min_level: LEVEL_WARN.to_owned(),
+            hide: vec![FieldCond::new(FIELD_DENY, DENY_BAN)],
+            ..Filter::default()
+        };
+        let denied = LogEntry {
+            level: LEVEL_ERROR.to_owned(),
+            fields: HashMap::from([(FIELD_DENY.to_owned(), DENY_BAN.to_owned())]),
+            ..entry
+        };
+        assert!(!filter.matches(&denied));
     }
 
     #[test]
