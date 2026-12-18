@@ -371,10 +371,22 @@ impl UpstreamPool {
     }
 
     /// Go `upstreamBody` / `upstreamReqBody`：分别登记响应下行与请求上行字节。
+    #[cfg(test)]
     pub(crate) fn record_rate(&self, index: usize, sec: i64, down: u64, up: u64) {
-        let state = &self.states[index];
-        state.rate.add(sec, 0, down as i64);
-        state.rate.add_up(sec, up as i64);
+        self.record_down(index, sec, down);
+        self.record_up(index, sec, up);
+    }
+
+    pub(crate) fn record_down(&self, index: usize, sec: i64, bytes: u64) {
+        if bytes > 0 {
+            self.states[index].rate.add(sec, 0, bytes as i64);
+        }
+    }
+
+    pub(crate) fn record_up(&self, index: usize, sec: i64, bytes: u64) {
+        if bytes > 0 {
+            self.states[index].rate.add_up(sec, bytes as i64);
+        }
     }
 
     pub(crate) fn rate(&self, index: usize, now: i64, window: usize) -> Rate {
@@ -3423,6 +3435,36 @@ mod tests {
         assert_eq!(least.pick(None, 0), Some(1));
         least.release(0);
         assert_eq!(least.pick(None, 0), Some(0));
+    }
+
+    #[test]
+    fn rate_points_record_explicit_seconds_and_directions() {
+        let sec = 1_700_000_000;
+        let pool = UpstreamPool::new(&["http://a:80".into()], "").unwrap();
+        pool.record_down(0, sec, 3);
+        pool.record_up(0, sec, 5);
+        pool.record_rate(0, sec, 7, 11);
+        let upstream = pool.rate(0, sec + 1, 1);
+        assert_eq!(upstream.bps, 10.0);
+        assert_eq!(upstream.up_bps, 16.0);
+        assert_eq!(
+            pool.series(0, sec + 1, 2).last(),
+            Some(&RatePoint {
+                time: sec,
+                requests: 0,
+                bytes: 10,
+                up: 16,
+            })
+        );
+
+        let stats = TrafficStats::default();
+        let visitor: IpAddr = "192.0.2.7".parse().unwrap();
+        stats.note_request(visitor, sec, 4);
+        stats.note_down(sec, 6);
+        let site = stats.rate(sec + 1, 1);
+        assert_eq!(site.qps, 1.0);
+        assert_eq!(site.bps, 6.0);
+        assert_eq!(site.up_bps, 4.0);
     }
 
     #[test]

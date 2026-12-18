@@ -174,6 +174,7 @@ fn read_response_head(stream: &mut TcpStream) -> Result<(Vec<u8>, usize), ProxyE
 }
 
 /// 把一次请求计划发往上游并读到完整响应；chunked 响应在 `parse_response` 中解码。
+#[cfg(test)]
 pub fn forward(
     plan: &ProxyPlan,
     method: &str,
@@ -181,7 +182,21 @@ pub fn forward(
     connect_timeout: Duration,
     response_timeout: Duration,
 ) -> Result<UpstreamResponse, ProxyError> {
+    forward_with_sink(plan, method, body, connect_timeout, response_timeout, None)
+}
+
+fn forward_with_sink(
+    plan: &ProxyPlan,
+    method: &str,
+    body: &[u8],
+    connect_timeout: Duration,
+    response_timeout: Duration,
+    sink: Option<UpstreamSink<'_>>,
+) -> Result<UpstreamResponse, ProxyError> {
     let mut stream = connect_upstream(plan, method, body, connect_timeout, response_timeout)?;
+    if let Some(sink) = &sink {
+        sink.up(body.len());
+    }
     let (mut raw, _) = read_response_head(&mut stream)?;
     let mut chunk = [0u8; 8192];
     loop {
@@ -194,6 +209,10 @@ pub fn forward(
         }
     }
     let parsed = gately_http::parse_response(&raw).map_err(|_| ProxyError::Protocol)?;
+    if let Some(sink) = sink {
+        // 与 Go `upstreamBody.Read` 同口径：统计解码后的响应正文，不含 chunk 帧与 CRLF。
+        sink.down(parsed.body.len());
+    }
     Ok(UpstreamResponse {
         status: parsed.status,
         headers: parsed.headers,
@@ -269,6 +288,38 @@ impl RequestActive {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UpstreamSink<'a> {
+    pool: &'a UpstreamPool,
+    index: usize,
+}
+
+impl UpstreamSink<'_> {
+    fn down(&self, bytes: usize) {
+        self.pool
+            .record_down(self.index, now_ns() / 1_000_000_000, bytes as u64);
+    }
+
+    fn up(&self, bytes: usize) {
+        self.pool
+            .record_up(self.index, now_ns() / 1_000_000_000, bytes as u64);
+    }
+}
+
+/// 访客响应写出打点，对应 Go `statusRecorder.Write` 的秒级下行速率。
+#[derive(Clone, Copy)]
+struct SiteSink<'a> {
+    stats: Option<&'a TrafficStats>,
+}
+
+impl SiteSink<'_> {
+    fn down(&self, bytes: usize) {
+        if let Some(stats) = self.stats {
+            stats.note_down(now_ns() / 1_000_000_000, bytes as u64);
+        }
+    }
+}
+
 /// 一次请求的规划输入；重试时从同一份原始请求重新调用 `plan_proxy`，不叠加 location 前缀。
 pub struct ProxyAttempt<'a> {
     pub site: &'a Site,
@@ -334,12 +385,17 @@ impl ProxyAttempt<'_> {
                 self.pool.release(index);
             }
             let plan = plan?;
-            let result = forward(
+            let sink = UpstreamSink {
+                pool: self.pool,
+                index,
+            };
+            let result = forward_with_sink(
                 &plan,
                 &self.request.method,
                 &self.request.body,
                 self.connect_timeout,
                 self.response_timeout,
+                Some(sink),
             );
             self.pool.release(index);
             match result {
@@ -412,6 +468,11 @@ impl ProxyAttempt<'_> {
                 self.response_timeout,
             ) {
                 Ok(stream) => {
+                    UpstreamSink {
+                        pool: self.pool,
+                        index,
+                    }
+                    .up(self.request.body.len());
                     self.pool.release(index);
                     self.pool.record_success(index, false);
                     return Ok(StreamAttempt { stream, index });
@@ -472,15 +533,28 @@ fn is_event_stream(headers: &[(String, String)]) -> bool {
     })
 }
 
-struct CountingWriter {
+/// 只统计正文写出：响应头由调用方直接写流，不进入站点下行速率。
+struct CountingWriter<'a> {
     stream: TcpStream,
     bytes: u64,
+    site: SiteSink<'a>,
 }
 
-impl Write for CountingWriter {
+impl<'a> CountingWriter<'a> {
+    fn new(stream: &TcpStream, site: SiteSink<'a>) -> io::Result<Self> {
+        Ok(Self {
+            stream: stream.try_clone()?,
+            bytes: 0,
+            site,
+        })
+    }
+}
+
+impl Write for CountingWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let size = self.stream.write(buffer)?;
         self.bytes += size as u64;
+        self.site.down(size);
         Ok(size)
     }
 
@@ -501,13 +575,26 @@ fn read_more(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(chunk[..size].to_vec())
 }
 
-fn pump_to_eof(stream: &mut TcpStream, writer: &mut dyn Write, initial: &[u8]) -> io::Result<()> {
+fn pump_to_eof(
+    stream: &mut TcpStream,
+    writer: &mut dyn Write,
+    initial: &[u8],
+    upstream: Option<UpstreamSink<'_>>,
+) -> io::Result<()> {
+    if let Some(upstream) = upstream {
+        upstream.down(initial.len());
+    }
     writer.write_all(initial)?;
     let mut chunk = [0u8; 8192];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(()),
-            Ok(size) => writer.write_all(&chunk[..size])?,
+            Ok(size) => {
+                if let Some(upstream) = upstream {
+                    upstream.down(size);
+                }
+                writer.write_all(&chunk[..size])?;
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
@@ -519,8 +606,12 @@ fn pump_length(
     writer: &mut dyn Write,
     initial: &[u8],
     length: usize,
+    upstream: Option<UpstreamSink<'_>>,
 ) -> io::Result<()> {
     let take = initial.len().min(length);
+    if let Some(upstream) = upstream {
+        upstream.down(take);
+    }
     writer.write_all(&initial[..take])?;
     let mut remaining = length - take;
     let mut chunk = [0u8; 8192];
@@ -533,13 +624,21 @@ fn pump_length(
             ));
         }
         let take = size.min(remaining);
+        if let Some(upstream) = upstream {
+            upstream.down(take);
+        }
         writer.write_all(&chunk[..take])?;
         remaining -= take;
     }
     Ok(())
 }
 
-fn pump_chunked(stream: &mut TcpStream, writer: &mut dyn Write, initial: &[u8]) -> io::Result<()> {
+fn pump_chunked(
+    stream: &mut TcpStream,
+    writer: &mut dyn Write,
+    initial: &[u8],
+    upstream: Option<UpstreamSink<'_>>,
+) -> io::Result<()> {
     let invalid = |message: &str| io::Error::new(ErrorKind::InvalidData, message);
     let mut buffer = initial.to_vec();
     loop {
@@ -563,10 +662,14 @@ fn pump_chunked(stream: &mut TcpStream, writer: &mut dyn Write, initial: &[u8]) 
         while buffer.len() < needed {
             buffer.extend_from_slice(&read_more(stream)?);
         }
-        writer.write_all(&buffer[..size])?;
         if &buffer[size..needed] != b"\r\n" {
             return Err(invalid("bad chunk terminator"));
         }
+        // chunked 只把解码后的正文计入后端下行，帧头与 CRLF 不属于 Go 的 resp.Body。
+        if let Some(upstream) = upstream {
+            upstream.down(size);
+        }
+        writer.write_all(&buffer[..size])?;
         buffer.drain(..needed);
     }
 }
@@ -808,12 +911,6 @@ impl HttpHandler for ProxyHandler {
             Ok(outcome) => {
                 let upstream_bytes = outcome.response.body.len() as u64;
                 pool.record_bytes(outcome.index, incoming as i64 + upstream_bytes as i64);
-                pool.record_rate(
-                    outcome.index,
-                    now_ns() / 1_000_000_000,
-                    upstream_bytes,
-                    incoming,
-                );
                 let mut headers = filtered_response_headers(&outcome.response.headers);
                 let mut body = outcome.response.body;
                 let status = outcome.response.status;
@@ -998,6 +1095,13 @@ impl HttpHandler for ProxyHandler {
                 return Some(stream.write_all(&encoded));
             }
         };
+        let upstream_sink = UpstreamSink {
+            pool: &pool,
+            index: attempt.index,
+        };
+        let site_sink = SiteSink {
+            stats: site_stats.as_deref(),
+        };
         let result = (|| -> io::Result<(u64, u16, Option<f64>)> {
             let (raw, head_end) = read_response_head(&mut attempt.stream)
                 .map_err(|error| io::Error::other(error.to_string()))?;
@@ -1024,6 +1128,7 @@ impl HttpHandler for ProxyHandler {
             );
             let remaining = raw[head_end + 4..].to_vec();
             if !is_event_stream(&head.headers) && !chunked {
+                upstream_sink.down(remaining.len());
                 let mut body = remaining.to_vec();
                 let mut rest = [0u8; 8192];
                 loop {
@@ -1031,6 +1136,7 @@ impl HttpHandler for ProxyHandler {
                     if size == 0 {
                         break;
                     }
+                    upstream_sink.down(size);
                     body.extend_from_slice(&rest[..size]);
                 }
                 let mut headers = headers.clone();
@@ -1051,22 +1157,43 @@ impl HttpHandler for ProxyHandler {
                 };
                 let latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                 let encoded = gately_http::encode_response(&response, &request.method);
-                stream.write_all(&encoded)?;
-                return Ok((response.body.len() as u64, head.status, latency_ms));
+                let split = encoded
+                    .windows(4)
+                    .position(|part| part == b"\r\n\r\n")
+                    .map(|position| position + 4)
+                    .ok_or_else(|| io::Error::other("encoded response missing header end"))?;
+                stream.write_all(&encoded[..split])?;
+                let mut writer = CountingWriter::new(stream, site_sink)?;
+                writer.write_all(&encoded[split..])?;
+                writer.flush()?;
+                return Ok((writer.bytes, head.status, latency_ms));
             }
-            let mut writer = CountingWriter {
-                stream: stream.try_clone()?,
-                bytes: 0,
-            };
             let latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-            write_stream_head(&mut writer, head.status, &headers)?;
+            write_stream_head(stream, head.status, &headers)?;
+            let mut writer = CountingWriter::new(stream, site_sink)?;
             attempt.stream.set_read_timeout(None)?;
             if chunked {
-                pump_chunked(&mut attempt.stream, &mut writer, &remaining)?;
+                pump_chunked(
+                    &mut attempt.stream,
+                    &mut writer,
+                    &remaining,
+                    Some(upstream_sink),
+                )?;
             } else if let Some(length) = content_length {
-                pump_length(&mut attempt.stream, &mut writer, &remaining, length)?;
+                pump_length(
+                    &mut attempt.stream,
+                    &mut writer,
+                    &remaining,
+                    length,
+                    Some(upstream_sink),
+                )?;
             } else {
-                pump_to_eof(&mut attempt.stream, &mut writer, &remaining)?;
+                pump_to_eof(
+                    &mut attempt.stream,
+                    &mut writer,
+                    &remaining,
+                    Some(upstream_sink),
+                )?;
             }
             writer.flush()?;
             let _ = attempt.stream.shutdown(Shutdown::Write);
@@ -1074,11 +1201,8 @@ impl HttpHandler for ProxyHandler {
         })();
         match result {
             Ok((outgoing, status, latency_ms)) => {
-                let sec = now_ns() / 1_000_000_000;
                 pool.record_bytes(attempt.index, incoming as i64 + outgoing as i64);
-                pool.record_rate(attempt.index, sec, outgoing, incoming);
                 if let Some(site_stats) = &site_stats {
-                    site_stats.note_down(sec, outgoing);
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         status,
@@ -1502,6 +1626,131 @@ mod tests {
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding")));
+    }
+
+    #[test]
+    fn chunked_response_counts_decoded_body_bytes() {
+        let (addr, upstream) = fake_upstream(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        );
+        let pool = UpstreamPool::new(&[format!("http://{addr}")], "").unwrap();
+        let target_site = site(&format!("http://{addr}"));
+        let request = Request::new("GET", "/x");
+        let attempt = ProxyAttempt {
+            site: &target_site,
+            location: None,
+            request: &request,
+            visitor_host: "app.test",
+            visitor_addr: "203.0.113.9:5000",
+            visitor_port: 5000,
+            https: false,
+            hop: None,
+            pool: &pool,
+            pool_key: "l1/app/".into(),
+            active: None,
+            connect_timeout: Duration::from_secs(2),
+            response_timeout: Duration::from_secs(2),
+        };
+        let outcome = attempt.run(None).unwrap();
+        upstream.join().unwrap();
+        assert_eq!(outcome.response.body, b"hello world");
+        let end = now_ns() / 1_000_000_000;
+        assert_eq!(pool.rate(0, end + 1, 2).bps, 11.0 / 2.0);
+    }
+
+    #[test]
+    fn proxy_attempt_records_upstream_request_and_response_rate() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabcd")?;
+            thread::sleep(Duration::from_millis(1100));
+            stream.write_all(b"efgh")
+        });
+        let pool = UpstreamPool::new(&[format!("http://{addr}")], "").unwrap();
+        let target_site = site(&format!("http://{addr}"));
+        let mut request = Request::new("POST", "/x");
+        request.body = b"upload".to_vec();
+        let attempt = ProxyAttempt {
+            site: &target_site,
+            location: None,
+            request: &request,
+            visitor_host: "app.test",
+            visitor_addr: "203.0.113.9:5000",
+            visitor_port: 5000,
+            https: false,
+            hop: None,
+            pool: &pool,
+            pool_key: "l1/app/".into(),
+            active: None,
+            connect_timeout: Duration::from_secs(2),
+            response_timeout: Duration::from_secs(3),
+        };
+        assert!(attempt.run(None).is_ok());
+        upstream.join().unwrap().unwrap();
+        let end = now_ns() / 1_000_000_000;
+        assert_eq!(pool.rate(0, end + 1, 4).bps, 8.0 / 4.0);
+        assert_eq!(pool.rate(0, end + 1, 4).up_bps, 6.0 / 4.0);
+    }
+
+    #[test]
+    fn stream_pump_records_upstream_down_per_response_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"abcd")?;
+            thread::sleep(Duration::from_millis(1100));
+            stream.write_all(b"efgh")
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let pool = UpstreamPool::new(&[format!("http://{addr}")], "").unwrap();
+        let sink = UpstreamSink {
+            pool: &pool,
+            index: 0,
+        };
+        let mut body = Vec::new();
+        pump_length(&mut stream, &mut body, b"", 8, Some(sink)).unwrap();
+        upstream.join().unwrap().unwrap();
+        assert_eq!(body, b"abcdefgh");
+        let end = now_ns() / 1_000_000_000;
+        let points = pool.series(0, end + 1, 4);
+        assert_eq!(points.iter().map(|point| point.bytes).sum::<i64>(), 8);
+        assert!(points.iter().filter(|point| point.bytes > 0).count() >= 2);
+    }
+
+    #[test]
+    fn counting_writer_records_site_down_per_body_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let visitor = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stats = Arc::new(TrafficStats::default());
+        {
+            let mut writer = CountingWriter::new(
+                &server,
+                SiteSink {
+                    stats: Some(&stats),
+                },
+            )
+            .unwrap();
+            writer.write_all(b"first").unwrap();
+            thread::sleep(Duration::from_millis(1100));
+            writer.write_all(b"second").unwrap();
+            writer.flush().unwrap();
+        }
+        drop(server);
+        let mut received = Vec::new();
+        let mut visitor = visitor;
+        visitor.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"firstsecond");
+        let end = now_ns() / 1_000_000_000;
+        let points = stats.series(end + 1, 4);
+        assert_eq!(points.iter().map(|point| point.bytes).sum::<i64>(), 11);
+        assert!(points.iter().filter(|point| point.bytes > 0).count() >= 2);
     }
 
     #[test]
