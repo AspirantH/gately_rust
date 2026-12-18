@@ -1812,6 +1812,13 @@ impl Module {
         }
     }
 
+    fn visitor_settings_info(settings: &VisitorSettings) -> Value {
+        let mut info = serde_json::to_value(settings.effective()).unwrap_or(Value::Null);
+        info["count"] = json!(0);
+        info["fileBytes"] = json!(0);
+        info
+    }
+
     fn handle_visitors(&self, request: &Request, action: &str) -> Response {
         let mut state = Self::lock(&self.state);
         match action {
@@ -1819,18 +1826,23 @@ impl Module {
             "detail" => json_response(json!({"visitor": {}, "requests": []})),
             "delete" => json_response(json!({"deleted": 0})),
             "settings" if request.method.eq_ignore_ascii_case("GET") => {
-                json_response(serde_json::to_value(&state.cfg.visitors).unwrap_or(Value::Null))
+                json_response(Self::visitor_settings_info(&state.cfg.visitors))
             }
             "settings" => {
-                let submitted: VisitorSettings = match parse_body(request) {
+                let mut submitted: VisitorSettings = match parse_body(request) {
                     Ok(value) => value,
                     Err(response) => return response,
                 };
+                if let Err(error) = submitted.normalize() {
+                    return json_error(400, error);
+                }
+                let old = state.cfg.visitors.clone();
                 state.cfg.visitors = submitted.clone();
                 if let Err(error) = Self::save_locked(&state) {
+                    state.cfg.visitors = old;
                     return json_error(500, format!("保存失败: {error}"));
                 }
-                json_response(serde_json::to_value(submitted).unwrap_or(Value::Null))
+                json_response(Self::visitor_settings_info(&submitted))
             }
             _ => placeholder("visitors"),
         }
@@ -6675,6 +6687,90 @@ mod tests {
         assert!(module.replay_thread.lock().unwrap().is_some());
         module.stop_replay_sampler();
         assert!(module.replay_thread.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn visitor_settings_api_matches_go_shape_and_validation() {
+        let module = setup();
+        let path = "/api/webservice/visitors/settings";
+
+        let initial = module.handle(&request("GET", path, json!({}))).unwrap();
+        assert_eq!(initial.status, 200);
+        let initial_body = json_body(Some(initial));
+        assert_eq!(
+            initial_body,
+            json!({"disable": false, "days": 30, "max": 10000, "count": 0, "fileBytes": 0})
+        );
+        assert!(initial_body.get("enable").is_none());
+        assert!(initial_body.get("keepDays").is_none());
+        assert!(initial_body.get("ignoreLocal").is_none());
+
+        let saved = module
+            .handle(&request(
+                "PUT",
+                path,
+                json!({"disable": true, "days": 7, "max": 500}),
+            ))
+            .unwrap();
+        assert_eq!(saved.status, 200);
+        assert_eq!(
+            json_body(Some(saved)),
+            json!({"disable": true, "days": 7, "max": 500, "count": 0, "fileBytes": 0})
+        );
+        assert_eq!(
+            Module::lock(&module.state).cfg.visitors,
+            VisitorSettings {
+                disable: true,
+                days: 7,
+                max: 500,
+            }
+        );
+
+        let defaults = module
+            .handle(&request(
+                "PUT",
+                path,
+                json!({"disable": false, "days": 0, "max": 0}),
+            ))
+            .unwrap();
+        assert_eq!(defaults.status, 200);
+        assert_eq!(
+            json_body(Some(defaults)),
+            json!({"disable": false, "days": 30, "max": 10000, "count": 0, "fileBytes": 0})
+        );
+
+        for (body, message) in [
+            (
+                json!({"days": 181, "max": 500}),
+                "访客审计的保留天数需在 1~180 之间",
+            ),
+            (
+                json!({"days": 7, "max": 99}),
+                "访客审计的最多访客数需在 100~100000 之间",
+            ),
+        ] {
+            let response = module.handle(&request("PUT", path, body)).unwrap();
+            assert_eq!(response.status, 400);
+            assert_eq!(json_body(Some(response))["error"], message);
+        }
+
+        break_save(&module);
+        let failed = module
+            .handle(&request(
+                "PUT",
+                path,
+                json!({"disable": true, "days": 10, "max": 1000}),
+            ))
+            .unwrap();
+        assert_eq!(failed.status, 500);
+        assert_eq!(
+            Module::lock(&module.state).cfg.visitors,
+            VisitorSettings {
+                disable: false,
+                days: 30,
+                max: 10_000,
+            }
+        );
     }
 
     fn ban_request(method: &str, body: Value, remote: Option<&str>) -> Request {

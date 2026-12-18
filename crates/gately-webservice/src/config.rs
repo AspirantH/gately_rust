@@ -1386,9 +1386,34 @@ fn validate_login_logo(value: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VisitorSettings {
-    pub enable: bool,
-    pub keep_days: i64,
-    pub ignore_local: bool,
+    pub disable: bool,
+    pub days: i64,
+    pub max: i64,
+}
+
+impl VisitorSettings {
+    /// 与 Go `visitors.Settings.Normalize` 一致：0 取默认值，范围为 1..=180 与 100..=100000。
+    pub fn normalize(&mut self) -> Result<(), String> {
+        if self.days == 0 {
+            self.days = 30;
+        }
+        if self.max == 0 {
+            self.max = 10_000;
+        }
+        if !(1..=180).contains(&self.days) {
+            return Err("访客审计的保留天数需在 1~180 之间".into());
+        }
+        if !(100..=100_000).contains(&self.max) {
+            return Err("访客审计的最多访客数需在 100~100000 之间".into());
+        }
+        Ok(())
+    }
+
+    pub fn effective(&self) -> Self {
+        let mut normalized = self.clone();
+        let _ = normalized.normalize();
+        normalized
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1650,6 +1675,34 @@ mod tests {
         assert!(json.contains("\"listeners\""));
         let restored: FileConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.listeners.len(), 1);
+    }
+
+    #[test]
+    fn visitor_settings_normalize_and_validate() {
+        let mut settings = VisitorSettings::default();
+        settings.normalize().unwrap();
+        assert_eq!(
+            settings,
+            VisitorSettings {
+                disable: false,
+                days: 30,
+                max: 10_000,
+            }
+        );
+
+        settings.days = 181;
+        assert_eq!(
+            settings.normalize().unwrap_err(),
+            "访客审计的保留天数需在 1~180 之间"
+        );
+        settings.days = 180;
+        settings.max = 99;
+        assert_eq!(
+            settings.normalize().unwrap_err(),
+            "访客审计的最多访客数需在 100~100000 之间"
+        );
+        settings.max = 100_000;
+        assert!(settings.normalize().is_ok());
     }
 
     #[test]
