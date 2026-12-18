@@ -51,10 +51,11 @@ use gately_module::{
     Env, LogSourcer, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
     Summarizer,
 };
+use runtime::rate_metrics::{self, Rate, RatePoint, RATE_SERIES_SECONDS};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1266,12 +1267,18 @@ impl Module {
         response
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn topology_runtime_upstreams(
         state: &State,
         listener: &Listener,
         site: &Site,
         site_key: &str,
         site_id: &str,
+        now: i64,
+        window: usize,
+        focus: &str,
+        want_ip: Option<IpAddr>,
+        agg: &mut TopoAgg,
     ) -> Vec<Value> {
         let mut keys = vec![pool_key(&listener.key, site_key, None, None)];
         for location in &site.locations {
@@ -1295,16 +1302,29 @@ impl Module {
             let Some(pool) = state.pools.get(&key) else {
                 continue;
             };
-            for upstream in pool.status() {
+            for (index, upstream) in pool.status().into_iter().enumerate() {
+                let id = format!("u:{base}/{}", out.len());
+                let rate = pool.rate(index, now, window);
+                if focus == id {
+                    rate_metrics::add_series(
+                        &mut agg.series,
+                        pool.series(index, now, RATE_SERIES_SECONDS),
+                    );
+                }
+                if pool.each_recent(index, now, |ip, last| {
+                    agg.add_ip(ip, last, &id, want_ip, false);
+                }) {
+                    agg.ip_truncated = true;
+                }
                 let mut value = json!({
-                    "id": format!("u:{base}/{}", out.len()),
+                    "id": id,
                     "url": upstream.url,
                     "weight": upstream.weight,
                     "conns": upstream.conns,
                     "requests": upstream.requests,
                     "bytes": upstream.bytes,
                     "healthy": upstream.healthy,
-                    "rate": topo_rate(),
+                    "rate": topo_rate_value(rate),
                 });
                 if !upstream.scope.is_empty() {
                     value["scope"] = json!(upstream.scope);
@@ -1321,13 +1341,19 @@ impl Module {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn topology_site_snapshot(
         state: &State,
         listener: &Listener,
         site: &Site,
         is_default: bool,
         listener_running: bool,
-    ) -> Value {
+        now: i64,
+        window: usize,
+        focus: &str,
+        want_ip: Option<IpAddr>,
+        agg: &mut TopoAgg,
+    ) -> (Value, Rate) {
         let key = if is_default { "default" } else { &site.key };
         let id = format!("s:{}/{}", listener.key, key);
         let site_running = listener_running && site.enable;
@@ -1353,8 +1379,26 @@ impl Module {
         } else {
             (0, 0, 0, zero_status, zero_blocked)
         };
+        let rate = stats
+            .map(|stats| stats.rate(now, window))
+            .unwrap_or_default();
+        if let Some(stats) = stats {
+            agg.add_focus(
+                focus,
+                &id,
+                &listener.key,
+                stats.series(now, RATE_SERIES_SECONDS),
+            );
+            if stats.each_recent(now, |ip, last| {
+                agg.add_ip(ip, last, &id, want_ip, true);
+            }) {
+                agg.ip_truncated = true;
+            }
+        }
         let upstreams = if site_running {
-            Self::topology_runtime_upstreams(state, listener, site, key, &id)
+            Self::topology_runtime_upstreams(
+                state, listener, site, key, &id, now, window, focus, want_ip, agg,
+            )
         } else {
             topology_config_upstreams(site, &id)
         };
@@ -1371,7 +1415,7 @@ impl Module {
             "active": active,
             "errors": errors,
             "closed": 0,
-            "rate": topo_rate(),
+            "rate": topo_rate_value(rate),
             "status": status,
             "blocked": blocked,
             "guards": topology_site_guards(site),
@@ -1390,28 +1434,33 @@ impl Module {
                 object.insert("target".into(), json!(target));
             }
         }
-        value
+        (value, rate)
     }
 
     fn topology_snapshot_locked(
         state: &State,
-        qps: f64,
-        bps: f64,
         now: i64,
         focus: String,
         window: usize,
+        want_ip: Option<IpAddr>,
     ) -> Value {
+        let mut agg = TopoAgg::default();
         let mut total_requests = 0u64;
         let mut total_active = 0u64;
+        let mut total_rate = Rate::default();
         let mut listeners = Vec::new();
         for listener in &state.cfg.listeners {
             let error = state.errors.get(&listener.key).cloned().unwrap_or_default();
             let running = state.started && listener.enable && error.is_empty();
             let mut listener_requests = 0u64;
             let mut listener_active = 0u64;
+            let mut listener_rate = Rate::default();
             let mut sites = Vec::new();
             for site in &listener.sites {
-                let value = Self::topology_site_snapshot(state, listener, site, false, running);
+                let (value, rate) = Self::topology_site_snapshot(
+                    state, listener, site, false, running, now, window, &focus, want_ip, &mut agg,
+                );
+                listener_rate.add_rate(rate);
                 listener_requests =
                     listener_requests.saturating_add(value["requests"].as_u64().unwrap_or(0));
                 listener_active =
@@ -1419,8 +1468,19 @@ impl Module {
                 sites.push(value);
             }
             if listener.default.enable {
-                let value =
-                    Self::topology_site_snapshot(state, listener, &listener.default, true, running);
+                let (value, rate) = Self::topology_site_snapshot(
+                    state,
+                    listener,
+                    &listener.default,
+                    true,
+                    running,
+                    now,
+                    window,
+                    &focus,
+                    want_ip,
+                    &mut agg,
+                );
+                listener_rate.add_rate(rate);
                 listener_requests =
                     listener_requests.saturating_add(value["requests"].as_u64().unwrap_or(0));
                 listener_active =
@@ -1428,9 +1488,8 @@ impl Module {
                 sites.push(value);
             }
 
-            let (redirect, not_found) = state
-                .actions
-                .get(&listener.key)
+            let action_state = state.actions.get(&listener.key);
+            let (redirect, not_found) = action_state
                 .map(|actions| actions.counts())
                 .unwrap_or_default();
             let mut actions = Vec::new();
@@ -1439,19 +1498,55 @@ impl Module {
                 && (listener.plain_http == "redirect"
                     || (listener.http_port > 0 && listener.http_port_mode == "redirect"))
             {
+                let id = format!("a:{}/redirect", listener.key);
+                let rate = action_state
+                    .map(|actions| actions.rate(true, now, window))
+                    .unwrap_or_default();
+                if let Some(actions) = action_state {
+                    agg.add_focus(
+                        &focus,
+                        &id,
+                        &listener.key,
+                        actions.series(true, now, RATE_SERIES_SECONDS),
+                    );
+                    if actions.each_recent(true, now, |ip, last| {
+                        agg.add_ip(ip, last, &id, want_ip, true);
+                    }) {
+                        agg.ip_truncated = true;
+                    }
+                }
+                listener_rate.add_rate(rate);
                 actions.push(json!({
-                    "id": format!("a:{}/redirect", listener.key),
+                    "id": id,
                     "kind": "redirect",
                     "requests": redirect,
-                    "rate": topo_rate(),
+                    "rate": topo_rate_value(rate),
                 }));
             }
             if running && !listener.default.enable {
+                let id = format!("a:{}/notfound", listener.key);
+                let rate = action_state
+                    .map(|actions| actions.rate(false, now, window))
+                    .unwrap_or_default();
+                if let Some(actions) = action_state {
+                    agg.add_focus(
+                        &focus,
+                        &id,
+                        &listener.key,
+                        actions.series(false, now, RATE_SERIES_SECONDS),
+                    );
+                    if actions.each_recent(false, now, |ip, last| {
+                        agg.add_ip(ip, last, &id, want_ip, true);
+                    }) {
+                        agg.ip_truncated = true;
+                    }
+                }
+                listener_rate.add_rate(rate);
                 actions.push(json!({
-                    "id": format!("a:{}/notfound", listener.key),
+                    "id": id,
                     "kind": "notFound",
                     "requests": not_found,
-                    "rate": topo_rate(),
+                    "rate": topo_rate_value(rate),
                 }));
             }
             for action in &actions {
@@ -1460,6 +1555,7 @@ impl Module {
             }
             total_requests = total_requests.saturating_add(listener_requests);
             total_active = total_active.saturating_add(listener_active);
+            total_rate.add_rate(listener_rate);
 
             let mut value = json!({
                 "id": format!("l:{}", listener.key),
@@ -1479,7 +1575,7 @@ impl Module {
                 "proxyProtocol": listener.accept_proxy_protocol,
                 "requests": listener_requests,
                 "active": listener_active,
-                "rate": topo_rate(),
+                "rate": topo_rate_value(listener_rate),
                 "sites": sites,
                 "actions": actions,
             });
@@ -1498,20 +1594,24 @@ impl Module {
             listeners.push(value);
         }
 
+        let (ips, ip_total) = agg.finish_ips(want_ip);
         let mut value = json!({
             "time": now,
             "window": window,
             "enabled": state.cfg.settings.enable,
             "requests": total_requests,
             "active": total_active,
-            "rate": {"qps": qps, "bps": bps, "upBps": 0.0, "qps60": qps},
+            "rate": topo_rate_value(total_rate),
             "listeners": listeners,
-            "ips": [],
-            "ipTotal": 0,
-            "ipTruncated": false,
+            "ips": ips,
+            "ipTotal": ip_total,
+            "ipTruncated": agg.ip_truncated,
         });
         if !focus.is_empty() {
             value["focus"] = json!(focus);
+            if let Some(series) = agg.series.take().filter(|series| !series.is_empty()) {
+                value["series"] = json!(series);
+            }
         }
         value
     }
@@ -1543,91 +1643,49 @@ impl Module {
         self.replay_stop.store(false, Ordering::Relaxed);
         let module = self.clone();
         let stop = Arc::clone(&self.replay_stop);
-        let handle = std::thread::spawn(move || {
-            let mut last_requests = 0u64;
-            let mut last_bytes = 0u64;
-            let mut primed = false;
-            loop {
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| duration.as_millis() as i64)
-                    .unwrap_or(0);
-                let mut remaining = (now_ms / 1000 / REPLAY_STEP + 1) * REPLAY_STEP * 1000 - now_ms;
-                while remaining > 0 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let chunk = remaining.min(100);
-                    std::thread::sleep(Duration::from_millis(chunk as u64));
-                    remaining -= chunk;
-                }
+        let handle = std::thread::spawn(move || loop {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
+            let mut remaining = (now_ms / 1000 / REPLAY_STEP + 1) * REPLAY_STEP * 1000 - now_ms;
+            while remaining > 0 {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let sample = {
-                    let state = Module::lock(&module.state);
-                    if !state.started
-                        || !state.cfg.settings.enable
-                        || !state.cfg.replay.enable
-                        || !state.cfg.listeners.iter().any(|listener| listener.enable)
-                    {
-                        None
-                    } else {
-                        let mut requests = 0u64;
-                        let mut bytes_out = 0u64;
-                        let mut active = 0u64;
-                        for stats in state.traffic.values() {
-                            let snapshot = stats.snapshot();
-                            requests =
-                                requests.saturating_add(snapshot["requests"].as_u64().unwrap_or(0));
-                            bytes_out = bytes_out
-                                .saturating_add(snapshot["bytesOut"].as_u64().unwrap_or(0));
-                            active =
-                                active.saturating_add(snapshot["active"].as_u64().unwrap_or(0));
-                        }
-                        let qps = if primed {
-                            requests.saturating_sub(last_requests) as f64 / REPLAY_STEP as f64
-                        } else {
-                            0.0
-                        };
-                        let bps = if primed {
-                            bytes_out.saturating_sub(last_bytes) as f64 / REPLAY_STEP as f64
-                        } else {
-                            0.0
-                        };
-                        let summary = ReplaySummary {
-                            qps,
-                            bps,
-                            active: active.min(i32::MAX as u64) as i32,
-                            ips: state.traffic.len().min(i32::MAX as usize) as i32,
-                            issue: state.errors.values().any(|message| !message.is_empty()),
-                        };
-                        let seconds = runtime::now_ns() / 1_000_000_000;
-                        let stamp = (seconds + REPLAY_STEP / 2) / REPLAY_STEP * REPLAY_STEP;
-                        Some((
-                            Module::topology_snapshot_locked(
-                                &state,
-                                qps,
-                                bps,
-                                seconds,
-                                String::new(),
-                                10,
-                            ),
-                            summary,
-                            stamp,
-                            requests,
-                            bytes_out,
-                        ))
-                    }
-                };
-                if let Some((snapshot, summary, stamp, requests, bytes_out)) = sample {
-                    last_requests = requests;
-                    last_bytes = bytes_out;
-                    primed = true;
-                    Module::lock(&module.state)
-                        .replay
-                        .push_summary(stamp, snapshot, summary);
+                let chunk = remaining.min(100);
+                std::thread::sleep(Duration::from_millis(chunk as u64));
+                remaining -= chunk;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let sample = {
+                let state = Module::lock(&module.state);
+                if !state.started
+                    || !state.cfg.settings.enable
+                    || !state.cfg.replay.enable
+                    || !state.cfg.listeners.iter().any(|listener| listener.enable)
+                {
+                    None
+                } else {
+                    let seconds = runtime::now_ns() / 1_000_000_000;
+                    let stamp = (seconds + REPLAY_STEP / 2) / REPLAY_STEP * REPLAY_STEP;
+                    let snapshot = Module::topology_snapshot_locked(
+                        &state,
+                        seconds,
+                        String::new(),
+                        rate_metrics::RATE_AVG_WINDOW,
+                        None,
+                    );
+                    let summary = ReplaySummary::from_topology(&snapshot);
+                    Some((snapshot, summary, stamp))
                 }
+            };
+            if let Some((snapshot, summary, stamp)) = sample {
+                Module::lock(&module.state)
+                    .replay
+                    .push_summary(stamp, snapshot, summary);
             }
         });
         *self
@@ -1641,11 +1699,13 @@ impl Module {
             &query_param_decoded(request, "focus").unwrap_or_default(),
             512,
         );
-        if let Some(ip) = query_param_decoded(request, "ip") {
-            if !ip.trim().is_empty() && ip.parse::<IpAddr>().is_err() {
-                return json_error(400, "IP 地址无效");
-            }
-        }
+        let want_ip = match query_param_decoded(request, "ip") {
+            Some(ip) if !ip.trim().is_empty() => match ip.parse::<IpAddr>() {
+                Ok(ip) => Some(unmap_ip(ip)),
+                Err(_) => return json_error(400, "IP 地址无效"),
+            },
+            _ => None,
+        };
         let window = match query_param_decoded(request, "window") {
             Some(value) if !value.trim().is_empty() => match value.parse::<i64>() {
                 Ok(value) if (1..=60).contains(&value) => value as usize,
@@ -1656,7 +1716,7 @@ impl Module {
         let now = runtime::now_ns() / 1_000_000_000;
         let state = Self::lock(&self.state);
         json_response(Self::topology_snapshot_locked(
-            &state, 0.0, 0.0, now, focus, window,
+            &state, now, focus, window, want_ip,
         ))
     }
 
@@ -3611,8 +3671,113 @@ fn topo_clip(value: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
+const TOPO_MAX_IPS: usize = 500;
+const TOPO_MAX_AGG_IPS: usize = 5000;
+
+fn topo_rate_value(rate: Rate) -> Value {
+    json!({
+        "qps": rate.qps,
+        "bps": rate.bps,
+        "upBps": rate.up_bps,
+        "qps60": rate.qps60,
+    })
+}
+
 fn topo_rate() -> Value {
-    json!({"qps": 0.0, "bps": 0.0, "upBps": 0.0, "qps60": 0.0})
+    topo_rate_value(Rate::default())
+}
+
+#[derive(Default)]
+struct TopoIpAgg {
+    nodes: BTreeSet<String>,
+    last: i64,
+}
+
+#[derive(Default)]
+struct TopoAgg {
+    series: Option<Vec<RatePoint>>,
+    ips: HashMap<IpAddr, TopoIpAgg>,
+    ip_truncated: bool,
+}
+
+impl TopoAgg {
+    /// Go `addFocus`：focus 为本节点、实例整体或所属监听器时累加曲线；后端曲线只在精确命中时加入。
+    fn add_focus(&mut self, focus: &str, id: &str, listener_key: &str, points: Vec<RatePoint>) {
+        if focus.is_empty() || points.is_empty() {
+            return;
+        }
+        let listener_match = focus
+            .strip_prefix("l:")
+            .is_some_and(|key| key == listener_key);
+        if focus == id || focus == "internet" || focus == "gately" || listener_match {
+            rate_metrics::add_series(&mut self.series, points);
+        }
+    }
+
+    fn add_ip(
+        &mut self,
+        ip: IpAddr,
+        last: i64,
+        node: &str,
+        want_ip: Option<IpAddr>,
+        move_last: bool,
+    ) {
+        if !self.ips.contains_key(&ip) && self.ips.len() >= TOPO_MAX_AGG_IPS && Some(ip) != want_ip
+        {
+            self.ip_truncated = true;
+            return;
+        }
+        let entry = self.ips.entry(ip).or_default();
+        entry.nodes.insert(node.to_owned());
+        if move_last && last > entry.last {
+            entry.last = last;
+        }
+    }
+
+    fn finish_ips(&mut self, want_ip: Option<IpAddr>) -> (Vec<Value>, usize) {
+        let mut list: Vec<Value> = self
+            .ips
+            .iter()
+            .map(|(ip, item)| {
+                let mut nodes: Vec<String> = item.nodes.iter().cloned().collect();
+                nodes.sort();
+                json!({"ip": ip.to_string(), "nodes": nodes, "active": 0, "last": item.last})
+            })
+            .collect();
+        list.sort_by(|left, right| {
+            let left_last = left["last"].as_i64().unwrap_or(0);
+            let right_last = right["last"].as_i64().unwrap_or(0);
+            right_last.cmp(&left_last).then_with(|| {
+                left["ip"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(right["ip"].as_str().unwrap_or(""))
+            })
+        });
+        let total = list.len();
+        if total <= TOPO_MAX_IPS {
+            return (list, total);
+        }
+        self.ip_truncated = true;
+        let mut keep: Vec<Value> = list.iter().take(TOPO_MAX_IPS).cloned().collect();
+        if let Some(want) = want_ip {
+            let want = want.to_string();
+            if !keep
+                .iter()
+                .any(|item| item["ip"].as_str() == Some(want.as_str()))
+            {
+                if let Some(item) = list
+                    .iter()
+                    .skip(TOPO_MAX_IPS)
+                    .find(|item| item["ip"].as_str() == Some(want.as_str()))
+                    .cloned()
+                {
+                    keep.push(item);
+                }
+            }
+        }
+        (keep, total)
+    }
 }
 
 fn topology_site_guards(site: &Site) -> Vec<String> {
@@ -5223,7 +5388,7 @@ mod tests {
 
             let actions = Arc::new(runtime::ListenerActions::default());
             for _ in 0..4 {
-                actions.record_not_found();
+                actions.record_not_found("192.0.2.254".parse().unwrap(), 0);
             }
             state.actions.insert("l1".into(), actions);
         }
@@ -5356,6 +5521,99 @@ mod tests {
     }
 
     #[test]
+    fn topology_rate_series_and_recent_ips_match_go() {
+        let module = setup();
+        let now = runtime::now_ns() / 1_000_000_000 - 1;
+        let visitor: IpAddr = "192.0.2.1".parse().unwrap();
+        let action_ip: IpAddr = "192.0.2.2".parse().unwrap();
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+            let mut app = Site {
+                key: "app".into(),
+                name: "App".into(),
+                enable: true,
+                type_: config::TYPE_PROXY.into(),
+                targets: vec!["http://10.0.0.1:80".into()],
+                ..Site::default()
+            };
+            app.fill_defaults();
+            state.cfg.listeners = vec![Listener {
+                key: "l1".into(),
+                name: "web".into(),
+                enable: true,
+                sites: vec![app],
+                ..Listener::default()
+            }];
+
+            let stats = Arc::new(TrafficStats::default());
+            stats.note_request(visitor, now, 0);
+            stats.note_down(now, 100);
+            stats.record_request(
+                &visitor.to_string(),
+                200,
+                0,
+                100,
+                None,
+                runtime::now_minute(),
+            );
+            state.site_traffic.insert("l1/app".into(), stats);
+
+            let pool = Arc::new(UpstreamPool::new(&["http://10.0.0.1:80".into()], "").unwrap());
+            pool.note_use(0, Some(visitor), now);
+            pool.record_rate(0, now, 50, 10);
+            state.pools.insert(pool_key("l1", "app", None, None), pool);
+
+            let actions = Arc::new(runtime::ListenerActions::default());
+            actions.record_not_found(action_ip, now);
+            state.actions.insert("l1".into(), actions);
+        }
+
+        let view = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/topology",
+            "focus=l%3Al1&window=1",
+            json!({}),
+        )));
+        let site = &view["listeners"][0]["sites"][0];
+        assert_eq!(site["rate"]["qps"].as_f64(), Some(1.0));
+        assert_eq!(site["rate"]["bps"].as_f64(), Some(100.0));
+        assert_eq!(site["rate"]["upBps"].as_f64(), Some(0.0));
+        assert!((site["rate"]["qps60"].as_f64().unwrap() - 1.0 / 60.0).abs() < 1e-9);
+
+        let upstream = &site["upstreams"][0];
+        assert_eq!(upstream["rate"]["qps"].as_f64(), Some(1.0));
+        assert_eq!(upstream["rate"]["bps"].as_f64(), Some(50.0));
+        assert_eq!(upstream["rate"]["upBps"].as_f64(), Some(10.0));
+
+        let action = &view["listeners"][0]["actions"][0];
+        assert_eq!(action["rate"]["qps"].as_f64(), Some(1.0));
+        assert_eq!(view["listeners"][0]["rate"]["qps"].as_f64(), Some(2.0));
+        assert_eq!(view["listeners"][0]["rate"]["bps"].as_f64(), Some(100.0));
+        assert_eq!(view["rate"]["qps"].as_f64(), Some(2.0));
+        assert!((view["rate"]["qps60"].as_f64().unwrap() - 2.0 / 60.0).abs() < 1e-9);
+
+        let series = view["series"].as_array().unwrap();
+        assert_eq!(series.len(), 60);
+        assert_eq!(series[0]["t"].as_i64(), Some(now - 59));
+        assert_eq!(series[59]["t"].as_i64(), Some(now));
+        assert_eq!(series[58]["requests"].as_i64(), Some(0));
+        assert_eq!(series[59]["requests"].as_i64(), Some(2));
+        assert_eq!(series[59]["bytes"].as_i64(), Some(100));
+
+        let ips = view["ips"].as_array().unwrap();
+        assert_eq!(view["ipTotal"].as_u64(), Some(2));
+        assert!(!view["ipTruncated"].as_bool().unwrap());
+        assert_eq!(ips.len(), 2);
+        assert_eq!(ips[0]["ip"].as_str(), Some("192.0.2.1"));
+        assert_eq!(ips[0]["nodes"], json!(["s:l1/app", "u:l1/app/0"]));
+        assert_eq!(ips[0]["last"].as_i64(), Some(now));
+        assert_eq!(ips[1]["ip"].as_str(), Some("192.0.2.2"));
+        assert_eq!(ips[1]["nodes"], json!(["a:l1/notfound"]));
+    }
+
+    #[test]
     fn metrics_matches_go_prometheus_semantics() {
         let module = setup();
         {
@@ -5415,9 +5673,9 @@ mod tests {
             state.pools.insert("l1/s1/u0/".into(), user);
 
             let actions = Arc::new(runtime::ListenerActions::default());
-            actions.record_redirect();
-            actions.record_not_found();
-            actions.record_not_found();
+            actions.record_redirect("192.0.2.254".parse().unwrap(), 0);
+            actions.record_not_found("192.0.2.254".parse().unwrap(), 0);
+            actions.record_not_found("192.0.2.254".parse().unwrap(), 0);
             state.actions.insert("l1".into(), actions);
         }
 

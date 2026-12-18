@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rate_metrics::{Rate, RatePoint, RateRing, RecentIps};
+
 pub fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -185,6 +187,8 @@ struct UpstreamState {
     conns: AtomicI64,
     requests: AtomicI64,
     bytes: AtomicI64,
+    rate: RateRing,
+    recent: RecentIps,
 }
 
 impl Default for UpstreamState {
@@ -196,6 +200,8 @@ impl Default for UpstreamState {
             conns: AtomicI64::new(0),
             requests: AtomicI64::new(0),
             bytes: AtomicI64::new(0),
+            rate: RateRing::new(),
+            recent: RecentIps::new(),
         }
     }
 }
@@ -353,6 +359,39 @@ impl UpstreamPool {
 
     pub fn record_bytes(&self, index: usize, bytes: i64) {
         self.states[index].bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Go `proxyAttempt.use`：选中或切换后端时登记请求与访客地址。
+    pub(crate) fn note_use(&self, index: usize, client: Option<IpAddr>, sec: i64) {
+        let state = &self.states[index];
+        state.rate.add(sec, 1, 0);
+        if let Some(client) = client {
+            state.recent.touch(client, sec);
+        }
+    }
+
+    /// Go `upstreamBody` / `upstreamReqBody`：分别登记响应下行与请求上行字节。
+    pub(crate) fn record_rate(&self, index: usize, sec: i64, down: u64, up: u64) {
+        let state = &self.states[index];
+        state.rate.add(sec, 0, down as i64);
+        state.rate.add_up(sec, up as i64);
+    }
+
+    pub(crate) fn rate(&self, index: usize, now: i64, window: usize) -> Rate {
+        self.states[index].rate.rate(now, window)
+    }
+
+    pub(crate) fn series(&self, index: usize, now: i64, n: usize) -> Vec<RatePoint> {
+        self.states[index].rate.series(now, n)
+    }
+
+    pub(crate) fn each_recent<F: FnMut(IpAddr, i64)>(
+        &self,
+        index: usize,
+        now: i64,
+        visit: F,
+    ) -> bool {
+        self.states[index].recent.each(now, visit)
     }
 
     /// 连续 3 次失败后被动摘除 30 秒；主动检查开启时只置 down。
@@ -804,6 +843,8 @@ pub struct TrafficStats {
     bytes_out: AtomicU64,
     blocked: [AtomicU64; 5],
     metrics: Mutex<SiteMetrics>,
+    rate: RateRing,
+    recent: RecentIps,
 }
 
 impl Default for TrafficStats {
@@ -816,6 +857,8 @@ impl Default for TrafficStats {
             bytes_out: AtomicU64::new(0),
             blocked: std::array::from_fn(|_| AtomicU64::new(0)),
             metrics: Mutex::new(SiteMetrics::default()),
+            rate: RateRing::new(),
+            recent: RecentIps::new(),
         }
     }
 }
@@ -846,6 +889,30 @@ impl TrafficStats {
     pub fn record_bytes(&self, incoming: u64, outgoing: u64) {
         self.bytes_in.fetch_add(incoming, Ordering::Relaxed);
         self.bytes_out.fetch_add(outgoing, Ordering::Relaxed);
+    }
+
+    /// Go `ServeHTTP` 的请求到达打点：登记请求、访客地址与请求体上行字节。
+    pub(crate) fn note_request(&self, ip: IpAddr, sec: i64, incoming: u64) {
+        self.rate.add(sec, 1, 0);
+        self.rate.add_up(sec, incoming as i64);
+        self.recent.touch(ip, sec);
+    }
+
+    /// Go `statusRecorder.Write` 的响应下行打点。
+    pub(crate) fn note_down(&self, sec: i64, outgoing: u64) {
+        self.rate.add(sec, 0, outgoing as i64);
+    }
+
+    pub(crate) fn rate(&self, now: i64, window: usize) -> Rate {
+        self.rate.rate(now, window)
+    }
+
+    pub(crate) fn series(&self, now: i64, n: usize) -> Vec<RatePoint> {
+        self.rate.series(now, n)
+    }
+
+    pub(crate) fn each_recent<F: FnMut(IpAddr, i64)>(&self, now: i64, visit: F) -> bool {
+        self.recent.each(now, visit)
     }
 
     /// 站点级请求登记：与 Go `siteMetrics.record` 同口径，状态类与分钟桶按访客地址统计。
@@ -936,17 +1003,41 @@ pub(crate) fn latency_bound(index: usize) -> f64 {
 pub(crate) struct ListenerActions {
     redirect: AtomicU64,
     not_found: AtomicU64,
+    redirect_rate: RateRing,
+    not_found_rate: RateRing,
+    redirect_recent: RecentIps,
+    not_found_recent: RecentIps,
 }
 
 impl ListenerActions {
-    // TLS 终止尚未实现，redirect 计数在 Go 中由 HTTPS 跳转监听器登记；当前保留入口以便后续接线。
-    #[allow(dead_code)]
-    pub(crate) fn record_redirect(&self) {
-        self.redirect.fetch_add(1, Ordering::Relaxed);
+    fn ring(&self, redirect: bool) -> &RateRing {
+        if redirect {
+            &self.redirect_rate
+        } else {
+            &self.not_found_rate
+        }
     }
 
-    pub(crate) fn record_not_found(&self) {
+    fn recent(&self, redirect: bool) -> &RecentIps {
+        if redirect {
+            &self.redirect_recent
+        } else {
+            &self.not_found_recent
+        }
+    }
+
+    /// TLS 终止尚未实现，redirect 计数在 Go 中由 HTTPS 跳转监听器登记；当前保留入口以便后续接线。
+    #[allow(dead_code)]
+    pub(crate) fn record_redirect(&self, ip: IpAddr, sec: i64) {
+        self.redirect.fetch_add(1, Ordering::Relaxed);
+        self.redirect_rate.add(sec, 1, 0);
+        self.redirect_recent.touch(ip, sec);
+    }
+
+    pub(crate) fn record_not_found(&self, ip: IpAddr, sec: i64) {
         self.not_found.fetch_add(1, Ordering::Relaxed);
+        self.not_found_rate.add(sec, 1, 0);
+        self.not_found_recent.touch(ip, sec);
     }
 
     pub(crate) fn counts(&self) -> (u64, u64) {
@@ -954,6 +1045,23 @@ impl ListenerActions {
             self.redirect.load(Ordering::Relaxed),
             self.not_found.load(Ordering::Relaxed),
         )
+    }
+
+    pub(crate) fn rate(&self, redirect: bool, now: i64, window: usize) -> Rate {
+        self.ring(redirect).rate(now, window)
+    }
+
+    pub(crate) fn series(&self, redirect: bool, now: i64, n: usize) -> Vec<RatePoint> {
+        self.ring(redirect).series(now, n)
+    }
+
+    pub(crate) fn each_recent<F: FnMut(IpAddr, i64)>(
+        &self,
+        redirect: bool,
+        now: i64,
+        visit: F,
+    ) -> bool {
+        self.recent(redirect).each(now, visit)
     }
 }
 
@@ -1020,7 +1128,7 @@ fn upstream_unhealthy(node: &Value) -> bool {
 }
 
 impl ReplaySummary {
-    fn from_topology(value: &Value) -> Self {
+    pub(crate) fn from_topology(value: &Value) -> Self {
         let rate = value.get("rate").unwrap_or(&Value::Null);
         let issue = value
             .get("listeners")
@@ -2897,9 +3005,8 @@ pub fn apply_response_policy(
     set_header(headers, "content-length", body.len().to_string());
 }
 
-/// Go `rateRing` / `recentIPs` 的移植；当前先完成纯结构，下一批接入 topology。
+/// Go `rateRing` / `recentIPs` 的移植，供站点、后端、监听动作与拓扑汇总共用。
 pub mod rate_metrics {
-    #![allow(dead_code)]
 
     use serde::Serialize;
     use std::collections::HashMap;
@@ -2970,6 +3077,7 @@ pub mod rate_metrics {
     }
 
     /// Go `rateRing`：64 个槽位按秒号复用，零值可用。
+    #[derive(Debug)]
     pub struct RateRing {
         mu: Mutex<[RateBucket; RATE_SLOTS]>,
     }
@@ -3071,13 +3179,14 @@ pub mod rate_metrics {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Debug, Default)]
     pub(crate) struct RecentIpsState {
         pub(crate) addresses: HashMap<IpAddr, i64>,
         pub(crate) last_sweep: i64,
     }
 
     /// Go `recentIPs`：最近 60 秒内的活动地址，单节点最多 1024 项。
+    #[derive(Debug)]
     pub struct RecentIps {
         pub(crate) mu: Mutex<RecentIpsState>,
         pub(crate) overflow: AtomicI64,

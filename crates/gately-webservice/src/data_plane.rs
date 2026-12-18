@@ -219,6 +219,7 @@ fn pick_untried(
     for _ in 0..limit {
         let index = pool.pick(client_ip, now)?;
         if !tried.contains(&index) {
+            pool.note_use(index, client_ip, now / 1_000_000_000);
             return Some(index);
         }
         pool.release(index);
@@ -647,10 +648,17 @@ impl HttpHandler for ProxyHandler {
             return Response::not_found();
         };
         let started = Instant::now();
+        let start_sec = now_ns() / 1_000_000_000;
         let host = request.header("host").unwrap_or("");
+        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("").to_owned();
+        let client = resolve_client(peer, &request.headers, &snapshot.settings);
+        let visitor_addr = client.addr.to_string();
+        let incoming = request.body.len() as u64;
         let Some(site) = select_site(&snapshot.listener, host) else {
             if let Some(actions) = snapshot.actions.get(&self.listener_key) {
-                actions.record_not_found();
+                actions.record_not_found(client.addr, start_sec);
             }
             return Response::not_found();
         };
@@ -670,13 +678,9 @@ impl HttpHandler for ProxyHandler {
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
         if let Some(site_stats) = &site_stats {
             site_stats.begin_active();
+            site_stats.note_request(client.addr, start_sec, incoming);
         }
 
-        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
-            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("").to_owned();
-        let client = resolve_client(peer, &request.headers, &snapshot.settings);
-        let visitor_addr = client.addr.to_string();
         let local_port = socket_addr_port(&listen).map_or(0, |addr| addr.port());
         let hop_context = HopContext {
             listener_key: self.listener_key.clone(),
@@ -721,11 +725,16 @@ impl HttpHandler for ProxyHandler {
             connect_timeout,
             response_timeout,
         );
-        let incoming = request.body.len() as u64;
         let (mut response, outgoing) = match attempt.run(Some(client.addr)) {
             Ok(outcome) => {
                 let upstream_bytes = outcome.response.body.len() as u64;
                 pool.record_bytes(outcome.index, incoming as i64 + upstream_bytes as i64);
+                pool.record_rate(
+                    outcome.index,
+                    now_ns() / 1_000_000_000,
+                    upstream_bytes,
+                    incoming,
+                );
                 let mut headers = filtered_response_headers(&outcome.response.headers);
                 let mut body = outcome.response.body;
                 let status = outcome.response.status;
@@ -763,6 +772,7 @@ impl HttpHandler for ProxyHandler {
             set_header(&mut response.headers, "connection", "keep-alive".into());
         }
         if let Some(site_stats) = &site_stats {
+            site_stats.note_down(now_ns() / 1_000_000_000, outgoing);
             let latency_ms = if response.status == 101 {
                 None
             } else {
@@ -795,10 +805,17 @@ impl HttpHandler for ProxyHandler {
         }
         let snapshot = self.snapshot()?;
         let started = Instant::now();
+        let start_sec = now_ns() / 1_000_000_000;
         let host = request.header("host").unwrap_or("");
+        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("");
+        let client = resolve_client(peer, &request.headers, &snapshot.settings);
+        let visitor_addr = client.addr.to_string();
+        let incoming = request.body.len() as u64;
         let Some(site) = select_site(&snapshot.listener, host) else {
             if let Some(actions) = snapshot.actions.get(&self.listener_key) {
-                actions.record_not_found();
+                actions.record_not_found(client.addr, start_sec);
             }
             return None;
         };
@@ -816,12 +833,8 @@ impl HttpHandler for ProxyHandler {
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
         if let Some(site_stats) = &site_stats {
             site_stats.begin_active();
+            site_stats.note_request(client.addr, start_sec, incoming);
         }
-        let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
-            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("");
-        let client = resolve_client(peer, &request.headers, &snapshot.settings);
-        let visitor_addr = client.addr.to_string();
         let hop_context = HopContext {
             listener_key: self.listener_key.clone(),
             site: site.key.clone(),
@@ -862,7 +875,6 @@ impl HttpHandler for ProxyHandler {
             connect_timeout,
             response_timeout,
         );
-        let incoming = request.body.len() as u64;
         let mut attempt = match attempt.connect(Some(client.addr)) {
             Ok(attempt) => attempt,
             Err(error) => {
@@ -871,6 +883,7 @@ impl HttpHandler for ProxyHandler {
                 let outgoing = response.body.len() as u64;
                 if let Some(site_stats) = &site_stats {
                     site_stats.record_error();
+                    site_stats.note_down(now_ns() / 1_000_000_000, outgoing);
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         response.status,
@@ -961,8 +974,11 @@ impl HttpHandler for ProxyHandler {
         })();
         match result {
             Ok((outgoing, status, latency_ms)) => {
+                let sec = now_ns() / 1_000_000_000;
                 pool.record_bytes(attempt.index, incoming as i64 + outgoing as i64);
+                pool.record_rate(attempt.index, sec, outgoing, incoming);
                 if let Some(site_stats) = &site_stats {
+                    site_stats.note_down(sec, outgoing);
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         status,
