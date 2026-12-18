@@ -7591,6 +7591,12 @@ fn access_loose_equal(next: &Value, current: &Value) -> bool {
     if next.as_str() == Some(THIRD_LOGIN_SECRET_MASK) {
         return true;
     }
+    if let (Value::Number(next_number), Value::Number(current_number)) = (next, current) {
+        return match (next_number.as_f64(), current_number.as_f64()) {
+            (Some(next_value), Some(current_value)) => next_value == current_value,
+            _ => next == current,
+        };
+    }
     match (next, current) {
         (Value::Array(next), Value::Array(current)) => {
             next.len() == current.len()
@@ -7726,8 +7732,6 @@ fn access_item_risks(
                     &["enable"],
                     "site.",
                 ));
-                fields.sort();
-                fields.dedup();
             }
             _ => {}
         }
@@ -11301,13 +11305,14 @@ fn set_permissions_best_effort(path: &Path, file: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        advisory_affects, check_result_json, clock_result, compute_security, etag_matches,
-        extract_public_ip, has_security_section, is_overlay_iface, list_etag, listen_exposed,
-        nat_checks, new_etag_salt, parse_advisories, parse_backup_zip, parse_http_date,
-        parse_probe_target, parse_releases, parse_version, port_result, public_ip_result,
-        release_base, request_from_public, resolve_enabled, run_probe, run_self_check,
-        summary_has_issue, unix_calendar_parts, unix_now, upgrade_goarch, upgrade_goos,
-        validate_disabled, version_parsed_in_range, AdvisoryRange, App, AppHandler, DiskUsage,
+        access_changed_fields, access_item_risks, access_loose_equal, advisory_affects,
+        check_result_json, clock_result, compute_security, etag_matches, extract_public_ip,
+        has_security_section, is_overlay_iface, list_etag, listen_exposed, nat_checks,
+        new_etag_salt, parse_advisories, parse_backup_zip, parse_http_date, parse_probe_target,
+        parse_releases, parse_version, port_result, public_ip_result, release_base,
+        request_from_public, resolve_enabled, run_probe, run_self_check, summary_has_issue,
+        unix_calendar_parts, unix_now, upgrade_goarch, upgrade_goos, validate_disabled,
+        version_parsed_in_range, AccessPathHop, AdvisoryRange, App, AppHandler, DiskUsage,
         GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock, NetTrafficCounter,
         NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder, NetTrafficSource,
         OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
@@ -18070,6 +18075,103 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"moduleOff"));
         assert!(kinds.contains(&"lanOnly"));
+    }
+
+    #[test]
+    fn access_loose_equal_matches_go_json_semantics() {
+        assert!(access_loose_equal(&serde_json::Value::Null, &json!([])));
+        assert!(access_loose_equal(&serde_json::Value::Null, &json!({})));
+        assert!(access_loose_equal(&serde_json::Value::Null, &json!("")));
+        assert!(!access_loose_equal(&serde_json::Value::Null, &json!(false)));
+        assert!(!access_loose_equal(&serde_json::Value::Null, &json!(0)));
+        assert!(access_loose_equal(&json!("********"), &json!("secret")));
+        assert!(!access_loose_equal(&json!("secret"), &json!("********")));
+        assert!(!access_loose_equal(&json!("a"), &json!("b")));
+        assert!(access_loose_equal(
+            &json!([{"name": "x", "port": 1.0}]),
+            &json!([{"name": "y", "port": 1.0}])
+        ));
+        assert!(!access_loose_equal(
+            &json!([{"port": 2.0}]),
+            &json!([{"port": 1.0}])
+        ));
+        assert!(!access_loose_equal(
+            &json!({"secret": "********"}),
+            &json!({"secret": "real"})
+        ));
+        assert!(access_loose_equal(&json!(["********"]), &json!(["real"])));
+        assert!(access_loose_equal(
+            &json!({"secret": "********"}),
+            &json!({"secret": "********"})
+        ));
+        assert!(access_loose_equal(&json!(1), &json!(1.0)));
+        assert!(access_loose_equal(
+            &json!(9007199254740993i64),
+            &json!(9007199254740992i64)
+        ));
+        assert!(access_loose_equal(
+            &json!({"port": 1, "extra": 2}),
+            &json!({"port": 1})
+        ));
+        assert!(!access_loose_equal(
+            &json!({"port": 2}),
+            &json!({"port": 1})
+        ));
+        assert_eq!(
+            access_changed_fields(
+                json!({"z": 2, "a": 2, "name": "x"}).as_object().unwrap(),
+                json!({"z": 1, "a": 1, "name": "y"}).as_object().unwrap(),
+                &[],
+                "",
+            ),
+            vec!["a".to_owned(), "z".to_owned()]
+        );
+    }
+
+    #[test]
+    fn access_path_webservice_fields_keep_go_append_order() {
+        let fixtures = auth_fixtures();
+        write_access_config(
+            &fixtures.handler,
+            "webservice",
+            json!({
+                "listeners": [{
+                    "key": "ls",
+                    "enable": true,
+                    "upstreamProxy": "old",
+                    "sites": [{
+                        "key": "site",
+                        "enable": true,
+                        "domains": ["a.example.com"],
+                        "targets": ["http://127.0.0.1:9001"]
+                    }]
+                }]
+            }),
+        );
+        let app = fixtures.handler.app();
+        let app = app.lock().unwrap_or_else(|error| error.into_inner());
+        let hop = AccessPathHop {
+            kind: "webservice".into(),
+            rule: "ls".into(),
+            site: "site".into(),
+            ..AccessPathHop::default()
+        };
+        let body = json!({
+            "upstreamProxy": "new",
+            "sites": [{
+                "key": "site",
+                "enable": true,
+                "domains": ["b.example.com"],
+                "targets": ["http://127.0.0.1:9001"]
+            }]
+        });
+        let risks = access_item_risks(&app, "webservice", &hop, 0, &body);
+        assert_eq!(risks.len(), 1);
+        assert_eq!(risks[0].kind, "edit");
+        assert_eq!(
+            risks[0].fields,
+            vec!["upstreamProxy".to_owned(), "site.domains".to_owned()]
+        );
     }
 
     #[test]
