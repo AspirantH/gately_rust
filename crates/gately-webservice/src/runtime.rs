@@ -2897,9 +2897,247 @@ pub fn apply_response_policy(
     set_header(headers, "content-length", body.len().to_string());
 }
 
+/// Go `rateRing` / `recentIPs` 的移植；当前先完成纯结构，下一批接入 topology。
+pub mod rate_metrics {
+    #![allow(dead_code)]
+
+    use serde::Serialize;
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Mutex;
+
+    /// Go `rateSlots`：60 个完整秒、当前秒与余量。
+    pub(crate) const RATE_SLOTS: usize = 64;
+    /// Go `rateSeriesSeconds`：曲线返回 60 个完整秒。
+    pub(crate) const RATE_SERIES_SECONDS: usize = 60;
+    /// Go `rateAvgWindow`：默认均值窗口，接口可用 `window` 覆盖。
+    pub(crate) const RATE_AVG_WINDOW: usize = 10;
+    /// Go `recentWindow` / `recentCap`：近期地址窗口与每节点容量。
+    pub(crate) const RECENT_WINDOW: i64 = 60;
+    pub(crate) const RECENT_CAP: usize = 1024;
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct RateBucket {
+        sec: i64,
+        req: i64,
+        bytes: i64,
+        up: i64,
+    }
+
+    /// Go `Rate`：`qps`/`bps`/`upBps` 为窗口均值，`qps60` 固定取 60 秒。
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Rate {
+        pub qps: f64,
+        pub bps: f64,
+        pub up_bps: f64,
+        pub qps60: f64,
+    }
+
+    impl Rate {
+        /// Go `Rate.addRate`：逐字段累加，用于监听器与实例汇总。
+        pub fn add_rate(&mut self, other: Rate) {
+            self.qps += other.qps;
+            self.bps += other.bps;
+            self.up_bps += other.up_bps;
+            self.qps60 += other.qps60;
+        }
+    }
+
+    /// Go `RatePoint`：`t` 为 Unix 秒，`bytes` 为下行，`up` 为上行。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub struct RatePoint {
+        #[serde(rename = "t")]
+        pub time: i64,
+        pub requests: i64,
+        pub bytes: i64,
+        pub up: i64,
+    }
+
+    /// Go `addSeries`：同一时刻的曲线按位置累加；首条曲线为空时直接复制。
+    pub fn add_series(base: &mut Option<Vec<RatePoint>>, extra: Vec<RatePoint>) {
+        match base {
+            Some(points) => {
+                for (dst, src) in points.iter_mut().zip(extra) {
+                    dst.requests += src.requests;
+                    dst.bytes += src.bytes;
+                    dst.up += src.up;
+                }
+            }
+            None => *base = Some(extra),
+        }
+    }
+
+    /// Go `rateRing`：64 个槽位按秒号复用，零值可用。
+    pub struct RateRing {
+        mu: Mutex<[RateBucket; RATE_SLOTS]>,
+    }
+
+    impl Default for RateRing {
+        fn default() -> Self {
+            Self {
+                mu: Mutex::new(std::array::from_fn(|_| RateBucket::default())),
+            }
+        }
+    }
+
+    impl RateRing {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        fn slot(buckets: &mut [RateBucket; RATE_SLOTS], sec: i64) -> &mut RateBucket {
+            let index = sec.rem_euclid(RATE_SLOTS as i64) as usize;
+            if buckets[index].sec != sec {
+                buckets[index] = RateBucket {
+                    sec,
+                    ..RateBucket::default()
+                };
+            }
+            &mut buckets[index]
+        }
+
+        /// 在 `sec` 秒登记 `req` 个请求与 `bytes` 个下行字节；`sec <= 0` 忽略。
+        pub fn add(&self, sec: i64, req: i64, bytes: i64) {
+            if sec <= 0 {
+                return;
+            }
+            let mut buckets = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            let bucket = Self::slot(&mut buckets, sec);
+            bucket.req += req;
+            bucket.bytes += bytes;
+        }
+
+        /// 在 `sec` 秒登记 `n` 个上行字节；`sec <= 0` 忽略。
+        pub fn add_up(&self, sec: i64, n: i64) {
+            if sec <= 0 {
+                return;
+            }
+            let mut buckets = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            Self::slot(&mut buckets, sec).up += n;
+        }
+
+        /// `now` 之前 `n` 个完整秒的曲线，不含当前秒，时间正序，缺失秒为 0。
+        pub fn series(&self, now: i64, n: usize) -> Vec<RatePoint> {
+            let n = n.min(RATE_SLOTS - 1);
+            let buckets = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            (1..=n)
+                .rev()
+                .map(|i| {
+                    let sec = now - i as i64;
+                    let bucket = &buckets[sec.rem_euclid(RATE_SLOTS as i64) as usize];
+                    let live = bucket.sec == sec;
+                    RatePoint {
+                        time: sec,
+                        requests: if live { bucket.req } else { 0 },
+                        bytes: if live { bucket.bytes } else { 0 },
+                        up: if live { bucket.up } else { 0 },
+                    }
+                })
+                .collect()
+        }
+
+        /// `now` 之前 `n` 个完整秒的请求数、下行与上行字节之和。
+        pub fn sum(&self, now: i64, n: usize) -> (i64, i64, i64) {
+            let n = n.min(RATE_SLOTS - 1);
+            let buckets = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            let mut req = 0;
+            let mut bytes = 0;
+            let mut up = 0;
+            for i in 1..=n {
+                let sec = now - i as i64;
+                let bucket = &buckets[sec.rem_euclid(RATE_SLOTS as i64) as usize];
+                if bucket.sec == sec {
+                    req += bucket.req;
+                    bytes += bucket.bytes;
+                    up += bucket.up;
+                }
+            }
+            (req, bytes, up)
+        }
+
+        /// 速率快照；调用方保证 `window` 在 `1..=60` 内。
+        pub fn rate(&self, now: i64, window: usize) -> Rate {
+            let (req, bytes, up) = self.sum(now, window);
+            let (req60, _, _) = self.sum(now, RATE_SERIES_SECONDS);
+            let divisor = window.max(1) as f64;
+            Rate {
+                qps: req as f64 / divisor,
+                bps: bytes as f64 / divisor,
+                up_bps: up as f64 / divisor,
+                qps60: req60 as f64 / RATE_SERIES_SECONDS as f64,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct RecentIpsState {
+        pub(crate) addresses: HashMap<IpAddr, i64>,
+        pub(crate) last_sweep: i64,
+    }
+
+    /// Go `recentIPs`：最近 60 秒内的活动地址，单节点最多 1024 项。
+    pub struct RecentIps {
+        pub(crate) mu: Mutex<RecentIpsState>,
+        pub(crate) overflow: AtomicI64,
+    }
+
+    impl Default for RecentIps {
+        fn default() -> Self {
+            Self {
+                mu: Mutex::new(RecentIpsState::default()),
+                overflow: AtomicI64::new(0),
+            }
+        }
+    }
+
+    impl RecentIps {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// 在 `sec` 秒记录地址出现；IPv4-mapped 地址按 Go 的 `Unmap` 归一。
+        pub fn touch(&self, addr: IpAddr, sec: i64) {
+            let addr = crate::unmap_ip(addr);
+            let mut state = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            if state.addresses.contains_key(&addr) || state.addresses.len() < RECENT_CAP {
+                state.addresses.insert(addr, sec);
+                return;
+            }
+            if state.last_sweep != sec {
+                state.last_sweep = sec;
+                state
+                    .addresses
+                    .retain(|_, last| *last > sec - RECENT_WINDOW);
+                if state.addresses.len() < RECENT_CAP {
+                    state.addresses.insert(addr, sec);
+                    return;
+                }
+            }
+            self.overflow.store(sec, Ordering::Relaxed);
+        }
+
+        /// 遍历窗口内地址并删除过期项，返回窗口内是否发生过容量溢出。
+        pub fn each<F: FnMut(IpAddr, i64)>(&self, now: i64, mut visit: F) -> bool {
+            let mut state = self.mu.lock().unwrap_or_else(|error| error.into_inner());
+            state.addresses.retain(|addr, last| {
+                if *last <= now - RECENT_WINDOW {
+                    return false;
+                }
+                visit(*addr, *last);
+                true
+            });
+            self.overflow.load(Ordering::Relaxed) > now - RECENT_WINDOW
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::rate_metrics::*;
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn listener(sites: Vec<Site>) -> Listener {
         Listener {
@@ -3295,5 +3533,149 @@ server {
         assert!(parse_error_codes(&many).is_err());
         let error = parse_error_codes("404；abc").unwrap_err();
         assert!(error.contains("状态码 \"abc\" 无效"), "{error}");
+    }
+
+    #[test]
+    fn rate_ring_matches_go_series_and_windows() {
+        let ring = RateRing::new();
+        let now = 1_000_000;
+        ring.add(now, 5, 500);
+        ring.add(now - 1, 3, 300);
+        ring.add(now - 1, 1, 100);
+        ring.add(now - 10, 6, 600);
+        ring.add(now - 11, 7, 700);
+        ring.add(now - 60, 2, 0);
+        ring.add(now - 61, 100, 0);
+        ring.add(0, 100, 100);
+
+        let series = ring.series(now, RATE_SERIES_SECONDS);
+        assert_eq!(series.len(), 60);
+        assert_eq!(series[0].time, now - 60);
+        assert_eq!(series[59].time, now - 1);
+        assert_eq!(series[59].requests, 4);
+        assert_eq!(series[59].bytes, 400);
+        assert_eq!(series[0].requests, 2);
+        assert_eq!(series[30].requests, 0);
+
+        let rate = ring.rate(now, RATE_AVG_WINDOW);
+        assert!((rate.qps - 1.0).abs() < 1e-9);
+        assert!((rate.bps - 100.0).abs() < 1e-9);
+        assert!((rate.qps60 - 19.0 / 60.0).abs() < 1e-9);
+
+        ring.add(now - 1 + RATE_SLOTS as i64, 1, 0);
+        let reused = ring.series(now + RATE_SLOTS as i64, 1);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].requests, 1);
+        assert_eq!(ring.series(now, 1_000).len(), RATE_SLOTS - 1);
+    }
+
+    #[test]
+    fn rate_ring_tracks_up_bytes_and_aggregates() {
+        let ring = RateRing::new();
+        let now = 1_000_000;
+        ring.add(now - 1, 2, 1000);
+        ring.add_up(now - 1, 300);
+        ring.add_up(now - 4, 200);
+        ring.add_up(now, 999);
+        ring.add_up(0, 999);
+
+        let one = ring.rate(now, 1);
+        assert!((one.qps - 2.0).abs() < 1e-9);
+        assert!((one.bps - 1000.0).abs() < 1e-9);
+        assert!((one.up_bps - 300.0).abs() < 1e-9);
+        let five = ring.rate(now, 5);
+        assert!((five.qps - 0.4).abs() < 1e-9);
+        assert!((five.bps - 200.0).abs() < 1e-9);
+        assert!((five.up_bps - 100.0).abs() < 1e-9);
+
+        let series = ring.series(now, 4);
+        assert_eq!(series.len(), 4);
+        assert_eq!(series[3].up, 300);
+        assert_eq!(series[0].up, 200);
+        assert_eq!(series[3].bytes, 1000);
+
+        ring.add(now - 1 + RATE_SLOTS as i64, 1, 0);
+        let reused = ring.series(now + RATE_SLOTS as i64, 1);
+        assert_eq!(reused[0].up, 0);
+
+        let mut sum = Rate::default();
+        sum.add_rate(five);
+        sum.add_rate(five);
+        assert!((sum.up_bps - 200.0).abs() < 1e-9);
+        assert!((sum.bps - 400.0).abs() < 1e-9);
+
+        let mut merged = None;
+        add_series(&mut merged, series.clone());
+        add_series(&mut merged, series);
+        let merged = merged.unwrap();
+        assert_eq!(merged[3].up, 600);
+        assert_eq!(merged[3].bytes, 2000);
+    }
+
+    #[test]
+    fn recent_ips_matches_go_window_and_capacity() {
+        let recent = RecentIps::new();
+        let now = 2_000_000;
+        recent.touch("::ffff:192.0.2.1".parse().unwrap(), now - 70);
+        recent.touch("192.0.2.2".parse().unwrap(), now - 5);
+        let mut got = HashMap::new();
+        assert!(!recent.each(now, |addr, last| {
+            got.insert(addr.to_string(), last);
+        }));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got["192.0.2.2"], now - 5);
+        assert_eq!(recent.mu.lock().unwrap().addresses.len(), 1);
+
+        let recent = RecentIps::new();
+        for i in 0..RECENT_CAP {
+            let sec = if i % 2 == 0 {
+                now - RECENT_WINDOW - 1
+            } else {
+                now - 1
+            };
+            let addr = Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8);
+            recent.touch(IpAddr::V4(addr), sec);
+        }
+        let extra: IpAddr = "198.51.100.1".parse().unwrap();
+        recent.touch(extra, now);
+        {
+            let state = recent.mu.lock().unwrap();
+            assert!(state.addresses.contains_key(&extra));
+            assert_eq!(state.addresses.len(), RECENT_CAP / 2 + 1);
+        }
+
+        let mut i = 0;
+        loop {
+            let full = recent.mu.lock().unwrap().addresses.len() >= RECENT_CAP;
+            if full {
+                break;
+            }
+            let addr = Ipv4Addr::new(172, 16, (i >> 8) as u8, i as u8);
+            recent.touch(IpAddr::V4(addr), now);
+            i += 1;
+        }
+        let dropped: IpAddr = "198.51.100.2".parse().unwrap();
+        recent.touch(dropped, now);
+        {
+            let state = recent.mu.lock().unwrap();
+            assert_eq!(state.addresses.len(), RECENT_CAP);
+            assert!(!state.addresses.contains_key(&dropped));
+        }
+        assert_eq!(recent.overflow.load(Ordering::Relaxed), now);
+
+        recent
+            .mu
+            .lock()
+            .unwrap()
+            .addresses
+            .insert(extra, now - RECENT_WINDOW - 5);
+        let third: IpAddr = "198.51.100.3".parse().unwrap();
+        recent.touch(third, now);
+        assert!(!recent.mu.lock().unwrap().addresses.contains_key(&third));
+        recent.touch(third, now + 1);
+        assert!(recent.mu.lock().unwrap().addresses.contains_key(&third));
+
+        assert!(recent.each(now + 1, |_, _| {}));
+        assert!(!recent.each(now + RECENT_WINDOW + 1, |_, _| {}));
     }
 }
