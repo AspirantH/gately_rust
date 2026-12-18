@@ -3630,9 +3630,31 @@ mod tests {
             provider.upserts.lock().unwrap().len() > before_upserts
         });
 
-        let list = module
-            .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
-            .unwrap();
+        let latest = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&latest);
+        wait_for(
+            "同步完成后应发布 60 秒后的下次运行时间",
+            || {
+                let list = module
+                    .handle(&request("GET", "/api/ddns/tasks", json!({}), Vec::new()))
+                    .unwrap();
+                let state = &body(&list)[0]["state"];
+                let Some(last) = state["lastRun"].as_str() else {
+                    return false;
+                };
+                let Some(next) = state["nextRun"].as_str() else {
+                    return false;
+                };
+                let delta = rfc3339_unix(next) - rfc3339_unix(last);
+                if (59..=61).contains(&delta) {
+                    *slot.lock().unwrap() = Some(list);
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        let list = latest.lock().unwrap().take().unwrap();
         let state = &body(&list)[0]["state"];
         let last_run = state["lastRun"].as_str().unwrap();
         let next_run = state["nextRun"].as_str().unwrap();
