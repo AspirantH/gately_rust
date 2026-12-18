@@ -575,6 +575,11 @@ const LAT_BOUNDS: [f64; 50] = [
     6000.0, 7500.0, 10000.0, 15000.0, 20000.0, 30000.0, 60000.0,
 ];
 const LAT_BUCKETS: usize = LAT_BOUNDS.len() + 1;
+/// Prometheus 导出使用的延迟桶上界（毫秒），与 Go `latExportBounds` 一致。
+pub(crate) const LATENCY_EXPORT_BOUNDS: [f64; 13] = [
+    5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0,
+];
+pub(crate) const LATENCY_BUCKETS: usize = LAT_BUCKETS;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct MinuteBucket {
@@ -639,6 +644,7 @@ struct SiteMetrics {
     minutes: HashMap<i64, MinuteBucket>,
     current_minute: Option<i64>,
     current_latency: LatencyHistogram,
+    cumulative_latency: LatencyHistogram,
     latency_ring: HashMap<i64, (f64, f64)>,
 }
 
@@ -686,7 +692,9 @@ impl SiteMetrics {
                 self.current_minute = Some(minute);
                 self.current_latency = LatencyHistogram::default();
             }
-            self.current_latency.add(ms.max(0.0));
+            let ms = ms.max(0.0);
+            self.current_latency.add(ms);
+            self.cumulative_latency.add(ms);
         }
     }
 
@@ -822,6 +830,15 @@ impl TrafficStats {
         self.active.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// 站点级活跃计数；请求数由 `record_request` 登记，避免与 `begin` 重复。
+    pub(crate) fn begin_active(&self) {
+        self.active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn end_active(&self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn record_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -867,6 +884,24 @@ impl TrafficStats {
         self.snapshot()["blocked"].clone()
     }
 
+    pub(crate) fn status_counts(&self) -> [u64; 6] {
+        self.metrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .status
+    }
+
+    pub(crate) fn latency_totals(&self) -> ([u64; LATENCY_BUCKETS], [f64; LATENCY_BUCKETS]) {
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            metrics.cumulative_latency.counts,
+            metrics.cumulative_latency.sums,
+        )
+    }
+
     pub fn block(&self, reason: &str) {
         if let Some(index) = BLOCK_NAMES.iter().position(|item| *item == reason) {
             self.blocked[index].fetch_add(1, Ordering::Relaxed);
@@ -889,6 +924,36 @@ impl TrafficStats {
             "bytesOut": self.bytes_out.load(Ordering::Relaxed),
             "blocked": Value::Object(blocked),
         })
+    }
+}
+
+pub(crate) fn latency_bound(index: usize) -> f64 {
+    LAT_BOUNDS[index]
+}
+
+/// 监听器自身处理的请求计数，与 Go `listenerAct` 一致。
+#[derive(Debug, Default)]
+pub(crate) struct ListenerActions {
+    redirect: AtomicU64,
+    not_found: AtomicU64,
+}
+
+impl ListenerActions {
+    // TLS 终止尚未实现，redirect 计数在 Go 中由 HTTPS 跳转监听器登记；当前保留入口以便后续接线。
+    #[allow(dead_code)]
+    pub(crate) fn record_redirect(&self) {
+        self.redirect.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_not_found(&self) {
+        self.not_found.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (
+            self.redirect.load(Ordering::Relaxed),
+            self.not_found.load(Ordering::Relaxed),
+        )
     }
 }
 

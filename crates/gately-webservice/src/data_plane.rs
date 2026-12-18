@@ -11,8 +11,8 @@ use crate::hop::{strip_admin_cookies, AdminDest, HopContext};
 use crate::proxy::{plan_proxy, ProxyInput, ProxyPlan};
 use crate::runtime::{
     apply_header_lines, apply_response_policy, ip_limit_key, match_location, match_user_route,
-    now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, TrafficStats,
-    UpstreamPool,
+    now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, ListenerActions,
+    TrafficStats, UpstreamPool,
 };
 use crate::AdminListenGuard;
 use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
@@ -572,6 +572,7 @@ struct ProxySnapshot {
     pools: HashMap<String, Arc<UpstreamPool>>,
     traffic: HashMap<String, Arc<TrafficStats>>,
     site_traffic: HashMap<String, Arc<TrafficStats>>,
+    actions: HashMap<String, Arc<ListenerActions>>,
 }
 
 /// `gately_http::Handler` 的代理实现。
@@ -605,6 +606,7 @@ impl ProxyHandler {
             pools: state.pools.clone(),
             traffic: state.traffic.clone(),
             site_traffic: state.site_traffic.clone(),
+            actions: state.actions.clone(),
         })
     }
 
@@ -647,6 +649,9 @@ impl HttpHandler for ProxyHandler {
         let started = Instant::now();
         let host = request.header("host").unwrap_or("");
         let Some(site) = select_site(&snapshot.listener, host) else {
+            if let Some(actions) = snapshot.actions.get(&self.listener_key) {
+                actions.record_not_found();
+            }
             return Response::not_found();
         };
         let user_route = match_user_route(site, &request.headers);
@@ -663,6 +668,9 @@ impl HttpHandler for ProxyHandler {
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
+        if let Some(site_stats) = &site_stats {
+            site_stats.begin_active();
+        }
 
         let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -742,6 +750,9 @@ impl HttpHandler for ProxyHandler {
                 )
             }
             Err(error) => {
+                if let Some(site_stats) = &site_stats {
+                    site_stats.record_error();
+                }
                 let response =
                     proxy_error_response(error, site, request, host, &client.addr.to_string());
                 let outgoing = response.body.len() as u64;
@@ -751,7 +762,7 @@ impl HttpHandler for ProxyHandler {
         if !site.disable_keep_alives {
             set_header(&mut response.headers, "connection", "keep-alive".into());
         }
-        if let Some(site_stats) = site_stats {
+        if let Some(site_stats) = &site_stats {
             let latency_ms = if response.status == 101 {
                 None
             } else {
@@ -765,6 +776,7 @@ impl HttpHandler for ProxyHandler {
                 latency_ms,
                 now_minute(),
             );
+            site_stats.end_active();
         }
         if let Some(traffic) = traffic {
             traffic.begin();
@@ -784,7 +796,12 @@ impl HttpHandler for ProxyHandler {
         let snapshot = self.snapshot()?;
         let started = Instant::now();
         let host = request.header("host").unwrap_or("");
-        let site = select_site(&snapshot.listener, host)?;
+        let Some(site) = select_site(&snapshot.listener, host) else {
+            if let Some(actions) = snapshot.actions.get(&self.listener_key) {
+                actions.record_not_found();
+            }
+            return None;
+        };
         let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
         let key = pool_key(
@@ -797,6 +814,9 @@ impl HttpHandler for ProxyHandler {
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
+        if let Some(site_stats) = &site_stats {
+            site_stats.begin_active();
+        }
         let peer = socket_addr_port(request.header(REMOTE_ADDR_HEADER).unwrap_or(""))
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
         let listen = request.header(LOCAL_ADDR_HEADER).unwrap_or("");
@@ -850,6 +870,7 @@ impl HttpHandler for ProxyHandler {
                     proxy_error_response(error, site, request, host, &client.addr.to_string());
                 let outgoing = response.body.len() as u64;
                 if let Some(site_stats) = &site_stats {
+                    site_stats.record_error();
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         response.status,
@@ -858,6 +879,7 @@ impl HttpHandler for ProxyHandler {
                         Some(started.elapsed().as_secs_f64() * 1000.0),
                         now_minute(),
                     );
+                    site_stats.end_active();
                 }
                 let encoded = gately_http::encode_response(&response, &request.method);
                 return Some(stream.write_all(&encoded));
@@ -949,6 +971,7 @@ impl HttpHandler for ProxyHandler {
                         latency_ms,
                         now_minute(),
                     );
+                    site_stats.end_active();
                 }
                 if let Some(traffic) = traffic {
                     traffic.begin();
@@ -959,6 +982,7 @@ impl HttpHandler for ProxyHandler {
             Err(error) => {
                 pool.record_bytes(attempt.index, incoming as i64);
                 if let Some(site_stats) = &site_stats {
+                    site_stats.record_error();
                     site_stats.record_request(
                         &ip_limit_key(&visitor_addr),
                         502,
@@ -967,6 +991,7 @@ impl HttpHandler for ProxyHandler {
                         None,
                         now_minute(),
                     );
+                    site_stats.end_active();
                 }
                 return Some(Err(error));
             }

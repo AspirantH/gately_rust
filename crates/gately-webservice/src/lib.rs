@@ -52,7 +52,7 @@ use gately_module::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -131,6 +131,7 @@ struct State {
     traffic: HashMap<String, Arc<TrafficStats>>,
     /// 站点级统计，键为 `listener/site`；与 Go 的 `siteHandler.metrics` 一一对应。
     site_traffic: HashMap<String, Arc<TrafficStats>>,
+    actions: HashMap<String, Arc<runtime::ListenerActions>>,
     pools: HashMap<String, Arc<UpstreamPool>>,
     cache: HashMap<String, CacheEntry>,
     replay: ReplayRing,
@@ -149,6 +150,7 @@ impl Default for State {
             errors: HashMap::new(),
             traffic: HashMap::new(),
             site_traffic: HashMap::new(),
+            actions: HashMap::new(),
             pools: HashMap::new(),
             cache: HashMap::new(),
             replay: ReplayRing::new(1),
@@ -470,11 +472,16 @@ impl Module {
         let mut pools = std::mem::take(&mut state.pools);
         let mut traffic = std::mem::take(&mut state.traffic);
         let mut site_traffic = std::mem::take(&mut state.site_traffic);
+        let mut actions = std::mem::take(&mut state.actions);
         if state.started && state.cfg.settings.enable {
             for listener in &state.cfg.listeners {
                 if !listener.enable {
                     continue;
                 }
+                let action = actions
+                    .remove(&listener.key)
+                    .unwrap_or_else(|| Arc::new(runtime::ListenerActions::default()));
+                actions.insert(listener.key.clone(), action);
                 for site in listener
                     .sites
                     .iter()
@@ -573,6 +580,7 @@ impl Module {
             })
             .collect();
         state.site_traffic = site_traffic;
+        state.actions = actions;
         state.pools = pools;
     }
 
@@ -1005,18 +1013,247 @@ impl Module {
 
     fn handle_metrics(&self) -> Response {
         let state = Self::lock(&self.state);
-        let mut lines = vec![
-            "# HELP gately_webservice_requests 站点请求数".to_owned(),
-            "# TYPE gately_webservice_requests counter".to_owned(),
-        ];
-        for (key, stats) in &state.traffic {
-            let value = stats.snapshot()["requests"].as_u64().unwrap_or(0);
-            lines.push(format!(
-                "gately_webservice_requests{{site=\"{}\"}} {value}",
-                escape_label(key)
-            ));
+        let mut samples = Vec::new();
+        if state.started && state.cfg.settings.enable {
+            let mut rows: Vec<(String, String, String, Arc<TrafficStats>)> = Vec::new();
+            for listener in &state.cfg.listeners {
+                if !listener.enable {
+                    continue;
+                }
+                let listener_label = format!("{}#{}", listener.name, listener.key);
+                for site in listener
+                    .sites
+                    .iter()
+                    .chain(std::iter::once(&listener.default))
+                    .filter(|site| site.enable)
+                {
+                    let key = format!("{}/{}", listener.key, site.key);
+                    if let Some(stats) = state.site_traffic.get(&key) {
+                        rows.push((listener_label.clone(), site.label(), key, Arc::clone(stats)));
+                    }
+                }
+            }
+            rows.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+
+            for (listener_label, site_label, _, stats) in &rows {
+                let snapshot = stats.snapshot();
+                let base = metric_base_labels(listener_label, site_label);
+                add_metric(
+                    &mut samples,
+                    "gately_site_requests_total",
+                    "gately_site_requests_total",
+                    "Total requests handled by the site",
+                    "counter",
+                    base.clone(),
+                    snapshot["requests"].as_u64().unwrap_or(0) as f64,
+                );
+                add_metric(
+                    &mut samples,
+                    "gately_site_errors_total",
+                    "gately_site_errors_total",
+                    "Backend errors of the site",
+                    "counter",
+                    base.clone(),
+                    snapshot["errors"].as_u64().unwrap_or(0) as f64,
+                );
+                add_metric(
+                    &mut samples,
+                    "gately_site_active_requests",
+                    "gately_site_active_requests",
+                    "Requests currently in flight for the site",
+                    "gauge",
+                    base.clone(),
+                    snapshot["active"].as_u64().unwrap_or(0) as f64,
+                );
+                add_metric(
+                    &mut samples,
+                    "gately_site_response_bytes_total",
+                    "gately_site_response_bytes_total",
+                    "Total response bytes of the site",
+                    "counter",
+                    base.clone(),
+                    snapshot["bytesOut"].as_u64().unwrap_or(0) as f64,
+                );
+                let status = stats.status_counts();
+                for (index, class) in ["2xx", "3xx", "4xx", "5xx"].iter().enumerate() {
+                    let mut labels = base.clone();
+                    labels.insert("class".to_owned(), (*class).to_owned());
+                    add_metric(
+                        &mut samples,
+                        "gately_site_responses_total",
+                        "gately_site_responses_total",
+                        "Responses of the site by status class",
+                        "counter",
+                        labels,
+                        status[index + 2] as f64,
+                    );
+                }
+                let blocked = stats.blocked_value();
+                for reason in ["ban", "ip", "country", "rateLimit", "waf"] {
+                    let mut labels = base.clone();
+                    labels.insert("reason".to_owned(), reason.to_owned());
+                    add_metric(
+                        &mut samples,
+                        "gately_site_blocked_total",
+                        "gately_site_blocked_total",
+                        "Requests blocked by the site by reason",
+                        "counter",
+                        labels,
+                        blocked[reason].as_u64().unwrap_or(0) as f64,
+                    );
+                }
+                let (counts, sums) = stats.latency_totals();
+                let total: u64 = counts.iter().sum();
+                let sum_ms: f64 = sums.iter().sum();
+                let mut next = 0usize;
+                let mut cumulative = 0u64;
+                for bound_ms in runtime::LATENCY_EXPORT_BOUNDS {
+                    while next + 1 < runtime::LATENCY_BUCKETS
+                        && runtime::latency_bound(next) <= bound_ms
+                    {
+                        cumulative += counts[next];
+                        next += 1;
+                    }
+                    let mut labels = base.clone();
+                    labels.insert("le".to_owned(), format_metric_value(bound_ms / 1000.0));
+                    add_metric(
+                        &mut samples,
+                        "gately_site_request_duration_seconds_bucket",
+                        "gately_site_request_duration_seconds",
+                        "Time to first response byte of the site in seconds (excludes upgraded and aborted requests)",
+                        "histogram",
+                        labels,
+                        cumulative as f64,
+                    );
+                }
+                let mut labels = base.clone();
+                labels.insert("le".to_owned(), "+Inf".to_owned());
+                add_metric(
+                    &mut samples,
+                    "gately_site_request_duration_seconds_bucket",
+                    "gately_site_request_duration_seconds",
+                    "Time to first response byte of the site in seconds (excludes upgraded and aborted requests)",
+                    "histogram",
+                    labels,
+                    total as f64,
+                );
+                // Go 的 _sum / _count 采样点未设置 Family，写入时按各自名称独立成族。
+                add_metric(
+                    &mut samples,
+                    "gately_site_request_duration_seconds_sum",
+                    "gately_site_request_duration_seconds_sum",
+                    "",
+                    "gauge",
+                    base.clone(),
+                    sum_ms / 1000.0,
+                );
+                add_metric(
+                    &mut samples,
+                    "gately_site_request_duration_seconds_count",
+                    "gately_site_request_duration_seconds_count",
+                    "",
+                    "gauge",
+                    base.clone(),
+                    total as f64,
+                );
+            }
+
+            for (listener_label, site_label, key, _) in &rows {
+                let prefix = format!("{key}/");
+                let mut upstreams: Vec<_> = state
+                    .pools
+                    .iter()
+                    .filter(|(pool_key, _)| pool_key.starts_with(&prefix))
+                    .flat_map(|(_, pool)| pool.status())
+                    .collect();
+                upstreams.sort_by(|left, right| {
+                    left.url
+                        .cmp(&right.url)
+                        .then_with(|| left.scope.cmp(&right.scope))
+                        .then_with(|| left.match_.cmp(&right.match_))
+                });
+                for upstream in upstreams {
+                    let mut labels = metric_base_labels(listener_label, site_label);
+                    labels.insert("upstream".to_owned(), upstream.url.clone());
+                    match upstream.scope.as_str() {
+                        "location" => {
+                            labels.insert("route".to_owned(), upstream.match_.clone());
+                        }
+                        "user" => {
+                            labels.insert("route".to_owned(), format!("@{}", upstream.match_));
+                        }
+                        _ => {}
+                    }
+                    add_metric(
+                        &mut samples,
+                        "gately_upstream_up",
+                        "gately_upstream_up",
+                        "Whether the upstream is healthy (1) or down (0)",
+                        "gauge",
+                        labels.clone(),
+                        if upstream.healthy { 1.0 } else { 0.0 },
+                    );
+                    add_metric(
+                        &mut samples,
+                        "gately_upstream_requests_total",
+                        "gately_upstream_requests_total",
+                        "Requests forwarded to the upstream",
+                        "counter",
+                        labels.clone(),
+                        upstream.requests as f64,
+                    );
+                    add_metric(
+                        &mut samples,
+                        "gately_upstream_response_bytes_total",
+                        "gately_upstream_response_bytes_total",
+                        "Response body bytes received from the upstream",
+                        "counter",
+                        labels,
+                        upstream.bytes as f64,
+                    );
+                }
+            }
+
+            let mut actions: Vec<(String, (u64, u64))> = state
+                .cfg
+                .listeners
+                .iter()
+                .filter(|listener| listener.enable)
+                .map(|listener| {
+                    let label = format!("{}#{}", listener.name, listener.key);
+                    let counts = state
+                        .actions
+                        .get(&listener.key)
+                        .map(|counts| counts.counts())
+                        .unwrap_or_default();
+                    (label, counts)
+                })
+                .collect();
+            actions.sort_by(|left, right| left.0.cmp(&right.0));
+            for (listener_label, (redirect, not_found)) in actions {
+                for (action, value) in [("https_redirect", redirect), ("not_found", not_found)] {
+                    let mut labels = BTreeMap::new();
+                    labels.insert("listener".to_owned(), listener_label.clone());
+                    labels.insert("action".to_owned(), action.to_owned());
+                    add_metric(
+                        &mut samples,
+                        "gately_listener_requests_total",
+                        "gately_listener_requests_total",
+                        "Requests handled by the listener itself without a site",
+                        "counter",
+                        labels,
+                        value as f64,
+                    );
+                }
+            }
         }
-        Response::text(200, lines.join("\n"))
+        let mut response = Response::text(200, write_metric_samples(&samples));
+        response.headers.retain(|(name, _)| name != "content-type");
+        response.headers.push((
+            "content-type".to_owned(),
+            "text/plain; version=0.0.4; charset=utf-8".to_owned(),
+        ));
+        response
     }
 
     fn topology_snapshot_locked(state: &State, qps: f64, bps: f64) -> Value {
@@ -2844,6 +3081,102 @@ fn replay_focus_ok(value: &str) -> bool {
         .any(|character| character < '\u{20}' || character == '\u{7f}')
 }
 
+#[derive(Clone)]
+struct MetricSample {
+    name: &'static str,
+    family: &'static str,
+    help: &'static str,
+    metric_type: &'static str,
+    labels: BTreeMap<String, String>,
+    value: f64,
+}
+
+fn add_metric(
+    samples: &mut Vec<MetricSample>,
+    name: &'static str,
+    family: &'static str,
+    help: &'static str,
+    metric_type: &'static str,
+    labels: BTreeMap<String, String>,
+    value: f64,
+) {
+    samples.push(MetricSample {
+        name,
+        family,
+        help,
+        metric_type,
+        labels,
+        value,
+    });
+}
+
+fn metric_base_labels(listener: &str, site: &str) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    labels.insert("listener".to_owned(), listener.to_owned());
+    labels.insert("site".to_owned(), site.to_owned());
+    labels
+}
+
+fn format_metric_value(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
+            "+Inf".to_owned()
+        } else {
+            "-Inf".to_owned()
+        }
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_metric_labels(labels: &BTreeMap<String, String>) -> String {
+    if labels.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = labels
+        .iter()
+        .map(|(name, value)| format!("{}=\"{}\"", name, escape_label(value)))
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn write_metric_samples(samples: &[MetricSample]) -> String {
+    let mut order = Vec::new();
+    let mut groups: HashMap<String, Vec<&MetricSample>> = HashMap::new();
+    for sample in samples {
+        if !groups.contains_key(sample.family) {
+            order.push(sample.family.to_owned());
+        }
+        groups
+            .entry(sample.family.to_owned())
+            .or_default()
+            .push(sample);
+    }
+    let mut lines = Vec::new();
+    for family in order {
+        let group = &groups[&family];
+        if !group[0].help.is_empty() {
+            lines.push(format!("# HELP {} {}", family, group[0].help));
+        }
+        lines.push(format!("# TYPE {} {}", family, group[0].metric_type));
+        for sample in group {
+            lines.push(format!(
+                "{}{} {}",
+                sample.name,
+                format_metric_labels(&sample.labels),
+                format_metric_value(sample.value)
+            ));
+        }
+    }
+    let mut body = lines.join("\n");
+    if !lines.is_empty() {
+        body.push('\n');
+    }
+    body
+}
+
 fn escape_label(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -4182,10 +4515,195 @@ mod tests {
         let metrics = module
             .handle(&Request::new("GET", "/api/webservice/metrics"))
             .unwrap();
-        assert!(String::from_utf8_lossy(&metrics.body).contains("gately_webservice_requests"));
+        let body = String::from_utf8_lossy(&metrics.body);
+        assert!(body.contains("# TYPE gately_site_requests_total counter"));
+        assert!(body.contains("gately_site_requests_total{listener="));
         let topology = json_body(module.handle(&Request::new("GET", "/api/webservice/topology")));
         assert_eq!(topology["listeners"].as_array().unwrap().len(), 1);
         module.stop().unwrap();
+    }
+
+    #[test]
+    fn metrics_matches_go_prometheus_semantics() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.started = true;
+            state.cfg.settings.enable = true;
+            let mut alpha = Site {
+                key: "s1".into(),
+                name: "Alpha".into(),
+                enable: true,
+                ..Site::default()
+            };
+            alpha.fill_defaults();
+            let mut zed = Site {
+                key: "s2".into(),
+                domains: vec!["z.example.com".into()],
+                enable: true,
+                ..Site::default()
+            };
+            zed.fill_defaults();
+            state.cfg.listeners = vec![Listener {
+                key: "l1".into(),
+                name: "web".into(),
+                enable: true,
+                sites: vec![zed, alpha],
+                ..Listener::default()
+            }];
+            let minute = runtime::now_minute();
+            let stats = Arc::new(TrafficStats::default());
+            stats.record_request("192.0.2.1", 200, 0, 10, Some(4.0), minute);
+            stats.record_request("192.0.2.2", 404, 0, 20, Some(6.0), minute);
+            stats.record_request("192.0.2.3", 500, 0, 30, Some(120000.0), minute);
+            stats.record_error();
+            stats.begin_active();
+            stats.block("ban");
+            stats.block("rateLimit");
+            state.site_traffic.insert("l1/s1".into(), stats);
+            let other = Arc::new(TrafficStats::default());
+            other.record_request("192.0.2.4", 301, 0, 5, Some(7.0), minute);
+            state.site_traffic.insert("l1/s2".into(), other);
+
+            let pool = Arc::new(
+                UpstreamPool::new(&["http://127.0.0.1:8080".into()], "round_robin").unwrap(),
+            );
+            state.pools.insert("l1/s1/".into(), pool);
+            let location = Arc::new(
+                UpstreamPool::new(&["http://127.0.0.1:8081".into()], "round_robin")
+                    .unwrap()
+                    .with_scope("location", "/api"),
+            );
+            state.pools.insert("l1/s1/l/api".into(), location);
+            let user = Arc::new(
+                UpstreamPool::new(&["http://127.0.0.1:8082".into()], "round_robin")
+                    .unwrap()
+                    .with_scope("user", "alice"),
+            );
+            state.pools.insert("l1/s1/u0/".into(), user);
+
+            let actions = Arc::new(runtime::ListenerActions::default());
+            actions.record_redirect();
+            actions.record_not_found();
+            actions.record_not_found();
+            state.actions.insert("l1".into(), actions);
+        }
+
+        let response = module.handle_metrics();
+        assert_eq!(response.status, 200);
+        assert!(response
+            .headers
+            .iter()
+            .any(|(name, value)| name == "content-type"
+                && value == "text/plain; version=0.0.4; charset=utf-8"));
+        let body = String::from_utf8(response.body).unwrap();
+        let has_line = |line: &str| {
+            assert!(
+                body.lines().any(|item| item == line),
+                "缺少指标行 {line:?}:\n{body}"
+            );
+        };
+        let types: Vec<_> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "gately_site_requests_total counter",
+                "gately_site_errors_total counter",
+                "gately_site_active_requests gauge",
+                "gately_site_response_bytes_total counter",
+                "gately_site_responses_total counter",
+                "gately_site_blocked_total counter",
+                "gately_site_request_duration_seconds histogram",
+                "gately_site_request_duration_seconds_sum gauge",
+                "gately_site_request_duration_seconds_count gauge",
+                "gately_upstream_up gauge",
+                "gately_upstream_requests_total counter",
+                "gately_upstream_response_bytes_total counter",
+                "gately_listener_requests_total counter",
+            ]
+        );
+        has_line("gately_site_requests_total{listener=\"web#l1\",site=\"Alpha\"} 3");
+        has_line("gately_site_requests_total{listener=\"web#l1\",site=\"z.example.com\"} 1");
+        has_line("gately_site_errors_total{listener=\"web#l1\",site=\"Alpha\"} 1");
+        has_line("gately_site_active_requests{listener=\"web#l1\",site=\"Alpha\"} 1");
+        has_line("gately_site_response_bytes_total{listener=\"web#l1\",site=\"Alpha\"} 60");
+        has_line("gately_site_responses_total{class=\"2xx\",listener=\"web#l1\",site=\"Alpha\"} 1");
+        has_line("gately_site_responses_total{class=\"3xx\",listener=\"web#l1\",site=\"Alpha\"} 0");
+        has_line("gately_site_responses_total{class=\"4xx\",listener=\"web#l1\",site=\"Alpha\"} 1");
+        has_line("gately_site_responses_total{class=\"5xx\",listener=\"web#l1\",site=\"Alpha\"} 1");
+        has_line("gately_site_blocked_total{listener=\"web#l1\",reason=\"ban\",site=\"Alpha\"} 1");
+        has_line("gately_site_blocked_total{listener=\"web#l1\",reason=\"ip\",site=\"Alpha\"} 0");
+        has_line(
+            "gately_site_blocked_total{listener=\"web#l1\",reason=\"country\",site=\"Alpha\"} 0",
+        );
+        has_line(
+            "gately_site_blocked_total{listener=\"web#l1\",reason=\"rateLimit\",site=\"Alpha\"} 1",
+        );
+        has_line("gately_site_blocked_total{listener=\"web#l1\",reason=\"waf\",site=\"Alpha\"} 0");
+        has_line(
+            "gately_site_request_duration_seconds_bucket{le=\"0.005\",listener=\"web#l1\",site=\"Alpha\"} 1",
+        );
+        has_line(
+            "gately_site_request_duration_seconds_bucket{le=\"0.01\",listener=\"web#l1\",site=\"Alpha\"} 2",
+        );
+        has_line(
+            "gately_site_request_duration_seconds_bucket{le=\"60\",listener=\"web#l1\",site=\"Alpha\"} 2",
+        );
+        has_line(
+            "gately_site_request_duration_seconds_bucket{le=\"+Inf\",listener=\"web#l1\",site=\"Alpha\"} 3",
+        );
+        has_line(
+            "gately_site_request_duration_seconds_sum{listener=\"web#l1\",site=\"Alpha\"} 120.01",
+        );
+        has_line(
+            "gately_site_request_duration_seconds_count{listener=\"web#l1\",site=\"Alpha\"} 3",
+        );
+        let alpha_buckets = body
+            .lines()
+            .filter(|line| {
+                line.starts_with("gately_site_request_duration_seconds_bucket{")
+                    && line.contains("site=\"Alpha\"")
+            })
+            .count();
+        assert_eq!(alpha_buckets, 14);
+        has_line(
+            "gately_upstream_up{listener=\"web#l1\",site=\"Alpha\",upstream=\"http://127.0.0.1:8080\"} 1",
+        );
+        has_line(
+            "gately_upstream_requests_total{listener=\"web#l1\",site=\"Alpha\",upstream=\"http://127.0.0.1:8080\"} 0",
+        );
+        has_line(
+            "gately_upstream_response_bytes_total{listener=\"web#l1\",site=\"Alpha\",upstream=\"http://127.0.0.1:8080\"} 0",
+        );
+        has_line(
+            "gately_upstream_up{listener=\"web#l1\",route=\"/api\",site=\"Alpha\",upstream=\"http://127.0.0.1:8081\"} 1",
+        );
+        has_line(
+            "gately_upstream_up{listener=\"web#l1\",route=\"@alice\",site=\"Alpha\",upstream=\"http://127.0.0.1:8082\"} 1",
+        );
+        has_line("gately_listener_requests_total{action=\"https_redirect\",listener=\"web#l1\"} 1");
+        has_line("gately_listener_requests_total{action=\"not_found\",listener=\"web#l1\"} 2");
+    }
+
+    #[test]
+    fn metric_text_escaping_matches_go() {
+        let mut labels = BTreeMap::new();
+        labels.insert("name".to_owned(), "a\"b\\c\nd".to_owned());
+        let body = write_metric_samples(&[MetricSample {
+            name: "gately_test_total",
+            family: "gately_test_total",
+            help: "help text",
+            metric_type: "counter",
+            labels,
+            value: 2.0,
+        }]);
+        assert_eq!(
+            body,
+            "# HELP gately_test_total help text\n# TYPE gately_test_total counter\ngately_test_total{name=\"a\\\"b\\\\c\\nd\"} 2\n"
+        );
     }
 
     #[test]
