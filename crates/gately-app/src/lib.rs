@@ -43,7 +43,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -216,6 +216,8 @@ pub struct AppHandler {
     fileusers: fileusers::FileUsersRegistry,
     /// 操作审计日志写入句柄；独立的 Mutex，不与 App 全局锁嵌套。
     audit: audit_api::AuditLog,
+    /// `GET /api/webservice/listeners` 弱 ETag 的进程盐；重启后旧 ETag 立即失效。
+    etag_salt: [u8; 16],
 }
 
 impl AppHandler {
@@ -245,6 +247,7 @@ impl AppHandler {
             net_traffic: Mutex::new(net_traffic),
             fileusers,
             audit,
+            etag_salt: new_etag_salt(),
         }
     }
 
@@ -294,6 +297,7 @@ impl AppHandler {
             net_traffic: Mutex::new(net_traffic),
             fileusers,
             audit,
+            etag_salt: new_etag_salt(),
         }
     }
 
@@ -459,6 +463,47 @@ impl AppHandler {
             response.body = translated.into_bytes();
         } else {
             response.body = body.into_bytes();
+        }
+        response
+    }
+
+    /// 与 Go `withETag` 一致：只处理 200 的监听列表，命中 If-None-Match 时返回空体 304。
+    fn with_listeners_etag(
+        &self,
+        request: &Request,
+        path: &str,
+        mut response: Response,
+    ) -> Response {
+        if request.method != "GET" || path != "/api/webservice/listeners" || response.status != 200
+        {
+            return response;
+        }
+        let write_allowed = request
+            .identity
+            .as_ref()
+            .is_some_and(|identity| matches_scopes(&identity.scopes, "webservice:write"));
+        let tag = list_etag(
+            &self.etag_salt,
+            log_lang(request).as_str(),
+            write_allowed,
+            &response.body,
+        );
+        if etag_matches(request.header("if-none-match"), &tag) {
+            response.status = 304;
+            response.headers.clear();
+            response.body.clear();
+            response.headers.push(("etag".into(), tag));
+            response
+                .headers
+                .push(("vary".into(), "Accept-Language".into()));
+            response
+                .headers
+                .push(("cache-control".into(), "no-store".into()));
+        } else {
+            response.headers.push(("etag".into(), tag));
+            response
+                .headers
+                .push(("vary".into(), "Accept-Language".into()));
         }
         response
     }
@@ -2249,6 +2294,44 @@ fn json_response(value: Value) -> Response {
     Response::json(200, value.to_string())
 }
 
+static ETAG_SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// 进程启动时生成 ETag 盐；无第三方随机源，使用纳秒时间、进程号与递增计数派生。
+fn new_etag_salt() -> [u8; 16] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let counter = ETAG_SALT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = format!("{nanos}:{}:{counter}", std::process::id());
+    let digest = sha256(seed.as_bytes());
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest[..16]);
+    salt
+}
+
+/// Go `listETag`：盐、语言、写权限与处理器输出字节共同决定弱 ETag。
+fn list_etag(salt: &[u8], lang: &str, write_allowed: bool, body: &[u8]) -> String {
+    let mut data = Vec::with_capacity(salt.len() + lang.len() + body.len() + 1);
+    data.extend_from_slice(salt);
+    data.extend_from_slice(lang.as_bytes());
+    data.push(u8::from(write_allowed));
+    data.extend_from_slice(body);
+    format!("W/\"{}\"", &sha256_hex(&data)[..32])
+}
+
+/// Go `etagMatches`：弱比较，支持 `W/` 前缀与 `*`。
+fn etag_matches(header: Option<&str>, tag: &str) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let want = tag.strip_prefix("W/").unwrap_or(tag);
+    header.split(',').any(|value| {
+        let value = value.trim();
+        value == "*" || value.strip_prefix("W/").unwrap_or(value) == want
+    })
+}
+
 fn log_lang(request: &Request) -> Lang {
     gately_i18n::request_lang(request.header("accept-language").unwrap_or(""))
 }
@@ -2677,6 +2760,7 @@ impl Handler for AppHandler {
             Ok(request) => request,
             Err(response) => return self.finish_log_response(request, response),
         };
+        let path = self.auth_path(&authenticated);
         let response = if let Some(response) = self.handle_admin(&authenticated) {
             response
         } else if self.is_static_get(&authenticated) {
@@ -2687,6 +2771,7 @@ impl Handler for AppHandler {
                 .unwrap_or_else(|error| error.into_inner())
                 .handle_request(&authenticated)
         };
+        let response = self.with_listeners_etag(&authenticated, &path, response);
         self.record_api_audit(&authenticated, &response);
         self.finish_log_response(&authenticated, response)
     }
@@ -11211,19 +11296,20 @@ fn set_permissions_best_effort(path: &Path, file: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        advisory_affects, check_result_json, clock_result, compute_security, extract_public_ip,
-        has_security_section, is_overlay_iface, listen_exposed, nat_checks, parse_advisories,
-        parse_backup_zip, parse_http_date, parse_probe_target, parse_releases, parse_version,
-        port_result, public_ip_result, release_base, request_from_public, resolve_enabled,
-        run_probe, run_self_check, summary_has_issue, unix_calendar_parts, unix_now,
-        upgrade_goarch, upgrade_goos, validate_disabled, version_parsed_in_range, AdvisoryRange,
-        App, AppHandler, DiskUsage, GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock,
-        NetTrafficCounter, NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder,
-        NetTrafficSource, OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure,
-        ProbeReason, ProbeTarget, PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory,
-        SelfCheckDeps, Snapshot, UpdateCache, UpdateDeps, UpgradeDeps, UpgradeSupport,
-        ADVISORIES_API, BACKUP_MAGIC, NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME,
-        PROBE_MAX_INFLIGHT, RELEASES_API, UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
+        advisory_affects, check_result_json, clock_result, compute_security, etag_matches,
+        extract_public_ip, has_security_section, is_overlay_iface, list_etag, listen_exposed,
+        nat_checks, new_etag_salt, parse_advisories, parse_backup_zip, parse_http_date,
+        parse_probe_target, parse_releases, parse_version, port_result, public_ip_result,
+        release_base, request_from_public, resolve_enabled, run_probe, run_self_check,
+        summary_has_issue, unix_calendar_parts, unix_now, upgrade_goarch, upgrade_goos,
+        validate_disabled, version_parsed_in_range, AdvisoryRange, App, AppHandler, DiskUsage,
+        GhAdvisory, GhRelease, IfaceAddr, IpFamily, NetTrafficClock, NetTrafficCounter,
+        NetTrafficCounters, NetTrafficLocalParts, NetTrafficRecorder, NetTrafficSource,
+        OnboardingState, Options, PortBindState, ProbeDeps, ProbeFailure, ProbeReason, ProbeTarget,
+        PublicIPResult, ReleaseBrief, RouteStatus, SecurityAdvisory, SelfCheckDeps, Snapshot,
+        UpdateCache, UpdateDeps, UpgradeDeps, UpgradeSupport, ADVISORIES_API, BACKUP_MAGIC,
+        NET_TRAFFIC_MAX_LINE_BYTES, ONBOARDING_NAME, PROBE_MAX_INFLIGHT, RELEASES_API,
+        UPDATE_CHECK_NAME, UPGRADE_RELEASE_API,
     };
     use crate::geoip_api::{parse_lookup_addr, query_values};
     use crate::log_api;
@@ -12368,6 +12454,155 @@ mod tests {
             .headers
             .push(("authorization".into(), format!("Bearer {token}")));
         request
+    }
+
+    #[test]
+    fn listeners_etag_inputs_and_weak_matching() {
+        let salt = [7u8; 16];
+        let tag = list_etag(&salt, "en", true, b"[]");
+        assert!(tag.starts_with("W/\""));
+        assert_eq!(tag.len(), 36);
+        assert_eq!(tag, list_etag(&salt, "en", true, b"[]"));
+        assert_ne!(tag, list_etag(&salt, "zh-CN", true, b"[]"));
+        assert_ne!(tag, list_etag(&salt, "en", false, b"[]"));
+        assert_ne!(tag, list_etag(&salt, "en", true, b"[{},{}]"));
+        assert_ne!(tag, list_etag(&[8u8; 16], "en", true, b"[]"));
+
+        assert!(!etag_matches(None, &tag));
+        assert!(!etag_matches(Some("W/\"stale\""), &tag));
+        assert!(etag_matches(Some(tag.strip_prefix("W/").unwrap()), &tag));
+        assert!(etag_matches(Some(&tag), &tag));
+        assert!(etag_matches(Some(&format!("\"bad\", {tag}")), &tag));
+        assert!(etag_matches(Some("*"), &tag));
+        assert_ne!(new_etag_salt(), new_etag_salt());
+    }
+
+    fn listeners_etag_fixture() -> (AppHandler, String, String) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gately-app-etag-{nanos}"));
+        let store = Store::open(dir.clone()).unwrap();
+        let mut accounts = AccountManager::open(store.clone()).unwrap();
+        accounts.set_password_cost(4);
+        accounts.ensure_initialized(None).unwrap();
+        accounts.add_user("viewer", "RiverBlue42!").unwrap();
+        let session = accounts
+            .login("1.2.3.4", "admin", DEFAULT_PASSWORD)
+            .unwrap()
+            .token;
+        let viewer = accounts
+            .login("1.2.3.4", "viewer", "RiverBlue42!")
+            .unwrap()
+            .token;
+        let mut opts = Options::new(dir);
+        opts.modules = vec![Box::new(gately_webservice::Module::new())];
+        let app = App::new(opts).unwrap();
+        let tokens = TokenManager::open(store, &["webservice".to_owned()]).unwrap();
+        (
+            AppHandler::with_managers(app, accounts, tokens),
+            session,
+            viewer,
+        )
+    }
+
+    #[test]
+    fn listeners_get_uses_weak_etag_and_returns_304() {
+        let (handler, session, _) = listeners_etag_fixture();
+        let base = bearer("GET", "/api/webservice/listeners", &session);
+        let first = handler.handle(&base);
+        assert_eq!(first.status, 200);
+        let tag = response_header(&first, "etag").unwrap().to_owned();
+        assert!(tag.starts_with("W/\""));
+        assert_eq!(response_header(&first, "vary"), Some("Accept-Language"));
+        assert!(response_header(&first, "cache-control").is_none());
+
+        let mut conditional = base.clone();
+        conditional
+            .headers
+            .push(("if-none-match".into(), tag.clone()));
+        let not_modified = handler.handle(&conditional);
+        assert_eq!(not_modified.status, 304);
+        assert!(not_modified.body.is_empty());
+        assert_eq!(response_header(&not_modified, "etag"), Some(tag.as_str()));
+        assert_eq!(
+            response_header(&not_modified, "vary"),
+            Some("Accept-Language")
+        );
+        assert_eq!(
+            response_header(&not_modified, "cache-control"),
+            Some("no-store")
+        );
+        assert!(response_header(&not_modified, "content-type").is_none());
+
+        let mut star = base.clone();
+        star.headers.push(("if-none-match".into(), "*".into()));
+        assert_eq!(handler.handle(&star).status, 304);
+
+        let mut stale = base;
+        stale
+            .headers
+            .push(("if-none-match".into(), "W/\"stale\"".into()));
+        let fresh = handler.handle(&stale);
+        assert_eq!(fresh.status, 200);
+        assert_eq!(response_header(&fresh, "etag"), Some(tag.as_str()));
+    }
+
+    #[test]
+    fn listeners_etag_varies_with_language_and_permission() {
+        let (handler, session, viewer) = listeners_etag_fixture();
+        let mut en = bearer("GET", "/api/webservice/listeners", &session);
+        en.headers.push(("accept-language".into(), "en".into()));
+        let mut zh = bearer("GET", "/api/webservice/listeners", &session);
+        zh.headers.push(("accept-language".into(), "zh-CN".into()));
+        let en_tag = response_header(&handler.handle(&en), "etag")
+            .unwrap()
+            .to_owned();
+        let zh_tag = response_header(&handler.handle(&zh), "etag")
+            .unwrap()
+            .to_owned();
+        assert_ne!(en_tag, zh_tag);
+        let readonly = handler.handle(&bearer("GET", "/api/webservice/listeners", &viewer));
+        assert_eq!(readonly.status, 200);
+        assert_ne!(response_header(&readonly, "etag"), Some(en_tag.as_str()));
+    }
+
+    #[test]
+    fn listeners_etag_tracks_content_changes() {
+        let (handler, session, _) = listeners_etag_fixture();
+        let request = bearer("GET", "/api/webservice/listeners", &session);
+        let before = response_header(&handler.handle(&request), "etag")
+            .unwrap()
+            .to_owned();
+        let created = handler.handle(&bearer_json(
+            "POST",
+            "/api/webservice/listeners",
+            &session,
+            json!({
+                "name": "etag", "port": 8080, "sites": [{
+                    "name": "app", "enable": true, "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]
+                }]
+            }),
+        ));
+        assert_eq!(created.status, 200);
+        let after = response_header(&handler.handle(&request), "etag")
+            .unwrap()
+            .to_owned();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn etag_only_applies_to_successful_listeners_get() {
+        let (handler, session, _) = listeners_etag_fixture();
+        let status = handler.handle(&bearer("GET", "/api/status", &session));
+        assert_eq!(status.status, 200);
+        assert!(response_header(&status, "etag").is_none());
+
+        let unauthorized = handler.handle(&Request::new("GET", "/api/webservice/listeners"));
+        assert_eq!(unauthorized.status, 401);
+        assert!(response_header(&unauthorized, "etag").is_none());
     }
 
     #[test]
