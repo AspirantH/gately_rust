@@ -424,23 +424,11 @@ impl AppHandler {
             .to_owned()
     }
 
-    /// 日志接口与 Go 一样在输出边界翻译错误响应；导出内容由逐条翻译处理。
-    fn finish_log_response(&self, request: &Request, mut response: Response) -> Response {
-        let path = {
-            let app = self.app.lock().unwrap_or_else(|error| error.into_inner());
-            app.strip_safe_path(&request.path)
-                .unwrap_or(&request.path)
-                .to_owned()
-        };
-        let is_log = path == "/api/logs"
-            || path.starts_with("/api/logs/")
-            || path.ends_with("/logs")
-            || path.contains("/logs/");
-        if !is_log {
-            return response;
-        }
+    /// 与 Go i18n 中间件一致：在输出边界翻译 API 错误响应及允许翻译的 JSON 响应。
+    fn finish_response(&self, request: &Request, mut response: Response) -> Response {
+        let path = self.auth_path(request);
         let lang = log_lang(request);
-        if lang == Lang::ZhCN {
+        if lang == Lang::ZhCN || !path.starts_with("/api/") {
             return response;
         }
         let content_type = response
@@ -449,16 +437,30 @@ impl AppHandler {
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.as_str())
             .unwrap_or("");
-        let body = String::from_utf8(response.body)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        // 日志成功响应已在处理器内按请求语言翻译；错误响应不受 skip 影响，仍在这里翻译。
+        let is_log = path == "/api/logs"
+            || path.starts_with("/api/logs/")
+            || path.ends_with("/logs")
+            || path.contains("/logs/");
+        let is_get = request.method.eq_ignore_ascii_case("GET");
+        if !gately_i18n::should_capture(response.status, content_type, &path, is_get, is_log) {
+            return response;
+        }
+        let body = match String::from_utf8(response.body) {
+            Ok(body) => body,
+            Err(error) => {
+                response.body = error.into_bytes();
+                return response;
+            }
+        };
         if let Some(translated) = gately_i18n::translate_response_body(
             lang,
             &path,
             content_type,
             response.status,
             &body,
-            request.method.eq_ignore_ascii_case("GET"),
-            false,
+            is_get,
+            is_log,
         ) {
             response.body = translated.into_bytes();
         } else {
@@ -2758,7 +2760,7 @@ impl Handler for AppHandler {
     fn handle(&self, request: &Request) -> Response {
         let authenticated = match self.authenticate(request) {
             Ok(request) => request,
-            Err(response) => return self.finish_log_response(request, response),
+            Err(response) => return self.finish_response(request, response),
         };
         let path = self.auth_path(&authenticated);
         let response = if let Some(response) = self.handle_admin(&authenticated) {
@@ -2771,9 +2773,9 @@ impl Handler for AppHandler {
                 .unwrap_or_else(|error| error.into_inner())
                 .handle_request(&authenticated)
         };
-        let response = self.with_listeners_etag(&authenticated, &path, response);
+        let response = self.finish_response(&authenticated, response);
         self.record_api_audit(&authenticated, &response);
-        self.finish_log_response(&authenticated, response)
+        self.with_listeners_etag(&authenticated, &path, response)
     }
 
     fn websocket(&self, request: &Request) -> Option<Arc<dyn WebSocketConnection>> {
@@ -12125,6 +12127,71 @@ mod tests {
         assert_eq!(exported.lines().count(), 2);
         assert!(exported.contains("\"message\":\"Dynamic DNS\""));
         assert!(!exported.contains("404 not found"));
+    }
+
+    #[test]
+    fn api_error_responses_follow_request_language() {
+        let dir = temp_config_dir("i18n-error-response");
+        let mut opts = Options::new(dir.clone());
+        opts.modules = vec![Box::new(RecordingModule::new(
+            "cron",
+            Arc::new(Mutex::new(Vec::new())),
+        ))];
+        let app = App::new(opts).unwrap();
+        let handler = AppHandler::with_auth(app, &dir).unwrap();
+
+        let mut english = log_request("POST", "/api/system/selfcheck", "");
+        english
+            .headers
+            .push(("accept-language".to_owned(), "en".to_owned()));
+        let response = handler.handle(&english);
+        assert_eq!(response.status, 401);
+        assert_eq!(
+            json_body(&response),
+            json!({"error": "Not signed in or session expired"})
+        );
+
+        let mut chinese = log_request("POST", "/api/system/selfcheck", "");
+        chinese
+            .headers
+            .push(("accept-language".to_owned(), "zh-CN".to_owned()));
+        let response = handler.handle(&chinese);
+        assert_eq!(json_body(&response), json!({"error": "未登录或登录已过期"}));
+    }
+
+    #[test]
+    fn response_translation_preserves_binary_and_log_success() {
+        let handler = AppHandler::new(
+            App::new(Options::new(temp_config_dir("i18n-response-guard"))).unwrap(),
+        );
+        let mut request = log_request("GET", "/api/example", "");
+        request
+            .headers
+            .push(("accept-language".to_owned(), "en".to_owned()));
+
+        let mut binary = Response::new(200, vec![0x1f, 0x8b, 0x08, 0xff, 0x00]);
+        binary
+            .headers
+            .push(("content-type".to_owned(), "application/gzip".to_owned()));
+        let binary = handler.finish_response(&request, binary);
+        assert_eq!(binary.body, vec![0x1f, 0x8b, 0x08, 0xff, 0x00]);
+
+        let mut cron = log_request("GET", "/api/cron/logs", "");
+        cron.headers
+            .push(("accept-language".to_owned(), "en".to_owned()));
+        let success = Response::json(200, r#"[{"message":"动态域名"}]"#.to_string());
+        let success = handler.finish_response(&cron, success);
+        assert_eq!(
+            String::from_utf8(success.body).unwrap(),
+            r#"[{"message":"动态域名"}]"#
+        );
+
+        let error = Response::json(400, r#"{"error":"请求体为空"}"#.to_string());
+        let error = handler.finish_response(&cron, error);
+        assert_eq!(
+            String::from_utf8(error.body).unwrap(),
+            r#"{"error":"Request body is empty"}"#
+        );
     }
 
     #[test]
