@@ -12,6 +12,7 @@ mod config;
 mod data_plane;
 mod error_styles;
 mod hop;
+mod login_preview;
 mod lucky;
 mod panel_sunpanel;
 mod proxy;
@@ -1849,10 +1850,10 @@ impl Module {
     }
 
     fn handle_login_page(&self, request: &Request, preview: bool) -> Response {
-        let mut state = Self::lock(&self.state);
         if preview {
-            return placeholder("loginpage/preview");
+            return login_preview::handle(request);
         }
+        let mut state = Self::lock(&self.state);
         if request.method.eq_ignore_ascii_case("GET") {
             return json_response(Self::login_page_view(&state));
         }
@@ -7373,6 +7374,20 @@ mod tests {
             .unwrap();
         assert_eq!(bad.status, 400);
         assert_eq!(Module::lock(&module.state).cfg.login_page.style, "minimal");
+
+        let preview = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/loginpage/preview",
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(preview.status, 200);
+        let previews = json_body(Some(preview));
+        assert_eq!(
+            previews.as_array().unwrap().len(),
+            config::LOGIN_STYLE_IDS.len() + 1
+        );
     }
 
     #[test]
