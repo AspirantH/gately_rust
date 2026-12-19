@@ -6260,6 +6260,35 @@ mod tests {
     }
 
     #[test]
+    fn listener_rejects_invalid_header_lines() {
+        let module = setup();
+        let status = |headers: Value| {
+            module
+                .handle(&request(
+                    "POST",
+                    "/api/webservice/listeners",
+                    json!({
+                        "name": "web",
+                        "port": 80,
+                        "sites": [{
+                            "name": "a",
+                            "domains": ["a.example.com"],
+                            "targets": ["http://127.0.0.1:8080"],
+                            "responseHeaders": headers,
+                        }],
+                    }),
+                ))
+                .unwrap()
+                .status
+        };
+
+        assert_eq!(status(json!(["Bad Name: x"])), 400);
+        assert!(listeners_view(&module).as_array().unwrap().is_empty());
+        assert_eq!(status(json!(["X-Custom: yes"])), 200);
+        assert_eq!(listeners_view(&module).as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn batch_site_set_error_page_options() {
         let module = setup();
         let created = create_listener(

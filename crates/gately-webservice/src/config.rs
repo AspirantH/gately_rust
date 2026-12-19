@@ -473,6 +473,33 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// 与 Go `validateHeaderLines` 一致：非法请求头会让后端 Transport 拒绝每个请求，保存时先拦下。
+fn validate_header_lines(list: &[String]) -> Result<(), String> {
+    const TCHAR: &[u8] = b"!#$%&'*+-.^_`|~";
+    for header in list {
+        let Some((name, value)) = header.split_once(':') else {
+            return Err(format!("请求头格式应为 Key: Value，实际 {header:?}"));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            return Err(format!("请求头格式应为 Key: Value，实际 {header:?}"));
+        }
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || TCHAR.contains(&byte))
+        {
+            return Err(format!("请求头名称 {name:?} 含有非法字符"));
+        }
+        if !value.bytes().all(|byte| {
+            byte == b'\t' || byte == b' ' || (0x21..=0x7e).contains(&byte) || byte >= 0x80
+        }) {
+            return Err(format!("请求头 {name} 的值含有非法字符"));
+        }
+    }
+    Ok(())
+}
+
 impl Site {
     /// Go `Site.fillDefaults`。
     pub fn fill_defaults(&mut self) {
@@ -568,6 +595,12 @@ impl Site {
         }
         if !self.knock_lan_cidrs.is_empty() {
             gately_iplist::parse_prefixes(&self.knock_lan_cidrs).map_err(|error| error.0)?;
+        }
+        let mut headers = self.request_headers.clone();
+        headers.extend(self.response_headers.iter().cloned());
+        validate_header_lines(&headers)?;
+        for location in &self.locations {
+            validate_header_lines(&location.request_headers)?;
         }
         if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
             return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
@@ -1512,6 +1545,31 @@ mod tests {
         submitted = "new".into();
         keep_secret("original", &mut submitted);
         assert_eq!(submitted, "new");
+    }
+
+    #[test]
+    fn validate_header_lines_rules() {
+        let good = vec![
+            "X-Custom: yes".to_owned(),
+            "Server:".to_owned(),
+            "Content-Security-Policy: default-src 'self'; img-src https://cdn.example.com:8443"
+                .to_owned(),
+            "Link: <https://x.example/a.css>; rel=preload".to_owned(),
+        ];
+        assert!(validate_header_lines(&good).is_ok());
+        for header in [
+            "NoColon",
+            ": v",
+            "Bad Name: x",
+            "X-中文: 1",
+            "X-A(b): 1",
+            "X-Ctl: a\u{1}b",
+        ] {
+            assert!(
+                validate_header_lines(&[header.to_owned()]).is_err(),
+                "{header:?} 应当校验失败"
+            );
+        }
     }
 
     #[test]
