@@ -500,6 +500,114 @@ fn validate_header_lines(list: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn redirect_part_index(name: &str, prefix: &str) -> bool {
+    let Some(index) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+        && index
+            .parse::<usize>()
+            .is_ok_and(|value| value >= 1 && value.to_string() == index)
+}
+
+/// Go `sampleVar` 的保存期示例值：变量替换后只需能解析为完整 URL。
+fn redirect_sample_var(name: &str) -> Result<Option<String>, String> {
+    let known = match name {
+        "host" => "example.com",
+        "port" => "443",
+        "hostAndPort" => "example.com:443",
+        "path" => "/a",
+        "PATH" => "a",
+        "args" => "?b=1",
+        "Args" => "b=1",
+        "ClientIP" | "RemoteIP" => "192.0.2.1",
+        "time" => "2006-01-02%2015:04:05",
+        "1" => "a",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return Ok(Some(known.to_owned()));
+    }
+    if redirect_part_index(name, "domainPart") || redirect_part_index(name, "pathPart") {
+        return Ok(Some("a".to_owned()));
+    }
+    if let Some(rule) = name.strip_prefix("STUN_") {
+        for (suffix, value) in [
+            ("_PORT", "40000"),
+            ("_IP", "192.0.2.1"),
+            ("_ADDR", "192.0.2.1:40000"),
+        ] {
+            if rule
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| !prefix.is_empty())
+            {
+                return Ok(Some(value.to_owned()));
+            }
+        }
+    }
+    if let Ok(index) = name.parse::<i64>() {
+        if index > 1 {
+            return Err(format!("站点域名只支持一个通配符，不能使用 {{{index}}}"));
+        }
+    }
+    Ok(None)
+}
+
+/// Go `expandVars` 的等价实现：未知变量原样保留，取离 `}` 最近的 `{`。
+fn expand_redirect_vars(template: &str) -> Result<String, String> {
+    if !template.contains('{') {
+        return Ok(template.to_owned());
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    loop {
+        let Some(start) = rest.find('{') else {
+            out.push_str(rest);
+            break;
+        };
+        let Some(relative_end) = rest[start..].find('}') else {
+            out.push_str(rest);
+            break;
+        };
+        let end = start + relative_end;
+        if let Some(inner) = rest[start..end].rfind('{') {
+            if inner > 0 {
+                let split = start + inner;
+                out.push_str(&rest[..split]);
+                rest = &rest[split..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..start]);
+        let name = &rest[start + 1..end];
+        match redirect_sample_var(name)? {
+            Some(value) => out.push_str(&value),
+            None => out.push_str(&rest[start..=end]),
+        }
+        rest = &rest[end + 1..];
+    }
+    Ok(out)
+}
+
+/// 纯 std 的 scheme + host 校验：与 Go `url.Parse` 的这两项判断一致，不限制协议。
+fn has_redirect_scheme_and_host(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let Some(host) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    !host.is_empty() && !host.contains(['{', '}', ' ', '\\'])
+}
+
 impl Site {
     /// Go `Site.fillDefaults`。
     pub fn fill_defaults(&mut self) {
@@ -552,11 +660,13 @@ impl Site {
                 }
             }
             TYPE_REDIRECT => {
-                if self.redirect_to.is_empty() {
-                    return Err("跳转地址不能为空".into());
+                self.redirect_to = self.redirect_to.trim().to_owned();
+                let sample = expand_redirect_vars(&self.redirect_to)?;
+                if !has_redirect_scheme_and_host(&sample) {
+                    return Err("重定向地址需为完整 URL".into());
                 }
-                if !(300..=399).contains(&self.redirect_code) {
-                    return Err("跳转状态码无效".into());
+                if !matches!(self.redirect_code, 301 | 302 | 307 | 308) {
+                    return Err("重定向状态码只能是 301/302/307/308".into());
                 }
             }
             TYPE_TEXT => {
@@ -1576,6 +1686,84 @@ mod tests {
                 "{header:?} 应当校验失败"
             );
         }
+    }
+
+    fn redirect_site(to: &str) -> Site {
+        Site {
+            type_: TYPE_REDIRECT.into(),
+            redirect_to: to.into(),
+            ..Site::default()
+        }
+    }
+
+    #[test]
+    fn redirect_validation_expands_variables_like_go() {
+        for target in [
+            "https://{host}",
+            "https://{host}{path}{args}",
+            "https://{host}:{port}{path}{args}",
+            "https://{1}.v4.7772888.xyz:{STUN_wz_PORT}{path}{args}",
+            "https://{STUN_web_ADDR}/{PATH}",
+            "https://{STUN_web_IP}:8443",
+            "https://{domainPart1}.example.com/{pathPart1}",
+            "https://example.com/{time}",
+            "myapp://host",
+            "  https://example.com  ",
+        ] {
+            let mut site = redirect_site(target);
+            assert!(site.validate().is_ok(), "{target:?} 应当通过");
+        }
+        let mut trimmed = redirect_site("  https://example.com  ");
+        trimmed.validate().unwrap();
+        assert_eq!(trimmed.redirect_to, "https://example.com");
+
+        for target in ["/rel", "{path}", "https://{unknown}", "scheme:", "https://"] {
+            let mut site = redirect_site(target);
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "重定向地址需为完整 URL",
+                "{target:?} 应当被拒绝"
+            );
+        }
+        let mut extra_wildcard = redirect_site("https://{1}.{2}.example.com");
+        assert_eq!(
+            extra_wildcard.validate().unwrap_err(),
+            "站点域名只支持一个通配符，不能使用 {2}"
+        );
+    }
+
+    #[test]
+    fn redirect_validation_accepts_only_go_status_codes() {
+        for code in [301, 302, 307, 308] {
+            let mut site = redirect_site("https://example.com");
+            site.redirect_code = code;
+            assert!(site.validate().is_ok(), "{code} 应当通过");
+        }
+        for code in [300, 303, 304, 305, 306, 309, 399, -1] {
+            let mut site = redirect_site("https://example.com");
+            site.redirect_code = code;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "重定向状态码只能是 301/302/307/308",
+                "{code} 应当被拒绝"
+            );
+        }
+        let mut default_code = redirect_site("https://example.com");
+        default_code.validate().unwrap();
+        assert_eq!(default_code.redirect_code, 302);
+    }
+
+    #[test]
+    fn redirect_variable_expansion_keeps_unknowns_and_rejects_extra_wildcards() {
+        assert_eq!(
+            expand_redirect_vars("https://{unknown}").unwrap(),
+            "https://{unknown}"
+        );
+        assert_eq!(expand_redirect_vars("{{host}").unwrap(), "{example.com");
+        assert_eq!(
+            expand_redirect_vars("https://{2}").unwrap_err(),
+            "站点域名只支持一个通配符，不能使用 {2}"
+        );
     }
 
     #[test]
