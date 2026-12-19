@@ -697,13 +697,46 @@ impl Module {
                 serde_json::to_value(state.cfg.settings.view()).unwrap_or(Value::Null),
             );
         }
-        let mut submitted: Settings = match parse_body(request) {
+        let raw: Value = match parse_body(request) {
             Ok(value) => value,
             Err(response) => return response,
         };
+        let mut submitted: Settings = match serde_json::from_value(raw.clone()) {
+            Ok(value) => value,
+            Err(error) => return json_error(400, format!("请求格式错误: {error}")),
+        };
+        let has = |key: &str| raw.get(key).is_some();
+        let legacy_sso = raw
+            .get("ssoDomain")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         submitted.normalize();
-        submitted.restore_secrets(&Self::lock(&self.state).cfg.settings);
-        submitted.auth_secret = Self::lock(&self.state).cfg.settings.auth_secret.clone();
+        {
+            let state = Self::lock(&self.state);
+            let old = &state.cfg.settings;
+            if !has("authUsers") {
+                submitted.auth_users = old.auth_users.clone();
+            }
+            if !has("selfServicePassword") {
+                submitted.self_service_password = old.self_service_password;
+            }
+            if !has("passkeyLogin") {
+                submitted.passkey_login = old.passkey_login;
+            }
+            if !has("oidc") {
+                submitted.oidc = old.oidc.clone();
+            }
+            if !has("ssoDomains") && !has("ssoDomain") {
+                submitted.sso_domains = old.sso_domains.clone();
+            }
+            if has("ssoDomain") && legacy_sso.is_empty() {
+                submitted.sso_domains.clear();
+            }
+            submitted.sso_domain.clear();
+            submitted.restore_secrets(old);
+            submitted.auth_secret = old.auth_secret.clone();
+        }
         if let Err(error) = submitted.validate() {
             return json_error(400, error);
         }
@@ -4854,6 +4887,44 @@ mod tests {
         let state = Module::lock(&module.state);
         assert_eq!(state.cfg.settings.auto_ban_seconds, 60);
         assert!(state.cfg.settings.auth_marker_key.is_empty());
+    }
+
+    #[test]
+    fn settings_put_keeps_omitted_auth_fields() {
+        let module = setup();
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.settings.sso_domains = vec!["sso.example.com".into()];
+            state.cfg.settings.self_service_password = true;
+            state.cfg.settings.passkey_login = true;
+        }
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/settings",
+                json!({"enable": true, "autoBanSeconds": 60}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        {
+            let state = Module::lock(&module.state);
+            assert_eq!(state.cfg.settings.sso_domains, vec!["sso.example.com"]);
+            assert!(state.cfg.settings.self_service_password);
+            assert!(state.cfg.settings.passkey_login);
+        }
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/settings",
+                json!({"ssoDomains": ["new.example.com"], "passkeyLogin": false}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let state = Module::lock(&module.state);
+        assert_eq!(state.cfg.settings.sso_domains, vec!["new.example.com"]);
+        assert!(state.cfg.settings.self_service_password);
+        assert!(!state.cfg.settings.passkey_login);
     }
 
     #[test]
