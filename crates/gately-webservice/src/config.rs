@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Component;
+
+use crate::runtime::CustomPageReport;
 
 /// 与 Go `crud.SecretMask` 一致。
 pub const SECRET_MASK: &str = "********";
@@ -1060,19 +1063,58 @@ pub struct ErrorPage {
     pub updated_at: String,
 }
 
+/// 与 Go `filepath.Clean` 一致地折叠 `.` 与 `..`，供页面文件路径校验使用。
+fn clean_error_page_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut cleaned = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    cleaned.to_string_lossy().into_owned()
+}
+
 impl ErrorPage {
     pub fn validate(&mut self) -> Result<(), String> {
+        self.validate_with_report().map(|_| ())
+    }
+
+    /// 与 Go `ErrorPage.validate` 一致：inline 页面清理后写回，file 页面检查文件可用性，
+    /// 同时返回可展示给管理员的检查报告。
+    pub fn validate_with_report(&mut self) -> Result<CustomPageReport, String> {
         self.name = self.name.trim().to_owned();
         if self.name.is_empty() {
-            return Err("页面名称不能为空".into());
+            return Err("名称不能为空".into());
         }
-        if self.source.is_empty() {
-            self.source = "html".to_owned();
+        if self.name.chars().count() > 64 {
+            return Err("名称不能超过 64 个字符".into());
         }
-        if !matches!(self.source.as_str(), "html" | "file") {
-            return Err(format!("不支持的页面来源 {:?}", self.source));
+        self.remark = self.remark.trim().to_owned();
+        if self.remark.chars().count() > 200 {
+            return Err("备注不能超过 200 个字符".into());
         }
-        Ok(())
+        match self.source.as_str() {
+            "inline" => {
+                self.file.clear();
+                let (page, report) = crate::runtime::sanitize_custom_page(self.html.as_bytes())?;
+                self.html = page;
+                Ok(report)
+            }
+            "file" => {
+                self.html.clear();
+                self.file = clean_error_page_path(self.file.trim());
+                let (_, report) = crate::runtime::read_custom_page_file(&self.file)?;
+                Ok(report)
+            }
+            _ => Err(format!("未知的页面来源 {:?}", self.source)),
+        }
     }
 }
 

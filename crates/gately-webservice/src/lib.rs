@@ -2553,6 +2553,131 @@ impl Module {
         json_response(json!({"changed": changed, "unchanged": unchanged, "moved": []}))
     }
 
+    const MAX_ERROR_PAGES: usize = 32;
+
+    fn localize_error_page_report(
+        mut report: runtime::CustomPageReport,
+        accept_language: &str,
+    ) -> runtime::CustomPageReport {
+        let lang = gately_i18n::request_lang(accept_language);
+        for item in &mut report.removed {
+            *item = gately_i18n::tr(lang, item);
+        }
+        for item in &mut report.warnings {
+            *item = gately_i18n::tr(lang, item);
+        }
+        report
+    }
+
+    /// Go `ErrorPage` 的 JSON 视图：`html`、`file` 与零值 `updatedAt` 均省略。
+    fn error_page_full_view(item: &ErrorPage) -> Value {
+        let mut value = json!({
+            "key": item.key.clone(),
+            "name": item.name.clone(),
+            "source": item.source.clone(),
+            "remark": item.remark.clone(),
+        });
+        if let Some(object) = value.as_object_mut() {
+            if !item.html.is_empty() {
+                object.insert("html".into(), Value::String(item.html.clone()));
+            }
+            if !item.file.is_empty() {
+                object.insert("file".into(), Value::String(item.file.clone()));
+            }
+            if !item.updated_at.is_empty() {
+                object.insert("updatedAt".into(), Value::String(item.updated_at.clone()));
+            }
+        }
+        value
+    }
+
+    fn handle_get_errorpage(&self, key: &str) -> Response {
+        let page = Self::lock(&self.state)
+            .cfg
+            .error_pages
+            .iter()
+            .find(|item| item.key == key)
+            .cloned();
+        match page {
+            Some(page) => json_response(Self::error_page_full_view(&page)),
+            None => json_error(404, "自定义错误页面不存在"),
+        }
+    }
+
+    fn handle_errorpage_save(&self, request: &Request, key: Option<&str>) -> Response {
+        let mut page: ErrorPage = match parse_body(request) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
+        let report = match page.validate_with_report() {
+            Ok(report) => report,
+            Err(error) => return json_error(400, error),
+        };
+        let mut state = Self::lock(&self.state);
+        let (position, page_key) = match key {
+            Some(key) => {
+                let Some(position) = state
+                    .cfg
+                    .error_pages
+                    .iter()
+                    .position(|item| item.key == key)
+                else {
+                    return json_error(404, "自定义错误页面不存在");
+                };
+                page.key = key.to_owned();
+                (Some(position), page.key.clone())
+            }
+            None => {
+                if state.cfg.error_pages.len() >= Self::MAX_ERROR_PAGES {
+                    return json_error(
+                        400,
+                        format!("自定义错误页面最多 {} 个", Self::MAX_ERROR_PAGES),
+                    );
+                }
+                let page_key = self.new_key("errorpages");
+                page.key = page_key.clone();
+                (None, page_key)
+            }
+        };
+        if state
+            .cfg
+            .error_pages
+            .iter()
+            .any(|item| item.key != page_key && item.name == page.name)
+        {
+            return json_error(400, "已有同名的自定义错误页面");
+        }
+        page.updated_at = gately_banlist::format_rfc3339(SystemTime::now()).unwrap_or_default();
+        let old = match position {
+            Some(position) => {
+                let old = state.cfg.error_pages[position].clone();
+                state.cfg.error_pages[position] = page.clone();
+                old
+            }
+            None => {
+                state.cfg.error_pages.push(page.clone());
+                ErrorPage::default()
+            }
+        };
+        if let Err(error) = Self::save_locked(&state) {
+            match position {
+                Some(position) => state.cfg.error_pages[position] = old,
+                None => {
+                    state.cfg.error_pages.pop();
+                }
+            }
+            return json_error(500, format!("保存失败: {error}"));
+        }
+        let view = ErrorPages::view(&state, &page);
+        ErrorPages::on_change(&mut state, &page_key);
+        let accept_language = request.header("accept-language").unwrap_or("").to_owned();
+        let report = Self::localize_error_page_report(report, &accept_language);
+        json_response(json!({
+            "page": view,
+            "report": serde_json::to_value(report).unwrap_or(Value::Null),
+        }))
+    }
+
     fn handle_errorpages_check(&self, request: &Request) -> Response {
         #[derive(serde::Deserialize, Default)]
         #[serde(default, rename_all = "camelCase")]
@@ -2566,21 +2691,24 @@ impl Module {
             Ok(value) => value,
             Err(response) => return response,
         };
-        let source = if body.source.is_empty() {
-            "html"
-        } else {
-            body.source.as_str()
+        let mut submitted = ErrorPage {
+            source: body.source,
+            html: body.html,
+            file: body.file,
+            name: "-".to_owned(),
+            ..ErrorPage::default()
         };
-        let (page, report) = match source {
-            "html" => match runtime::sanitize_custom_page(body.html.as_bytes()) {
-                Ok(value) => value,
+        let report = match submitted.validate_with_report() {
+            Ok(report) => report,
+            Err(error) => return json_error(400, error),
+        };
+        let page = if submitted.source == "file" {
+            match runtime::read_custom_page_file(&submitted.file) {
+                Ok(value) => value.0,
                 Err(error) => return json_error(400, error),
-            },
-            "file" => match runtime::read_custom_page_file(&body.file) {
-                Ok(value) => value,
-                Err(error) => return json_error(400, error),
-            },
-            other => return json_error(400, format!("不支持的页面来源 {other:?}")),
+            }
+        } else {
+            submitted.html
         };
         let code = if (400..=599).contains(&body.code) {
             body.code as u16
@@ -2589,14 +2717,7 @@ impl Module {
         };
         let accept_language = request.header("accept-language").unwrap_or("").to_owned();
         let preview = runtime::render_error_preview(&page, code, &accept_language);
-        let lang = gately_i18n::request_lang(&accept_language);
-        let mut report = report;
-        for item in &mut report.removed {
-            *item = gately_i18n::tr(lang, item);
-        }
-        for item in &mut report.warnings {
-            *item = gately_i18n::tr(lang, item);
-        }
+        let report = Self::localize_error_page_report(report, &accept_language);
         json_response(json!({
             "report": serde_json::to_value(report).unwrap_or(Value::Null),
             "preview": preview,
@@ -2616,13 +2737,8 @@ impl Module {
         let Some(page) = page else {
             return json_error(404, "自定义错误页面不存在");
         };
-        let source = if page.source.is_empty() {
-            "html"
-        } else {
-            page.source.as_str()
-        };
-        let cleaned = match source {
-            "html" => match runtime::sanitize_custom_page(page.html.as_bytes()) {
+        let cleaned = match page.source.as_str() {
+            "inline" => match runtime::sanitize_custom_page(page.html.as_bytes()) {
                 Ok(value) => value.0,
                 Err(error) => return json_error(400, error),
             },
@@ -2630,7 +2746,7 @@ impl Module {
                 Ok(value) => value.0,
                 Err(error) => return json_error(400, error),
             },
-            other => return json_error(400, format!("不支持的页面来源 {other:?}")),
+            other => return json_error(400, format!("未知的页面来源 {other:?}")),
         };
         let code = query_param(request, "code")
             .and_then(|value| value.parse::<i64>().ok())
@@ -4575,6 +4691,9 @@ impl ModuleTrait for Module {
             ("GET", ["errorpages", key, "preview"]) => {
                 Some(self.handle_errorpages_preview(request, key))
             }
+            ("POST", ["errorpages"]) => Some(self.handle_errorpage_save(request, None)),
+            ("GET", ["errorpages", key]) => Some(self.handle_get_errorpage(key)),
+            ("PUT", ["errorpages", key]) => Some(self.handle_errorpage_save(request, Some(key))),
             ("POST", ["listeners-delete"]) => Some(self.crud_batch_delete::<Listeners>(request)),
             ("PUT", ["listeners-enable"]) => Some(self.crud_batch_enable::<Listeners>(request)),
             ("PUT", ["listeners-order"]) => Some(self.crud_order::<Listeners>(request)),
@@ -4747,6 +4866,8 @@ mod tests {
     use super::*;
     use gately_logbuf::LogBuffer;
 
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
     fn request(method: &str, path: &str, body: Value) -> Request {
         let mut request = Request::new(method, path);
         request.body = serde_json::to_vec(&body).unwrap();
@@ -4755,9 +4876,10 @@ mod tests {
 
     fn setup() -> Module {
         let dir = std::env::temp_dir().join(format!(
-            "gately-webservice-test-{}-{}",
+            "gately-webservice-test-{}-{}-{}",
             std::process::id(),
-            runtime::now_ns()
+            runtime::now_ns(),
+            TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let logs = Arc::new(LogBuffer::new(100));
         let mut module = Module::new();
@@ -7659,7 +7781,7 @@ mod tests {
                 "POST",
                 "/api/webservice/errorpages/check",
                 json!({
-                    "source": "html",
+                    "source": "inline",
                     "html": "<h1>{code} {host} {path}</h1><img src=\"https://cdn.example.com/x.png\">",
                     "code": 404,
                 }),
@@ -7734,7 +7856,7 @@ mod tests {
                 "POST",
                 "/api/webservice/errorpages/check",
                 json!({
-                    "source": "html",
+                    "source": "inline",
                     "html": "<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0\"><title>  Bad  </title></head><body><script>alert(1)</script><a href=\"javascript:alert(1)\" onclick=\"x()\">x</a><form><input type=text></form><style>a{expression(alert(1))}</style><div>ok {title} {detail}</div></body></html>",
                     "code": 502,
                 }),
@@ -7770,9 +7892,10 @@ mod tests {
     fn errorpages_check_rejects_invalid_pages() {
         let module = setup();
         for body in [
-            json!({"source": "html", "html": ""}),
-            json!({"source": "html", "html": "plain text"}),
+            json!({"source": "inline", "html": ""}),
+            json!({"source": "inline", "html": "plain text"}),
             json!({"source": "unknown", "html": "<h1>x</h1>"}),
+            json!({"html": "<h1>x</h1>"}),
         ] {
             let response = module
                 .handle(&errorpages_request(
@@ -7786,6 +7909,182 @@ mod tests {
     }
 
     #[test]
+    fn errorpages_save_wraps_report_and_reads_full_page() {
+        let module = setup();
+        let response = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages",
+                json!({
+                    "name": " 品牌 ",
+                    "source": "inline",
+                    "html": "<h1 onclick=\"x()\">{code}</h1><script>alert(1)</script>",
+                    "remark": " 说明 ",
+                }),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let saved = json_body(Some(response));
+        let page = saved["page"].as_object().unwrap();
+        let key = page["key"].as_str().unwrap().to_owned();
+        assert_eq!(page["name"], "品牌");
+        assert_eq!(page["remark"], "说明");
+        assert!(page.get("html").is_none_or(|value| value.is_null()));
+        assert!(page["size"].as_u64().unwrap() > 0);
+        assert!(!page["updatedAt"].as_str().unwrap().is_empty());
+        let removed = saved["report"]["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.as_str())
+            .collect::<Vec<_>>();
+        assert!(removed.contains(&"脚本"), "{removed:?}");
+        assert!(
+            removed.contains(&"事件处理属性（onclick 等）"),
+            "{removed:?}"
+        );
+        let stored = Module::lock(&module.state).cfg.error_pages[0].clone();
+        assert!(!stored.html.contains("<script"));
+        assert!(!stored.html.contains("onclick"));
+
+        let path = format!("/api/webservice/errorpages/{key}");
+        let get = module.handle(&Request::new("GET", &path)).unwrap();
+        assert_eq!(get.status, 200);
+        let full = json_body(Some(get));
+        assert_eq!(full["key"], key);
+        assert!(full["html"].as_str().unwrap().contains("<h1>"));
+        assert!(!full["html"].as_str().unwrap().contains("<script"));
+
+        let duplicate = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages",
+                json!({"name": "品牌", "source": "inline", "html": "<h1>x</h1>"}),
+            ))
+            .unwrap();
+        assert_eq!(duplicate.status, 400);
+
+        let updated = module
+            .handle(&errorpages_request(
+                "PUT",
+                &path,
+                json!({"name": "品牌2", "source": "inline", "html": "<h1>{title}</h1>"}),
+            ))
+            .unwrap();
+        assert_eq!(updated.status, 200);
+        let updated = json_body(Some(updated));
+        assert_eq!(updated["page"]["key"], key);
+        assert_eq!(updated["page"]["name"], "品牌2");
+        assert_eq!(Module::lock(&module.state).cfg.error_pages.len(), 1);
+
+        let missing = module
+            .handle(&errorpages_request(
+                "PUT",
+                "/api/webservice/errorpages/none",
+                json!({"name": "x", "source": "inline", "html": "<h1>x</h1>"}),
+            ))
+            .unwrap();
+        assert_eq!(missing.status, 404);
+        let get_missing = module
+            .handle(&Request::new("GET", "/api/webservice/errorpages/none"))
+            .unwrap();
+        assert_eq!(get_missing.status, 404);
+    }
+
+    #[test]
+    fn errorpages_save_validates_pages_and_enforces_limit() {
+        let module = setup();
+        for body in [
+            json!({"name": "", "source": "inline", "html": "<h1>x</h1>"}),
+            json!({"name": "x", "source": "url", "html": "<h1>x</h1>"}),
+            json!({"name": "x", "source": "inline", "html": ""}),
+            json!({"name": "x", "source": "inline", "html": "plain text"}),
+            json!({"name": "x", "source": "file", "file": "page.html"}),
+        ] {
+            let response = module
+                .handle(&errorpages_request(
+                    "POST",
+                    "/api/webservice/errorpages",
+                    body.clone(),
+                ))
+                .unwrap();
+            assert_eq!(response.status, 400, "意外接受 {body:?}");
+        }
+        for index in 0..32 {
+            let response = module
+                .handle(&errorpages_request(
+                    "POST",
+                    "/api/webservice/errorpages",
+                    json!({
+                        "name": format!("p{index}"),
+                        "source": "inline",
+                        "html": "<h1>x</h1>",
+                    }),
+                ))
+                .unwrap();
+            assert_eq!(response.status, 200, "第 {index} 个页面保存失败");
+        }
+        let over = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages",
+                json!({"name": "over", "source": "inline", "html": "<h1>x</h1>"}),
+            ))
+            .unwrap();
+        assert_eq!(over.status, 400);
+    }
+
+    #[test]
+    fn errorpages_save_file_source_reports_and_clears_html() {
+        let module = setup();
+        let dir = std::env::temp_dir().join(format!(
+            "gately-errorpages-save-{}-{}",
+            std::process::id(),
+            runtime::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("page.html");
+        std::fs::write(&path, "<h1>from-file {code}</h1>").unwrap();
+        let file = path.to_string_lossy().into_owned();
+        let response = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages",
+                json!({"name": "文件页", "source": "file", "file": file, "html": "<h1>ignored</h1>"}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let saved = json_body(Some(response));
+        assert_eq!(saved["page"]["file"], file);
+        assert_eq!(saved["page"]["source"], "file");
+        assert!(saved["report"]["size"].as_u64().unwrap() > 0);
+        let (stored_html, stored_file) = {
+            let state = Module::lock(&module.state);
+            (
+                state.cfg.error_pages[0].html.clone(),
+                state.cfg.error_pages[0].file.clone(),
+            )
+        };
+        assert!(stored_html.is_empty());
+        assert_eq!(stored_file, file);
+
+        let missing = module
+            .handle(&errorpages_request(
+                "POST",
+                "/api/webservice/errorpages",
+                json!({
+                    "name": "缺失文件",
+                    "source": "file",
+                    "file": format!("{}.missing.html", file),
+                }),
+            ))
+            .unwrap();
+        assert_eq!(missing.status, 400);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn errorpages_preview_renders_inline_page_and_falls_back_code() {
         let module = setup();
         {
@@ -7793,7 +8092,7 @@ mod tests {
             state.cfg.error_pages.push(ErrorPage {
                 key: "inline".to_owned(),
                 name: "inline".to_owned(),
-                source: "html".to_owned(),
+                source: "inline".to_owned(),
                 html: "<h1>{code} {host}</h1>".to_owned(),
                 ..Default::default()
             });
@@ -7911,7 +8210,7 @@ mod tests {
             state.cfg.error_pages.push(ErrorPage {
                 key: "inline".into(),
                 name: "inline".into(),
-                source: "html".into(),
+                source: "inline".into(),
                 html: "<h1>inline</h1>".into(),
                 ..ErrorPage::default()
             });
