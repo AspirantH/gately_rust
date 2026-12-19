@@ -564,7 +564,13 @@ impl Site {
                     return Err("响应状态码无效".into());
                 }
             }
-            TYPE_STATIC | TYPE_PANEL | TYPE_CLOSE => {}
+            TYPE_PANEL => {
+                self.panel = self.panel.trim().to_owned();
+                if self.panel.is_empty() {
+                    return Err("请选择导航面板".into());
+                }
+            }
+            TYPE_STATIC | TYPE_CLOSE => {}
             other => return Err(format!("不支持的站点类型 {other:?}")),
         }
         if !matches!(

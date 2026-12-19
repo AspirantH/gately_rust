@@ -3580,7 +3580,9 @@ impl Collection for Listeners {
     fn validate(item: &mut Self::Item, state: &State) -> Result<(), String> {
         item.validate()?;
         check_ip_set_refs(item, &state.cfg.ip_lists)?;
-        check_error_page_refs(item, &state.cfg.error_pages)
+        check_error_page_refs(item, &state.cfg.error_pages)?;
+        check_knock_refs(item)?;
+        check_panel_refs(item, &state.cfg.panels)
     }
     fn merge(old: &Self::Item, updated: &mut Self::Item) {
         for site in &mut updated.sites {
@@ -3895,6 +3897,48 @@ fn check_ip_set_refs(listener: &Listener, lists: &[IPList]) -> Result<(), String
         &listener.default,
         error_page_default_label(listener, "默认站点"),
     )
+}
+
+/// 与 Go `checkKnockRefsLocked` 一致：默认站点与所有站点引用的敲门规则都必须存在。
+fn check_knock_refs(listener: &Listener) -> Result<(), String> {
+    let gate = iplist::knock_gate();
+    let check = |site: &Site| -> Result<(), String> {
+        for key in [site.knock.as_str(), site.knock_grant.rule.as_str()] {
+            if key.is_empty() {
+                continue;
+            }
+            if !gate.as_ref().is_some_and(|gate| gate.rule_exists(key)) {
+                return Err(format!(
+                    "站点 {} 引用的敲门规则 {key:?} 不存在（敲门模块未启用或规则已删除）",
+                    site.label()
+                ));
+            }
+        }
+        Ok(())
+    };
+    check(&listener.default)?;
+    for site in &listener.sites {
+        check(site)?;
+    }
+    Ok(())
+}
+
+/// 与 Go `checkPanelRefsLocked` 一致：面板站点引用的导航面板必须存在。
+fn check_panel_refs(listener: &Listener, panels: &[Panel]) -> Result<(), String> {
+    let check = |site: &Site, label: String| -> Result<(), String> {
+        if site.type_ == config::TYPE_PANEL && !panels.iter().any(|panel| panel.key == site.panel) {
+            return Err(format!("站点 {label} 引用的导航面板不存在"));
+        }
+        Ok(())
+    };
+    for site in &listener.sites {
+        check(site, error_page_site_label(listener, site))?;
+    }
+    let default = &listener.default;
+    if default.enable {
+        check(default, error_page_default_label(listener, "默认站点"))?;
+    }
+    Ok(())
 }
 
 struct Panels;
@@ -5620,6 +5664,125 @@ mod tests {
             json!({"keys": [key], "group": "apps"}),
         ));
         assert_eq!(group.unwrap().status, 200);
+    }
+
+    #[derive(Debug)]
+    struct KnownKnockGate;
+
+    impl iplist::KnockGate for KnownKnockGate {
+        fn rule_exists(&self, key: &str) -> bool {
+            key == "known"
+        }
+
+        fn allowed(&self, _addr: IpAddr, _key: &str) -> bool {
+            false
+        }
+
+        fn set_users(&self, _owner: &str, _users: HashMap<String, Vec<String>>) {}
+    }
+
+    struct KnockGateGuard;
+
+    impl Drop for KnockGateGuard {
+        fn drop(&mut self) {
+            iplist::set_knock_gate(None);
+        }
+    }
+
+    #[test]
+    fn listener_validates_panel_refs() {
+        let module = setup();
+        let post = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/listeners", body))
+                .unwrap()
+        };
+
+        let missing = post(json!({
+            "name": "bad", "port": 81,
+            "sites": [{"name": "nav", "enable": true, "type": "panel", "panel": "missing",
+                       "domains": ["nav.example.com"]}],
+        }));
+        assert_eq!(missing.status, 400);
+        assert!(String::from_utf8_lossy(&missing.body).contains("导航面板不存在"));
+        assert!(listeners_view(&module).as_array().unwrap().is_empty());
+
+        let empty = post(json!({
+            "name": "bad", "port": 82,
+            "sites": [{"name": "nav", "enable": true, "type": "panel", "panel": "",
+                       "domains": ["nav.example.com"]}],
+        }));
+        assert_eq!(empty.status, 400);
+        assert!(String::from_utf8_lossy(&empty.body).contains("请选择导航面板"));
+
+        let panel = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/panels",
+            json!({"name": "main", "enable": true}),
+        )));
+        let key = panel["key"].as_str().unwrap();
+        let valid = post(json!({
+            "name": "web", "port": 83,
+            "sites": [{"name": "nav", "enable": true, "type": "panel", "panel": key,
+                       "domains": ["nav.example.com"]}],
+        }));
+        assert_eq!(valid.status, 200);
+
+        let bad_default = post(json!({
+            "name": "", "port": 84, "sites": [],
+            "default": {"enable": true, "type": "panel", "panel": "missing"},
+        }));
+        assert_eq!(bad_default.status, 400);
+        assert!(String::from_utf8_lossy(&bad_default.body).contains(":84 / 默认站点"));
+
+        let disabled_default = post(json!({
+            "name": "disabled-default", "port": 85, "sites": [],
+            "default": {"enable": false, "type": "panel", "panel": "missing"},
+        }));
+        assert_eq!(disabled_default.status, 200);
+    }
+
+    #[test]
+    fn listener_validates_knock_refs() {
+        let _guard = KnockGateGuard;
+        iplist::set_knock_gate(Some(Arc::new(KnownKnockGate)));
+        let module = setup();
+        let post = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/listeners", body))
+                .unwrap()
+        };
+
+        let missing = post(json!({
+            "name": "bad", "port": 86,
+            "sites": [{"name": "a", "enable": false, "domains": ["a.example.com"],
+                       "targets": ["http://127.0.0.1:8080"], "knock": "missing"}],
+        }));
+        assert_eq!(missing.status, 400);
+        assert!(String::from_utf8_lossy(&missing.body).contains("敲门规则"));
+        assert!(String::from_utf8_lossy(&missing.body).contains("敲门模块未启用或规则已删除"));
+        assert!(listeners_view(&module).as_array().unwrap().is_empty());
+
+        let missing_grant = post(json!({
+            "name": "bad-grant", "port": 87,
+            "sites": [{"name": "a", "enable": true, "domains": ["a.example.com"],
+                       "targets": ["http://127.0.0.1:8080"], "knockGrant": {"rule": "missing"}}],
+        }));
+        assert_eq!(missing_grant.status, 400);
+
+        let bad_default = post(json!({
+            "name": "bad-default", "port": 88, "sites": [],
+            "default": {"enable": false, "knock": "missing"},
+        }));
+        assert_eq!(bad_default.status, 400);
+
+        let valid = post(json!({
+            "name": "web", "port": 89,
+            "sites": [{"name": "a", "enable": true, "domains": ["a.example.com"],
+                       "targets": ["http://127.0.0.1:8080"], "knock": "known",
+                       "knockGrant": {"rule": "known"}}],
+        }));
+        assert_eq!(valid.status, 200);
     }
 
     #[test]
