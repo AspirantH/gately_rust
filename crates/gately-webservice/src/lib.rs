@@ -2487,6 +2487,21 @@ impl Module {
             None => None,
         };
         let mut state = Self::lock(&self.state);
+        for reference in &batch.sites {
+            let Some(listener) = state
+                .cfg
+                .listeners
+                .iter()
+                .find(|listener| listener.key == reference.listener)
+            else {
+                return json_error(404, format!("监听器 {} 不存在", reference.listener));
+            };
+            if reference.site != "default"
+                && !listener.sites.iter().any(|site| site.key == reference.site)
+            {
+                return json_error(404, format!("站点 {} 不存在", reference.site));
+            }
+        }
         let old_listeners = state.cfg.listeners.clone();
         let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut changed = 0usize;
@@ -5685,6 +5700,61 @@ mod tests {
         assert_eq!(result["changed"], 1);
         let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
         assert_eq!(list[0]["sites"][0]["domains"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_site_missing_ref_returns_404_without_change() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([
+                {"key": "a", "name": "a", "enable": true, "domains": ["a.example.com"],
+                 "targets": ["http://127.0.0.1:8080"]},
+                {"key": "b", "name": "b", "enable": true, "domains": ["b.example.com"],
+                 "targets": ["http://127.0.0.1:8081"]},
+            ]),
+        );
+        let listener_key = created["key"].as_str().unwrap().to_owned();
+        let status = |sites: Value| {
+            module
+                .handle(&request(
+                    "POST",
+                    "/api/webservice/sites/batch",
+                    json!({"sites": sites, "action": "disable"}),
+                ))
+                .unwrap()
+                .status
+        };
+        let enabled = |key: &str| {
+            let view = listeners_view(&module);
+            let listener = find_listener(&view, &listener_key);
+            listener["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|site| site["key"].as_str().unwrap() == key)
+                .unwrap()["enable"]
+                .as_bool()
+                .unwrap()
+        };
+
+        assert_eq!(status(json!([{"listener": "missing", "site": "a"}])), 404);
+        assert!(enabled("a"));
+        assert_eq!(
+            status(json!([{"listener": listener_key, "site": "nope"}])),
+            404
+        );
+        assert!(enabled("a"));
+        assert_eq!(
+            status(json!([
+                {"listener": listener_key, "site": "a"},
+                {"listener": listener_key, "site": "nope"},
+            ])),
+            404
+        );
+        assert!(enabled("a"));
     }
 
     #[test]
