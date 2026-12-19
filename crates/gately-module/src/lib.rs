@@ -328,6 +328,12 @@ pub trait SelfChecker: Module {
     fn self_check(&self, env: &CheckEnv) -> Vec<CheckResult>;
 }
 
+/// Go 版可选能力接口 `interface{ HasInstance(string) bool }` 的 Rust 对应物。
+/// 用于模块装配时提供只读的跨模块引用存在性查询。
+pub trait HasInstance: fmt::Debug + Send + Sync {
+    fn has_instance(&self, key: &str) -> bool;
+}
+
 /// Go 版 `module.Module` 的 Rust 等价契约。
 pub trait Module: Send + Sync {
     fn id(&self) -> &'static str;

@@ -52,8 +52,8 @@ use gately_logbuf::{
     parse_keywords, parse_status, valid_level, FieldCond, Filter, IpMatcher, LogBuffer,
 };
 use gately_module::{
-    Env, LogSourcer, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
-    Summarizer,
+    Env, HasInstance, LogSourcer, Module as ModuleTrait, ModuleError, Request, Response, Route,
+    Runtime, Summarizer,
 };
 use runtime::rate_metrics::{self, Rate, RatePoint, RATE_SERIES_SECONDS};
 use serde::de::DeserializeOwned;
@@ -181,6 +181,8 @@ pub struct Module {
     key_counter: Arc<AtomicU64>,
     replay_stop: Arc<AtomicBool>,
     replay_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// WAF 实例存在性查询；未装配 WAF 模块时为 `None`，与 Go 的可选断言一致。
+    waf_instances: Option<Arc<dyn HasInstance>>,
 }
 
 impl Default for Module {
@@ -191,6 +193,7 @@ impl Default for Module {
             key_counter: Arc::new(AtomicU64::new(0)),
             replay_stop: Arc::new(AtomicBool::new(false)),
             replay_thread: Arc::new(Mutex::new(None)),
+            waf_instances: None,
         }
     }
 }
@@ -494,6 +497,12 @@ fn place_moved_sites(
 impl Module {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 注入 WAF 实例查询能力；未注入时批量设置不校验 WAF 引用。
+    pub fn with_waf_instances(mut self, instances: Arc<dyn HasInstance>) -> Self {
+        self.waf_instances = Some(instances);
+        self
     }
 
     fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
@@ -2608,8 +2617,17 @@ impl Module {
                         let Some(waf) = value.as_str() else {
                             return json_error(400, "请求格式错误: 字段 \"waf\" 类型错误");
                         };
-                        if waf.trim().chars().count() > 64 {
+                        let key = waf.trim();
+                        if key.chars().count() > 64 {
                             return json_error(400, "WAF 实例标识过长");
+                        }
+                        // Go 版在 WAF 模块不可用时跳过校验；装配了 WAF 后，非空引用必须存在。
+                        if !key.is_empty() {
+                            if let Some(instances) = &self.waf_instances {
+                                if !instances.has_instance(key) {
+                                    return json_error(400, "引用的 WAF 实例不存在");
+                                }
+                            }
                         }
                     }
                     "errorPage" => {
@@ -5140,6 +5158,20 @@ mod tests {
         module
     }
 
+    #[derive(Debug)]
+    struct KnownWafInstances(HashSet<String>);
+
+    impl HasInstance for KnownWafInstances {
+        fn has_instance(&self, key: &str) -> bool {
+            self.0.contains(key)
+        }
+    }
+
+    fn setup_with_waf(keys: &[&str]) -> Module {
+        let instances = KnownWafInstances(keys.iter().map(|key| (*key).to_owned()).collect());
+        setup().with_waf_instances(Arc::new(instances))
+    }
+
     fn json_body(response: Option<Response>) -> Value {
         serde_json::from_slice(&response.expect("响应为空").body).unwrap()
     }
@@ -6257,6 +6289,60 @@ mod tests {
         );
         assert_eq!(status(body(json!({"compress": "yes"}))), 400);
         assert_eq!(site(), before);
+    }
+
+    #[test]
+    fn batch_site_set_checks_waf_reference() {
+        let module = setup_with_waf(&["w1"]);
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([{"key": "a", "name": "a", "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let listener = created["key"].as_str().unwrap().to_owned();
+        let body = |options: Value| {
+            json!({
+                "sites": [{"listener": listener.clone(), "site": "a"}],
+                "action": "set",
+                "options": options,
+            })
+        };
+        let site_waf = || {
+            let view = listeners_view(&module);
+            find_listener(&view, &listener)["sites"][0]["waf"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let rejected = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/sites/batch",
+                body(json!({"waf": "typo"})),
+            ))
+            .unwrap();
+        assert_eq!(rejected.status, 400);
+        assert_eq!(json_body(Some(rejected))["error"], "引用的 WAF 实例不存在");
+        assert_eq!(site_waf(), "");
+
+        let accepted = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            body(json!({"waf": " w1 "})),
+        )));
+        assert_eq!(accepted["changed"], 1);
+        assert_eq!(site_waf(), "w1");
+
+        let cleared = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            body(json!({"waf": "   "})),
+        )));
+        assert_eq!(cleared["changed"], 1);
+        assert_eq!(site_waf(), "");
     }
 
     #[test]

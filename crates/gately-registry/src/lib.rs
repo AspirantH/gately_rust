@@ -164,6 +164,8 @@ fn is_built(id: &str) -> bool {
 pub struct Wiring {
     pub config_dir: PathBuf,
     capabilities: HashSet<&'static str>,
+    #[cfg(not(feature = "no_waf"))]
+    waf_state: Option<gately_waf::StateHandle>,
 }
 
 impl Wiring {
@@ -171,11 +173,30 @@ impl Wiring {
         Self {
             config_dir,
             capabilities: HashSet::new(),
+            #[cfg(not(feature = "no_waf"))]
+            waf_state: None,
         }
     }
 
     fn prepare(&mut self, capability: &'static str) {
         self.capabilities.insert(capability);
+    }
+
+    #[cfg(not(feature = "no_waf"))]
+    fn prepare_waf_state(&mut self, state: gately_waf::StateHandle) {
+        self.waf_state = Some(state);
+    }
+
+    #[cfg(not(feature = "no_waf"))]
+    fn waf_state(&self) -> Option<&gately_waf::StateHandle> {
+        self.waf_state.as_ref()
+    }
+
+    #[cfg(not(feature = "no_waf"))]
+    fn waf_instances(&self) -> Option<Arc<dyn gately_module::HasInstance>> {
+        self.waf_state
+            .as_ref()
+            .map(|state| Arc::new(state.clone()) as Arc<dyn gately_module::HasInstance>)
     }
 
     pub fn has_capability(&self, capability: &str) -> bool {
@@ -336,6 +357,10 @@ impl Registry {
             if let Some(capability) = part.prepare_capability {
                 wiring.prepare(capability);
             }
+            #[cfg(not(feature = "no_waf"))]
+            if part.id == "waf" {
+                wiring.prepare_waf_state(gately_waf::StateHandle::default());
+            }
         }
         self.sorted_parts()
             .into_iter()
@@ -345,7 +370,13 @@ impl Registry {
 }
 
 fn webservice_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
-    Box::new(WebServiceModule::new())
+    let module = WebServiceModule::new();
+    #[cfg(not(feature = "no_waf"))]
+    let module = match _wiring.waf_instances() {
+        Some(instances) => module.with_waf_instances(instances),
+        None => module,
+    };
+    Box::new(module)
 }
 
 #[cfg(not(feature = "no_cloudflared"))]
@@ -469,8 +500,11 @@ fn ssl_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
 }
 
 #[cfg(not(feature = "no_waf"))]
-fn waf_module(_wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
-    Box::new(WafModule::new())
+fn waf_module(wiring: &Wiring, _id: &'static str) -> Box<dyn Module> {
+    match wiring.waf_state() {
+        Some(state) => Box::new(WafModule::from_state(state.clone())),
+        None => Box::new(WafModule::new()),
+    }
 }
 
 #[cfg(not(feature = "no_storage"))]
@@ -521,6 +555,93 @@ mod tests {
         for (module, expected) in modules.iter().zip(built.iter()) {
             assert_eq!(module.id(), *expected);
         }
+    }
+
+    #[cfg(not(feature = "no_waf"))]
+    #[test]
+    fn registry_wires_waf_instance_check_into_webservice_batch() {
+        use gately_module::Request;
+
+        fn json_request(method: &str, path: &str, body: &[u8]) -> Request {
+            let mut request = Request::new(method, path);
+            request.body = body.to_vec();
+            request
+        }
+
+        fn key_starting(body: &[u8], prefix: &str) -> String {
+            let text = String::from_utf8_lossy(body);
+            text.split("\"key\":\"")
+                .filter_map(|part| part.split('"').next())
+                .find(|key| key.starts_with(prefix))
+                .expect("响应应包含目标 key")
+                .to_owned()
+        }
+
+        let modules = Registry::new(".").build();
+        let waf = modules
+            .iter()
+            .find(|module| module.id() == "waf")
+            .expect("waf 应已注册");
+        let webservice = modules
+            .iter()
+            .find(|module| module.id() == "webservice")
+            .expect("webservice 应已注册");
+
+        let created = waf
+            .handle(&json_request(
+                "POST",
+                "/api/waf/instances",
+                br#"{"name":"w1"}"#,
+            ))
+            .expect("WAF 应处理实例创建");
+        assert_eq!(created.status, 200);
+        let waf_key = key_starting(&created.body, "waf");
+        assert!(!waf_key.is_empty());
+
+        let created = webservice
+            .handle(&json_request(
+                "POST",
+                "/api/webservice/listeners",
+                br#"{"name":"web","port":80,"sites":[{"key":"a","name":"a","domains":["a.example.com"],"targets":["http://127.0.0.1:8080"]}]}"#,
+            ))
+            .expect("webservice 应处理监听创建");
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let listener_key = key_starting(&created.body, "listeners");
+
+        let unknown_body = format!(
+            r#"{{"sites":[{{"listener":"{listener_key}","site":"a"}}],"action":"set","options":{{"waf":"missing"}}}}"#
+        );
+        let rejected = webservice
+            .handle(&json_request(
+                "POST",
+                "/api/webservice/sites/batch",
+                unknown_body.as_bytes(),
+            ))
+            .expect("webservice 应处理批量设置");
+        assert_eq!(rejected.status, 400);
+        assert!(String::from_utf8_lossy(&rejected.body).contains("引用的 WAF 实例不存在"));
+
+        let known_body = format!(
+            r#"{{"sites":[{{"listener":"{listener_key}","site":"a"}}],"action":"set","options":{{"waf":"{waf_key}"}}}}"#
+        );
+        let accepted = webservice
+            .handle(&json_request(
+                "POST",
+                "/api/webservice/sites/batch",
+                known_body.as_bytes(),
+            ))
+            .expect("webservice 应处理批量设置");
+        assert_eq!(
+            accepted.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&accepted.body)
+        );
     }
 
     #[test]

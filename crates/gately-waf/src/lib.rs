@@ -12,12 +12,14 @@ pub use config::{
 use gately_config::Store;
 use gately_logbuf::LogBuffer;
 use gately_module::{
-    Env, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime, Summarizer,
+    Env, HasInstance, Module as ModuleTrait, ModuleError, Request, Response, Route, Runtime,
+    Summarizer,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,17 +47,36 @@ struct State {
     errors: HashMap<String, String>,
 }
 
+/// WAF 配置状态句柄，供注册表在装配时与 WAF 模块共享同一份实例配置。
+#[derive(Clone, Default)]
+pub struct StateHandle {
+    inner: Arc<Mutex<State>>,
+}
+
+impl fmt::Debug for StateHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateHandle").finish_non_exhaustive()
+    }
+}
+
+impl HasInstance for StateHandle {
+    fn has_instance(&self, key: &str) -> bool {
+        let state = Module::lock(self);
+        Module::find_position(&state, key).is_some()
+    }
+}
+
 /// WAF 防火墙模块。
 #[derive(Clone)]
 pub struct Module {
-    state: Arc<Mutex<State>>,
+    state: StateHandle,
     key_counter: Arc<AtomicU64>,
 }
 
 impl Default for Module {
     fn default() -> Self {
         Self {
-            state: Arc::new(Mutex::new(State::default())),
+            state: StateHandle::default(),
             key_counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -66,8 +87,19 @@ impl Module {
         Self::default()
     }
 
-    fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
-        state.lock().unwrap_or_else(|error| error.into_inner())
+    /// 使用外部提供的共享状态创建模块，使其他模块可以查询同一份实例配置。
+    pub fn from_state(state: StateHandle) -> Self {
+        Self {
+            state,
+            key_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn lock(state: &StateHandle) -> MutexGuard<'_, State> {
+        state
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
     fn new_key(&self) -> String {
