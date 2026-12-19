@@ -461,11 +461,25 @@ impl Registry {
 
     /// 返回所有模块中引用该列表的描述，按模块名排序。
     pub fn users(&self, key: &str) -> Vec<String> {
+        self.users_from(key, None)
+    }
+
+    /// 返回除 `owner` 以外其他模块登记的描述，供调用方合并本地扫描结果时去重。
+    pub fn users_excluding(&self, owner: &str, key: &str) -> Vec<String> {
+        self.users_from(key, Some(owner))
+    }
+
+    fn users_from(&self, key: &str, excluded: Option<&str>) -> Vec<String> {
         let guard = self.meta.read().unwrap();
         let mut owners: Vec<&String> = guard.users.keys().collect();
         owners.sort_unstable();
         let mut out = Vec::new();
         for owner in owners {
+            if let Some(excluded) = excluded {
+                if owner.as_str() == excluded {
+                    continue;
+                }
+            }
             if let Some(labels) = guard.users[owner].get(key) {
                 out.extend(labels.iter().cloned());
             }
@@ -498,6 +512,11 @@ pub fn default_registry() -> Arc<Registry> {
     DEFAULT_REGISTRY
         .get_or_init(|| Arc::new(Registry::new()))
         .clone()
+}
+
+/// 与 `Registry::users_excluding` 对应的全局注册表查询。
+pub fn users_excluding(owner: &str, key: &str) -> Vec<String> {
+    default_registry().users_excluding(owner, key)
 }
 
 /// 敲门门面：本 crate 只依赖规则是否存在与地址是否持有有效授权。
@@ -992,6 +1011,26 @@ not-an-ip
             None,
         );
         assert_eq!(registry.users("cn").join(","), "t-mod / a,t-mod / c");
+    }
+
+    #[test]
+    fn users_excluding_owner() {
+        let registry = Registry::new();
+        let mut local = HashMap::new();
+        local.insert("l".into(), vec!["webservice / a".into()]);
+        registry.set_users("webservice", local);
+        let mut remote = HashMap::new();
+        remote.insert("l".into(), vec!["stun / nas".into()]);
+        registry.set_users("stun", remote);
+
+        assert_eq!(
+            registry.users("l"),
+            vec!["stun / nas".to_owned(), "webservice / a".to_owned()]
+        );
+        assert_eq!(
+            registry.users_excluding("webservice", "l"),
+            vec!["stun / nas"]
+        );
     }
 
     #[test]

@@ -3579,6 +3579,7 @@ impl Collection for Listeners {
     }
     fn validate(item: &mut Self::Item, state: &State) -> Result<(), String> {
         item.validate()?;
+        check_ip_set_refs(item, &state.cfg.ip_lists)?;
         check_error_page_refs(item, &state.cfg.error_pages)
     }
     fn merge(old: &Self::Item, updated: &mut Self::Item) {
@@ -3680,11 +3681,33 @@ impl Collection for IpLists {
             updated.count = 0;
         }
     }
-    fn view(_state: &State, item: &Self::Item) -> Value {
-        serde_json::to_value(item).unwrap_or(Value::Null)
+    fn view(state: &State, item: &Self::Item) -> Value {
+        let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            let used = ip_list_users(state, &item.key);
+            if used.is_empty() {
+                object.remove("usedBy");
+            } else {
+                object.insert(
+                    "usedBy".into(),
+                    Value::Array(used.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+        value
     }
     fn on_change(_state: &mut State, _key: &str) {}
     fn on_remove(_state: &mut State, _key: &str) {}
+    fn before_remove(state: &State, key: &str) -> Result<(), String> {
+        let used = ip_list_users(state, key);
+        if used.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "IP 列表仍被 {} 引用，请先移除引用",
+            used.join("、")
+        ))
+    }
 }
 
 struct ErrorPages;
@@ -3811,6 +3834,57 @@ fn check_error_page_refs(listener: &Listener, pages: &[ErrorPage]) -> Result<(),
             && !pages.iter().any(|page| page.key == site.error_page.page)
         {
             return Err(format!("站点 {label} 引用的自定义错误页面不存在"));
+        }
+        Ok(())
+    };
+    for site in &listener.sites {
+        check(site, error_page_site_label(listener, site))?;
+    }
+    check(
+        &listener.default,
+        error_page_default_label(listener, "默认站点"),
+    )
+}
+
+/// 与 Go `siteIPSetRefs` 一致：白名单、优先拒绝名单和路径规则中的 IP 列表。
+fn site_ip_set_refs(site: &Site) -> Vec<&str> {
+    site.ip_sets
+        .iter()
+        .map(String::as_str)
+        .chain(site.ip_deny_sets.iter().map(String::as_str))
+        .chain(
+            site.rules
+                .iter()
+                .flat_map(|rule| rule.ip_sets.iter().map(String::as_str)),
+        )
+        .collect()
+}
+
+/// 与 Go `ipListUsersLocked` 一致：本地监听器按 Go 标签格式统计，其他模块取注册表登记。
+fn ip_list_users(state: &State, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for listener in &state.cfg.listeners {
+        for site in &listener.sites {
+            if site_ip_set_refs(site).contains(&key) {
+                out.push(error_page_site_label(listener, site));
+            }
+        }
+        if site_ip_set_refs(&listener.default).contains(&key) {
+            out.push(error_page_default_label(listener, "默认站点"));
+        }
+    }
+    out.extend(iplist::users_excluding(ID, key));
+    out
+}
+
+/// 与 Go `checkIPSetsLocked` 一致：站点与默认站点引用的 IP 列表都必须存在。
+fn check_ip_set_refs(listener: &Listener, lists: &[IPList]) -> Result<(), String> {
+    let known: HashSet<&str> = lists.iter().map(|list| list.key.as_str()).collect();
+    let check = |site: &Site, label: String| -> Result<(), String> {
+        for key in site_ip_set_refs(site) {
+            if !known.contains(key) {
+                return Err(format!("站点 {label} 引用的 IP 列表 {key:?} 不存在"));
+            }
         }
         Ok(())
     };
@@ -5419,6 +5493,103 @@ mod tests {
             json!({}),
         ));
         assert_eq!(refreshed.unwrap().status, 200);
+    }
+
+    #[test]
+    fn iplist_reference_guard_and_used_by() {
+        let module = setup();
+        let list = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/iplists",
+            json!({"name": "trusted", "url": "https://example.com/list.txt", "enable": true}),
+        )));
+        let key = list["key"].as_str().unwrap().to_owned();
+
+        let invalid = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/listeners",
+                json!({
+                    "name": "bad", "port": 81,
+                    "sites": [{"name": "bad", "domains": ["bad.example.com"],
+                               "targets": ["http://127.0.0.1:8080"], "ipSets": ["missing"]}],
+                }),
+            ))
+            .unwrap();
+        assert_eq!(invalid.status, 400);
+        assert!(String::from_utf8_lossy(&invalid.body).contains("IP 列表"));
+        assert!(listeners_view(&module).as_array().unwrap().is_empty());
+
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([
+                {"key": "a", "name": "a", "enable": true, "domains": ["a.example.com"],
+                 "targets": ["http://127.0.0.1:8080"], "ipSets": [key.clone()]},
+                {"key": "b", "name": "b", "enable": true, "domains": ["b.example.com"],
+                 "targets": ["http://127.0.0.1:8081"],
+                 "rules": [{"prefix": "/rule", "ipSets": [key.clone()]}]},
+                {"key": "c", "name": "c", "enable": true, "domains": ["c.example.com"],
+                 "targets": ["http://127.0.0.1:8083"], "ipDenySets": [key.clone()]},
+            ]),
+        );
+        {
+            let mut state = Module::lock(&module.state);
+            let listener = state
+                .cfg
+                .listeners
+                .iter_mut()
+                .find(|listener| listener.key == created["key"].as_str().unwrap())
+                .unwrap();
+            listener.default.enable = true;
+            listener.default.targets = vec!["http://127.0.0.1:8082".into()];
+            listener.default.ip_sets = vec![key.clone()];
+            listener.validate().unwrap();
+        }
+        let views = json_body(module.handle(&Request::new("GET", "/api/webservice/iplists")));
+        let view = views
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == key)
+            .unwrap();
+        assert_eq!(
+            view["usedBy"],
+            json!(["web / a", "web / b", "web / c", "web / 默认站点"])
+        );
+
+        let batch = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/iplists-delete",
+                json!({"keys": [key.clone()]}),
+            ))
+            .unwrap();
+        assert_eq!(batch.status, 409);
+        let deleted = module
+            .handle(&request(
+                "DELETE",
+                &format!("/api/webservice/iplists/{key}"),
+                json!({}),
+            ))
+            .unwrap();
+        assert_eq!(deleted.status, 409);
+        assert!(String::from_utf8_lossy(&deleted.body).contains("web / a"));
+
+        let listener_key = created["key"].as_str().unwrap();
+        let removed = module.handle(&request(
+            "DELETE",
+            &format!("/api/webservice/listeners/{listener_key}"),
+            json!({}),
+        ));
+        assert_eq!(removed.unwrap().status, 200);
+        let deleted = module.handle(&request(
+            "DELETE",
+            &format!("/api/webservice/iplists/{key}"),
+            json!({}),
+        ));
+        assert_eq!(deleted.unwrap().status, 200);
     }
 
     #[test]
