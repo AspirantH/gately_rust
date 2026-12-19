@@ -196,14 +196,14 @@ impl Default for Module {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct BatchRef {
     listener: String,
     site: String,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct MoveTarget {
     listener: String,
     group: Option<String>,
@@ -212,7 +212,7 @@ struct MoveTarget {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct Batch {
     sites: Vec<BatchRef>,
     action: String,
@@ -2572,35 +2572,83 @@ impl Module {
             },
             _ => (Vec::new(), String::new(), String::new()),
         };
-        let normalized_error_page = match batch
-            .options
-            .as_ref()
-            .and_then(|options| options.get("errorPage"))
-        {
-            Some(value) => {
-                if !value.is_object() {
-                    return json_error(400, "错误页设置无效");
+        let mut normalized_error_page = None;
+        if batch.action == "set" {
+            let Some(options) = batch.options.as_ref() else {
+                return json_error(400, "请选择要修改的选项");
+            };
+            let Some(map) = options.as_object() else {
+                return json_error(400, "请求格式错误: 选项必须是对象");
+            };
+            let allowed = [
+                "compress",
+                "accessLog",
+                "cors",
+                "forwardedHeaders",
+                "denyClose",
+                "waf",
+                "errorPage",
+            ];
+            let mut present = false;
+            for (key, value) in map {
+                if !allowed.contains(&key.as_str()) {
+                    return json_error(400, format!("请求格式错误: 未知字段 {key:?}"));
                 }
-                let mut options = ErrorPageOptions {
-                    style: value
-                        .get("style")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    page: value
-                        .get("page")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    ..ErrorPageOptions::default()
-                };
-                if let Err(error) = options.validate() {
-                    return json_error(400, error);
+                if value.is_null() {
+                    continue;
                 }
-                Some((options.style, options.page))
+                present = true;
+                match key.as_str() {
+                    "compress" | "accessLog" | "cors" | "forwardedHeaders" | "denyClose" => {
+                        if !value.is_boolean() {
+                            return json_error(400, format!("请求格式错误: 字段 {key:?} 类型错误"));
+                        }
+                    }
+                    "waf" => {
+                        let Some(waf) = value.as_str() else {
+                            return json_error(400, "请求格式错误: 字段 \"waf\" 类型错误");
+                        };
+                        if waf.trim().chars().count() > 64 {
+                            return json_error(400, "WAF 实例标识过长");
+                        }
+                    }
+                    "errorPage" => {
+                        let Some(page) = value.as_object() else {
+                            return json_error(400, "错误页设置无效");
+                        };
+                        for page_key in page.keys() {
+                            if page_key != "style" && page_key != "page" {
+                                return json_error(
+                                    400,
+                                    format!("请求格式错误: 错误页未知字段 {page_key:?}"),
+                                );
+                            }
+                        }
+                        let mut option = ErrorPageOptions {
+                            style: page
+                                .get("style")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            page: page
+                                .get("page")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            ..ErrorPageOptions::default()
+                        };
+                        if let Err(error) = option.validate() {
+                            return json_error(400, error);
+                        }
+                        normalized_error_page = Some((option.style, option.page));
+                    }
+                    _ => {}
+                }
             }
-            None => None,
-        };
+            if !present {
+                return json_error(400, "请选择要修改的选项");
+            }
+        }
         let refs = match dedup_batch_refs(&batch.sites) {
             Ok(refs) => refs,
             Err(error) => return json_error(400, error),
@@ -2703,7 +2751,7 @@ impl Module {
                             site.forwarded_headers = value;
                         }
                         if let Some(value) = options.get("waf").and_then(Value::as_str) {
-                            site.waf = value.to_owned();
+                            site.waf = value.trim().to_owned();
                         }
                         if let Some((style, page)) = &normalized_error_page {
                             if reference.site == "default" || site.type_ != config::TYPE_CLOSE {
@@ -6129,6 +6177,86 @@ mod tests {
             404
         );
         assert!(enabled("a"));
+    }
+
+    #[test]
+    fn batch_site_set_options_validation() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([{"key": "a", "name": "a", "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let listener = created["key"].as_str().unwrap().to_owned();
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/sites/batch", body))
+                .unwrap()
+                .status
+        };
+        let body = |options: Value| {
+            json!({
+                "sites": [{"listener": listener.clone(), "site": "a"}],
+                "action": "set",
+                "options": options,
+            })
+        };
+        let site = || {
+            let view = listeners_view(&module);
+            find_listener(&view, &listener)["sites"][0].clone()
+        };
+
+        let result = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            body(json!({"compress": true, "waf": " w1 "})),
+        )));
+        assert_eq!(result["changed"], 1);
+        assert_eq!(site()["waf"].as_str().unwrap(), "w1");
+        assert!(site()["compress"].as_bool().unwrap());
+
+        let again = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            body(json!({"compress": true, "waf": "w1"})),
+        )));
+        assert_eq!(again["unchanged"], 1);
+        assert_eq!(again["changed"], 0);
+
+        let before = site();
+        let long_waf = "w".repeat(65);
+        assert_eq!(status(body(json!({}))), 400);
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "set",
+            })),
+            400
+        );
+        assert_eq!(
+            status(body(json!({"cors": true, "targets": ["http://evil:1"]}))),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "set",
+                "options": {"cors": true},
+                "bogus": 1,
+            })),
+            400
+        );
+        assert_eq!(status(body(json!({"waf": long_waf}))), 400);
+        assert_eq!(
+            status(body(json!({
+                "errorPage": {"style": "blueprint", "page": "", "bogus": 1},
+            }))),
+            400
+        );
+        assert_eq!(status(body(json!({"compress": "yes"}))), 400);
+        assert_eq!(site(), before);
     }
 
     #[test]
