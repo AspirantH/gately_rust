@@ -265,6 +265,110 @@ fn batch_keys(keys: Vec<String>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+const MAX_BATCH_DOMAINS: usize = 100;
+
+fn normalize_batch_domains(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_BATCH_DOMAINS * 2 {
+        return Err(format!("一次最多处理 {MAX_BATCH_DOMAINS} 个域名"));
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let (domain, ok) = gately_hostname::normalize_pattern(item.trim());
+        if !ok {
+            return Err(format!("域名 {:?} 格式错误", item.trim()));
+        }
+        if !domain.is_empty() && seen.insert(domain.clone()) {
+            out.push(domain);
+        }
+    }
+    if out.is_empty() {
+        return Err("请填写域名".into());
+    }
+    if out.len() > MAX_BATCH_DOMAINS {
+        return Err(format!("一次最多处理 {MAX_BATCH_DOMAINS} 个域名"));
+    }
+    Ok(out)
+}
+
+fn normalize_replace_pair(from: &str, to: &str) -> Result<(String, String), String> {
+    let (from, from_ok) = gately_hostname::normalize(from, false);
+    let (to, to_ok) = gately_hostname::normalize(to, false);
+    if !from_ok || !to_ok || from.is_empty() || to.is_empty() {
+        return Err("请填写要替换的域名与新域名（不含通配符）".into());
+    }
+    if from.starts_with('*') || to.starts_with('*') {
+        return Err("请填写要替换的域名与新域名（不含通配符）".into());
+    }
+    Ok((from, to))
+}
+
+fn replace_domain_suffix(domain: &str, from: &str, to: &str) -> String {
+    if domain == from {
+        return to.to_owned();
+    }
+    if let Some(prefix) = domain.strip_suffix(from) {
+        if prefix.ends_with('.') {
+            return format!("{prefix}{to}");
+        }
+    }
+    domain.to_owned()
+}
+
+fn apply_domain_action(
+    domains: &[String],
+    action: &str,
+    list: &[String],
+    from: &str,
+    to: &str,
+) -> Vec<String> {
+    let mut out = domains.to_vec();
+    match action {
+        "addDomains" => {
+            for domain in list {
+                if !out.contains(domain) {
+                    out.push(domain.clone());
+                }
+            }
+        }
+        "removeDomains" => out.retain(|domain| !list.contains(domain)),
+        "replaceDomain" => {
+            let mut next = Vec::with_capacity(out.len());
+            for domain in out
+                .into_iter()
+                .map(|item| replace_domain_suffix(&item, from, to))
+            {
+                if !next.contains(&domain) {
+                    next.push(domain);
+                }
+            }
+            out = next;
+        }
+        _ => {}
+    }
+    out
+}
+
+fn dedup_batch_refs(refs: &[BatchRef]) -> Result<Vec<BatchRef>, String> {
+    if refs.len() > MAX_BATCH * 2 {
+        return Err(format!("一次最多操作 {MAX_BATCH} 个站点"));
+    }
+    let mut unique = Vec::with_capacity(refs.len());
+    let mut seen = HashSet::new();
+    for reference in refs {
+        if seen.insert((reference.listener.clone(), reference.site.clone())) {
+            unique.push(reference.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Err("请选择要操作的站点".into());
+    }
+    if unique.len() > MAX_BATCH {
+        return Err(format!("一次最多操作 {MAX_BATCH} 个站点"));
+    }
+    Ok(unique)
+}
+
 fn ports_overlap(a: &Listener, b: &Listener) -> bool {
     if (a.network == "tcp4" && b.network == "tcp6") || (a.network == "tcp6" && b.network == "tcp4")
     {
@@ -2457,6 +2561,17 @@ impl Module {
         if batch.action == "move" {
             return self.handle_sites_move(&batch.sites, batch.move_);
         }
+        let (domains, from, to) = match batch.action.as_str() {
+            "addDomains" | "removeDomains" => match normalize_batch_domains(&batch.domains) {
+                Ok(domains) => (domains, String::new(), String::new()),
+                Err(error) => return json_error(400, error),
+            },
+            "replaceDomain" => match normalize_replace_pair(&batch.from, &batch.to) {
+                Ok((from, to)) => (Vec::new(), from, to),
+                Err(error) => return json_error(400, error),
+            },
+            _ => (Vec::new(), String::new(), String::new()),
+        };
         let normalized_error_page = match batch
             .options
             .as_ref()
@@ -2486,11 +2601,15 @@ impl Module {
             }
             None => None,
         };
+        let refs = match dedup_batch_refs(&batch.sites) {
+            Ok(refs) => refs,
+            Err(error) => return json_error(400, error),
+        };
         let mut state = Self::lock(&self.state);
-        for reference in &batch.sites {
-            let Some(listener) = state
-                .cfg
-                .listeners
+        let old_listeners = state.cfg.listeners.clone();
+        let mut listeners = old_listeners.clone();
+        for reference in &refs {
+            let Some(listener) = listeners
                 .iter()
                 .find(|listener| listener.key == reference.listener)
             else {
@@ -2502,21 +2621,21 @@ impl Module {
                 return json_error(404, format!("站点 {} 不存在", reference.site));
             }
         }
-        let old_listeners = state.cfg.listeners.clone();
         let mut touched: BTreeSet<String> = BTreeSet::new();
+        let mut introduced: HashMap<String, HashSet<String>> = HashMap::new();
         let mut changed = 0usize;
         let mut unchanged = 0usize;
         let mut to_delete: Vec<(String, String)> = Vec::new();
-        for reference in &batch.sites {
-            let Some(listener) = state
-                .cfg
-                .listeners
+        for reference in &refs {
+            let Some(listener) = listeners
                 .iter_mut()
                 .find(|item| item.key == reference.listener)
             else {
                 continue;
             };
-            let target = if reference.site == "default" {
+            let listener_key = listener.key.clone();
+            let is_default = reference.site == "default";
+            let target = if is_default {
                 Some(&mut listener.default)
             } else {
                 listener
@@ -2527,31 +2646,41 @@ impl Module {
             let Some(site) = target else {
                 continue;
             };
-            touched.insert(reference.listener.clone());
             let before = site.clone();
             match batch.action.as_str() {
                 "enable" => site.enable = true,
                 "disable" => site.enable = false,
-                "delete" if reference.site != "default" => {
+                "delete" if !is_default => {
                     to_delete.push((reference.listener.clone(), reference.site.clone()));
+                    touched.insert(listener_key.clone());
+                    changed += 1;
                     continue;
                 }
-                "addDomains" => {
-                    for domain in &batch.domains {
-                        if !site.domains.contains(domain) {
-                            site.domains.push(domain.clone());
-                        }
+                "delete" => return json_error(400, "默认站点无法删除，只能停用或恢复默认"),
+                "addDomains" | "removeDomains" | "replaceDomain" => {
+                    if is_default {
+                        return json_error(400, "默认站点没有域名，不能批量修改域名");
                     }
-                }
-                "removeDomains" => site
-                    .domains
-                    .retain(|domain| !batch.domains.contains(domain)),
-                "replaceDomain" => {
-                    for domain in &mut site.domains {
-                        if domain == &batch.from || domain.ends_with(&format!(".{}", batch.from)) {
-                            *domain =
-                                format!("{}{}", batch.to, domain[batch.from.len()..].to_owned());
+                    let next = apply_domain_action(
+                        &site.domains,
+                        batch.action.as_str(),
+                        &domains,
+                        &from,
+                        &to,
+                    );
+                    if next.is_empty() {
+                        return json_error(400, "至少填写一个域名");
+                    }
+                    if next != site.domains {
+                        for domain in &next {
+                            if !site.domains.contains(domain) {
+                                introduced
+                                    .entry(listener_key.clone())
+                                    .or_default()
+                                    .insert(domain.clone());
+                            }
                         }
+                        site.domains = next;
                     }
                 }
                 "set" => {
@@ -2590,9 +2719,13 @@ impl Module {
                 unchanged += 1;
             } else {
                 changed += 1;
+                touched.insert(listener_key.clone());
             }
         }
-        for listener in &mut state.cfg.listeners {
+        if changed == 0 {
+            return json_response(json!({"changed": 0, "unchanged": unchanged, "moved": []}));
+        }
+        for listener in &mut listeners {
             listener.sites.retain(|site| {
                 !to_delete
                     .iter()
@@ -2600,16 +2733,25 @@ impl Module {
             });
         }
         let error_pages = state.cfg.error_pages.clone();
-        for listener in &mut state.cfg.listeners {
+        let empty_domains = HashSet::new();
+        for listener in &mut listeners {
             if !touched.contains(&listener.key) {
                 continue;
             }
+            if let Err(error) = listener.validate() {
+                return json_error(400, error);
+            }
             if let Err(error) = check_error_page_refs(listener, &error_pages) {
-                state.cfg.listeners = old_listeners;
+                return json_error(400, error);
+            }
+            let added = introduced.get(&listener.key).unwrap_or(&empty_domains);
+            if let Err(error) = check_domain_conflicts(listener, added) {
                 return json_error(400, error);
             }
         }
+        state.cfg.listeners = listeners;
         if let Err(error) = Self::save_locked(&state) {
+            state.cfg.listeners = old_listeners;
             return json_error(500, format!("保存失败: {error}"));
         }
         Self::publish_locked(&state);
@@ -5700,6 +5842,238 @@ mod tests {
         assert_eq!(result["changed"], 1);
         let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
         assert_eq!(list[0]["sites"][0]["domains"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_site_domain_actions_normalize_and_validate() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([
+                {"key": "a", "name": "a", "domains": ["a.example.com"],
+                 "targets": ["http://127.0.0.1:8080"]},
+                {"key": "b", "name": "b", "domains": ["b.example.com"],
+                 "targets": ["http://127.0.0.1:8081"]},
+            ]),
+        );
+        let listener = created["key"].as_str().unwrap().to_owned();
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/sites/batch", body))
+                .unwrap()
+                .status
+        };
+        let site = |key: &str| {
+            let view = listeners_view(&module);
+            find_listener(&view, &listener)["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|site| site["key"].as_str().unwrap() == key)
+                .unwrap()
+                .clone()
+        };
+        let domains = |key: &str| {
+            site(key)["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|domain| domain.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let added = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "addDomains",
+                "domains": [" NEW.Example.COM. ", "new.example.com"],
+            }),
+        )));
+        assert_eq!(added["changed"], 1);
+        assert_eq!(
+            domains("a"),
+            vec!["a.example.com".to_owned(), "new.example.com".to_owned()]
+        );
+
+        let before = domains("a");
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "addDomains",
+                "domains": ["b.example.com"],
+            })),
+            400
+        );
+        assert_eq!(domains("a"), before);
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "default"}],
+                "action": "addDomains",
+                "domains": ["new.example.org"],
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "addDomains",
+                "domains": [],
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "addDomains",
+                "domains": ["bad host"],
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "removeDomains",
+                "domains": ["a.example.com", "new.example.com"],
+            })),
+            400
+        );
+        assert_eq!(domains("a"), before);
+    }
+
+    #[test]
+    fn batch_site_replace_domain_validation_and_dedup() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([
+                {"key": "a", "name": "a", "domains": ["old.example.com", "sub.old.example.com", "other.com"],
+                 "targets": ["http://127.0.0.1:8080"]},
+                {"key": "b", "name": "b", "domains": ["a.old.test", "a.new.test"],
+                 "targets": ["http://127.0.0.1:8081"]},
+            ]),
+        );
+        let listener = created["key"].as_str().unwrap().to_owned();
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/sites/batch", body))
+                .unwrap()
+                .status
+        };
+        let domains = |key: &str| {
+            let view = listeners_view(&module);
+            find_listener(&view, &listener)["sites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|site| site["key"].as_str().unwrap() == key)
+                .unwrap()["domains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|domain| domain.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let replaced = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "replaceDomain",
+                "from": " OLD.Example.COM. ",
+                "to": "new.example.com",
+            }),
+        )));
+        assert_eq!(replaced["changed"], 1);
+        assert_eq!(
+            domains("a"),
+            vec![
+                "new.example.com".to_owned(),
+                "sub.new.example.com".to_owned(),
+                "other.com".to_owned()
+            ]
+        );
+
+        let merged = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [{"listener": listener, "site": "b"}],
+                "action": "replaceDomain",
+                "from": "old.test",
+                "to": "new.test",
+            }),
+        )));
+        assert_eq!(merged["changed"], 1);
+        assert_eq!(domains("b"), vec!["a.new.test".to_owned()]);
+
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "replaceDomain",
+                "from": "*.example.com",
+                "to": "new.example.com",
+            })),
+            400
+        );
+        assert_eq!(
+            status(json!({
+                "sites": [{"listener": listener, "site": "a"}],
+                "action": "replaceDomain",
+                "from": "old.example.com",
+                "to": "bad host",
+            })),
+            400
+        );
+    }
+
+    #[test]
+    fn batch_site_refs_are_deduped_and_limited() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([{"key": "a", "name": "a", "enable": false, "domains": ["a.example.com"],
+                    "targets": ["http://127.0.0.1:8080"]}]),
+        );
+        let listener = created["key"].as_str().unwrap().to_owned();
+        let many: Vec<Value> = (0..501)
+            .map(|index| json!({"listener": listener, "site": format!("site-{index}")}))
+            .collect();
+        assert_eq!(
+            module
+                .handle(&request(
+                    "POST",
+                    "/api/webservice/sites/batch",
+                    json!({"sites": many, "action": "disable"}),
+                ))
+                .unwrap()
+                .status,
+            400
+        );
+
+        let result = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            json!({
+                "sites": [
+                    {"listener": listener, "site": "a"},
+                    {"listener": listener, "site": "a"},
+                ],
+                "action": "enable",
+            }),
+        )));
+        assert_eq!(result["changed"], 1);
+        assert_eq!(result["unchanged"], 0);
+        let view = listeners_view(&module);
+        assert_eq!(find_listener(&view, &listener)["sites"][0]["enable"], true);
     }
 
     #[test]
