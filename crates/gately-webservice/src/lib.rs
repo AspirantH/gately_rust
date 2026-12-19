@@ -14,6 +14,7 @@ mod error_styles;
 mod hop;
 mod login_preview;
 mod lucky;
+mod nginx_import;
 mod panel_preview;
 mod panel_sunpanel;
 mod proxy;
@@ -2226,6 +2227,8 @@ impl Module {
         struct Body {
             text: String,
             config: String,
+            apply: bool,
+            enable: bool,
         }
         let body: Body = parse_body(request).unwrap_or_default();
         let text = if body.text.is_empty() {
@@ -2233,36 +2236,44 @@ impl Module {
         } else {
             body.text
         };
-        let mut imported = parse_nginx_conf(&text);
-        let mut state = Self::lock(&self.state);
-        let mut existing: HashSet<String> = state
-            .cfg
-            .listeners
-            .iter()
-            .map(|item| item.name.clone())
-            .collect();
-        let mut accepted = Vec::new();
-        for listener in &mut imported {
-            if existing.contains(&listener.name) {
-                continue;
-            }
-            existing.insert(listener.name.clone());
-            listener.key = self.new_key("ng");
-            if let Err(error) = listener.validate() {
-                Self::log_locked(&state, ID, format!("nginx 导入跳过: {error}"));
-                continue;
-            }
-            accepted.push(listener.view(""));
-            state.cfg.listeners.push(listener.clone());
+        if text.trim().is_empty() {
+            return json_error(400, "请粘贴 nginx 配置");
         }
-        if !accepted.is_empty() {
+        let mut state = Self::lock(&self.state);
+        let mut report = match nginx_import::import_nginx(&text, &state.cfg.listeners) {
+            Ok(report) => report,
+            Err(error) => return json_error(400, error),
+        };
+        if body.apply {
+            if report.sites == 0 {
+                return json_error(400, "没有可导入的站点");
+            }
+            for plan in &mut report.plans {
+                if let Some(listener) = plan.listener.as_mut() {
+                    if listener.key.is_empty() {
+                        listener.key = self.new_key("ng");
+                    }
+                }
+                for draft in &mut plan.drafts {
+                    if draft.site.key.is_empty() {
+                        draft.site.key = self.new_key("s");
+                    }
+                }
+            }
+            let original = state.cfg.listeners.clone();
+            if let Err(error) = nginx_import::apply_report(&mut state, &mut report, body.enable) {
+                state.cfg.listeners = original;
+                return json_error(500, error);
+            }
             if let Err(error) = Self::save_locked(&state) {
+                state.cfg.listeners = original;
                 return json_error(500, format!("保存失败: {error}"));
             }
             Self::publish_locked(&state);
             Self::rebuild_runtime_locked(&mut state);
+            report.applied = true;
         }
-        json_response(json!({"imported": accepted.len(), "listeners": accepted}))
+        json_response(serde_json::to_value(report).unwrap_or_default())
     }
 
     fn handle_sites_move(&self, refs: &[BatchRef], target: Option<MoveTarget>) -> Response {
@@ -5352,13 +5363,61 @@ mod tests {
     #[test]
     fn nginx_import_registers_listeners() {
         let module = setup();
-        let body = json!({"text": "server { listen 8081; server_name a.example.com; location / { proxy_pass http://127.0.0.1:9000; } }"});
+        let body = json!({
+            "config": "server { listen 8081; server_name a.example.com; location / { proxy_pass http://127.0.0.1:9000; } }",
+            "apply": true,
+            "enable": true
+        });
         let result =
             json_body(module.handle(&request("POST", "/api/webservice/import/nginx", body)));
-        assert_eq!(result["imported"], 1);
+        assert_eq!(result["applied"], true);
+        assert_eq!(result["sites"], 1);
+        assert_eq!(result["listeners"][0]["port"], 8081);
+        assert_eq!(result["listeners"][0]["sites"][0]["name"], "a.example.com");
         let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
         assert_eq!(list.as_array().unwrap().len(), 1);
         assert_eq!(list[0]["port"], 8081);
+        assert_eq!(list[0]["sites"][0]["enable"], true);
+    }
+
+    #[test]
+    fn nginx_import_preview_does_not_write_config() {
+        let module = setup();
+        let body = json!({
+            "config": "server { listen 8082; server_name preview.example.com; location / { proxy_pass http://127.0.0.1:9001; } }"
+        });
+        let result =
+            json_body(module.handle(&request("POST", "/api/webservice/import/nginx", body)));
+        assert_eq!(result["applied"], false);
+        assert_eq!(result["sites"], 1);
+        assert_eq!(result["listeners"][0]["port"], 8082);
+        let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
+        assert!(list.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nginx_import_apply_requires_importable_site_and_rejects_empty_config() {
+        let module = setup();
+        let empty = module.handle(&request(
+            "POST",
+            "/api/webservice/import/nginx",
+            json!({"config": "   ", "apply": true}),
+        ));
+        assert_eq!(empty.unwrap().status, 400);
+
+        let config = "server { listen 8083; server_name dup.example.com; location / { proxy_pass http://127.0.0.1:9002; } }";
+        let first = module.handle(&request(
+            "POST",
+            "/api/webservice/import/nginx",
+            json!({"config": config, "apply": true, "enable": true}),
+        ));
+        assert_eq!(first.unwrap().status, 200);
+        let second = module.handle(&request(
+            "POST",
+            "/api/webservice/import/nginx",
+            json!({"config": config, "apply": true}),
+        ));
+        assert_eq!(second.unwrap().status, 400);
     }
 
     #[test]
