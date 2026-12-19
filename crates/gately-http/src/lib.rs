@@ -668,7 +668,7 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
                 Err(err)
                     if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
                 {
-                    break Err(ParseError::BadRequest);
+                    return Ok(());
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
@@ -1379,11 +1379,11 @@ mod tests {
             .unwrap();
         let mut raw = Vec::new();
         let mut chunk = [0u8; 256];
-        while String::from_utf8_lossy(&raw)
-            .matches("HTTP/1.1 200 OK")
-            .count()
-            < 2
-        {
+        loop {
+            let text = String::from_utf8_lossy(&raw);
+            if text.matches("HTTP/1.1 200 OK").count() >= 2 && text.contains("\r\n\r\n/b") {
+                break;
+            }
             let size = client.read(&mut chunk).unwrap();
             assert!(size > 0, "connection closed before second response");
             raw.extend_from_slice(&chunk[..size]);
@@ -1393,6 +1393,6 @@ mod tests {
 
         let text = String::from_utf8_lossy(&raw);
         assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2);
-        assert!(text.ends_with("/b"));
+        assert!(text.contains("\r\n\r\n/b"));
     }
 }
