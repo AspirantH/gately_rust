@@ -754,6 +754,42 @@ impl Module {
         json_response(json!({"secret": secret, "url": url}))
     }
 
+    fn has_other_auth(site: &Site) -> bool {
+        (site.basic_auth && !site.users.is_empty())
+            || (site.web_auth && (!site.users.is_empty() || !site.oauth_users.is_empty()))
+    }
+
+    fn set_site_shared_users(site: &mut Site, on: bool, disable_auth: bool) -> Result<(), String> {
+        if site.shared_users == on {
+            return Ok(());
+        }
+        if on {
+            if site.type_ == config::TYPE_CLOSE {
+                return Err("断开连接的站点不经过认证".into());
+            }
+            if !site.forward_auth.url.is_empty() {
+                return Err("站点使用转发认证，不能同时使用共享用户".into());
+            }
+            if !site.basic_auth && !site.web_auth {
+                site.web_auth = true;
+            }
+            site.shared_users = true;
+            return Ok(());
+        }
+        if (site.basic_auth || site.web_auth) && !Self::has_other_auth(site) {
+            if !disable_auth {
+                return Err(
+                    "站点只通过共享用户认证，取消后将无需登录即可访问，需同时确认关闭认证（disableAuth）"
+                        .into(),
+                );
+            }
+            site.basic_auth = false;
+            site.web_auth = false;
+        }
+        site.shared_users = false;
+        Ok(())
+    }
+
     fn users_view(state: &State) -> Value {
         let settings = &state.cfg.settings;
         let mut sites = Vec::new();
@@ -769,9 +805,17 @@ impl Module {
                     "tls": listener.tls,
                     "listenerEnable": listener.enable,
                     "site": site.key,
-                    "siteName": site.label(),
-                    "sharedUsers": site.shared_users,
+                    "name": site.name,
+                    "domains": site.domains,
+                    "group": site.group,
+                    "enable": site.enable,
                     "default": is_default,
+                    "type": site.type_,
+                    "basicAuth": site.basic_auth,
+                    "webAuth": site.web_auth,
+                    "sharedUsers": site.shared_users,
+                    "otherAuth": Self::has_other_auth(site),
+                    "forwardAuth": !site.forward_auth.url.is_empty(),
                 }));
             };
             for site in &listener.sites {
@@ -796,12 +840,20 @@ impl Module {
         }
         #[derive(Default, serde::Deserialize)]
         #[serde(rename_all = "camelCase", default)]
+        struct SiteSharedUsers {
+            listener: String,
+            site: String,
+            shared_users: bool,
+            disable_auth: bool,
+        }
+        #[derive(Default, serde::Deserialize)]
+        #[serde(rename_all = "camelCase", default)]
         struct UsersRequest {
             auth_users: Vec<AuthUser>,
             oidc: OIDCSettings,
             passkey_login: bool,
             self_service_password: bool,
-            sites: Vec<Value>,
+            sites: Vec<SiteSharedUsers>,
             sso_domains: Vec<String>,
             sso_domain: String,
         }
@@ -810,43 +862,70 @@ impl Module {
             Err(response) => return response,
         };
         let mut state = state;
-        let old = state.cfg.settings.clone();
-        config::keep_auth_users(&old.auth_users, &mut submitted.auth_users);
-        config::keep_oidc(&old.oidc, &mut submitted.oidc);
-        state.cfg.settings.auth_users = submitted.auth_users;
-        state.cfg.settings.oidc = submitted.oidc;
-        state.cfg.settings.passkey_login = submitted.passkey_login;
-        state.cfg.settings.self_service_password = submitted.self_service_password;
+        let old_settings = state.cfg.settings.clone();
+        let old_listeners = state.cfg.listeners.clone();
+        let mut settings = old_settings.clone();
+        let mut listeners = old_listeners.clone();
+        config::keep_auth_users(&old_settings.auth_users, &mut submitted.auth_users);
+        config::keep_oidc(&old_settings.oidc, &mut submitted.oidc);
+        settings.auth_users = submitted.auth_users;
+        settings.oidc = submitted.oidc;
+        settings.passkey_login = submitted.passkey_login;
+        settings.self_service_password = submitted.self_service_password;
         if !submitted.sso_domain.is_empty()
             && !submitted.sso_domains.contains(&submitted.sso_domain)
         {
-            state.cfg.settings.sso_domains.push(submitted.sso_domain);
+            settings.sso_domains.push(submitted.sso_domain);
         } else {
-            state.cfg.settings.sso_domains = submitted.sso_domains;
+            settings.sso_domains = submitted.sso_domains;
         }
-        for value in &submitted.sites {
-            let Some(listener_key) = value.get("listener").and_then(Value::as_str) else {
-                continue;
+        let mut changed = std::collections::HashSet::new();
+        for change in &submitted.sites {
+            let Some(listener) = listeners
+                .iter_mut()
+                .find(|listener| listener.key == change.listener)
+            else {
+                return json_error(400, format!("监听器 {} 不存在", change.listener));
             };
-            let Some(site_key) = value.get("site").and_then(Value::as_str) else {
-                continue;
+            let label = if change.site == "default" {
+                listener.default.label()
+            } else if let Some(site) = listener.sites.iter().find(|site| site.key == change.site) {
+                site.label()
+            } else {
+                return json_error(400, format!("站点 {} 不存在", change.site));
             };
-            let Some(shared) = value.get("sharedUsers").and_then(Value::as_bool) else {
-                continue;
+            let result = if change.site == "default" {
+                Self::set_site_shared_users(
+                    &mut listener.default,
+                    change.shared_users,
+                    change.disable_auth,
+                )
+            } else {
+                let site = listener
+                    .sites
+                    .iter_mut()
+                    .find(|site| site.key == change.site)
+                    .expect("站点已存在");
+                Self::set_site_shared_users(site, change.shared_users, change.disable_auth)
             };
-            for listener in &mut state.cfg.listeners {
-                if listener.key != listener_key {
-                    continue;
-                }
-                if let Some(site) = listener.sites.iter_mut().find(|site| site.key == site_key) {
-                    site.shared_users = shared;
-                }
-                if site_key == "default" {
-                    listener.default.shared_users = shared;
-                }
+            if let Err(error) = result {
+                return json_error(400, format!("站点 {label}: {error}"));
+            }
+            changed.insert(listener.key.clone());
+        }
+        for listener in &mut listeners {
+            if !changed.contains(&listener.key) {
+                continue;
+            }
+            if let Err(error) = listener.validate() {
+                return json_error(400, error);
             }
         }
+        state.cfg.settings = settings;
+        state.cfg.listeners = listeners;
         if let Err(error) = Self::save_locked(&state) {
+            state.cfg.settings = old_settings;
+            state.cfg.listeners = old_listeners;
             return json_error(500, format!("保存失败: {error}"));
         }
         json_response(Self::users_view(&state))
@@ -4988,6 +5067,156 @@ mod tests {
             state.cfg.settings.sso_domains,
             vec!["example.com".to_owned()]
         );
+    }
+
+    fn users_test_site() -> Site {
+        Site {
+            key: "s1".into(),
+            name: "站点一".into(),
+            domains: vec!["a.example.com".into()],
+            group: "常用".into(),
+            enable: true,
+            type_: config::TYPE_PROXY.into(),
+            targets: vec!["http://127.0.0.1:9000".into()],
+            basic_auth: false,
+            web_auth: true,
+            users: vec!["alice".into()],
+            shared_users: true,
+            ..Site::default()
+        }
+    }
+
+    fn add_users_test_site(module: &Module, site: Site) {
+        let mut state = Module::lock(&module.state);
+        state.cfg.listeners.push(Listener {
+            key: "l1".into(),
+            name: "监听一".into(),
+            port: 8080,
+            enable: true,
+            sites: vec![site],
+            ..Listener::default()
+        });
+    }
+
+    #[test]
+    fn users_view_contains_go_site_fields() {
+        let module = setup();
+        add_users_test_site(&module, users_test_site());
+        let view = json_body(module.handle(&Request::new("GET", "/api/webservice/users")));
+        let sites = view["sites"].as_array().unwrap();
+        let site = sites.iter().find(|site| site["site"] == "s1").unwrap();
+        assert_eq!(site["listener"], "l1");
+        assert_eq!(site["listenerName"], "监听一");
+        assert_eq!(site["name"], "站点一");
+        assert_eq!(site["domains"], json!(["a.example.com"]));
+        assert_eq!(site["group"], "常用");
+        assert_eq!(site["enable"], true);
+        assert_eq!(site["default"], false);
+        assert_eq!(site["type"], config::TYPE_PROXY);
+        assert_eq!(site["basicAuth"], false);
+        assert_eq!(site["webAuth"], true);
+        assert_eq!(site["sharedUsers"], true);
+        assert_eq!(site["otherAuth"], true);
+        assert_eq!(site["forwardAuth"], false);
+        assert!(site.get("siteName").is_none());
+    }
+
+    #[test]
+    fn users_put_auto_enables_web_auth_and_requires_disable_auth() {
+        let module = setup();
+        let mut site = users_test_site();
+        site.shared_users = false;
+        site.web_auth = false;
+        site.users.clear();
+        add_users_test_site(&module, site);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "l1", "site": "s1", "sharedUsers": true}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        {
+            let state = Module::lock(&module.state);
+            let site = &state.cfg.listeners[0].sites[0];
+            assert!(site.shared_users);
+            assert!(site.web_auth);
+        }
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "l1", "site": "s1", "sharedUsers": false}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        let body = json_body(Some(response));
+        assert!(body["error"].as_str().unwrap().contains("disableAuth"));
+        {
+            let state = Module::lock(&module.state);
+            let site = &state.cfg.listeners[0].sites[0];
+            assert!(site.shared_users);
+            assert!(site.web_auth);
+        }
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "l1", "site": "s1", "sharedUsers": false, "disableAuth": true}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let state = Module::lock(&module.state);
+        let site = &state.cfg.listeners[0].sites[0];
+        assert!(!site.shared_users);
+        assert!(!site.web_auth);
+    }
+
+    #[test]
+    fn users_put_rejects_forward_auth_and_unknown_targets() {
+        let module = setup();
+        let mut site = users_test_site();
+        site.shared_users = false;
+        site.forward_auth.url = "https://auth.example.com".into();
+        add_users_test_site(&module, site);
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "l1", "site": "s1", "sharedUsers": true}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert!(json_body(Some(response))["error"]
+            .as_str()
+            .unwrap()
+            .contains("转发认证"));
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "missing", "site": "s1", "sharedUsers": true}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(json_body(Some(response))["error"], "监听器 missing 不存在");
+
+        let response = module
+            .handle(&request(
+                "PUT",
+                "/api/webservice/users",
+                json!({"sites": [{"listener": "l1", "site": "missing", "sharedUsers": true}]}),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(json_body(Some(response))["error"], "站点 missing 不存在");
+        assert!(!Module::lock(&module.state).cfg.listeners[0].sites[0].shared_users);
     }
 
     #[test]
