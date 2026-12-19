@@ -2457,7 +2457,38 @@ impl Module {
         if batch.action == "move" {
             return self.handle_sites_move(&batch.sites, batch.move_);
         }
+        let normalized_error_page = match batch
+            .options
+            .as_ref()
+            .and_then(|options| options.get("errorPage"))
+        {
+            Some(value) => {
+                if !value.is_object() {
+                    return json_error(400, "错误页设置无效");
+                }
+                let mut options = ErrorPageOptions {
+                    style: value
+                        .get("style")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    page: value
+                        .get("page")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    ..ErrorPageOptions::default()
+                };
+                if let Err(error) = options.validate() {
+                    return json_error(400, error);
+                }
+                Some((options.style, options.page))
+            }
+            None => None,
+        };
         let mut state = Self::lock(&self.state);
+        let old_listeners = state.cfg.listeners.clone();
+        let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut changed = 0usize;
         let mut unchanged = 0usize;
         let mut to_delete: Vec<(String, String)> = Vec::new();
@@ -2481,6 +2512,7 @@ impl Module {
             let Some(site) = target else {
                 continue;
             };
+            touched.insert(reference.listener.clone());
             let before = site.clone();
             match batch.action.as_str() {
                 "enable" => site.enable = true,
@@ -2529,6 +2561,12 @@ impl Module {
                         if let Some(value) = options.get("waf").and_then(Value::as_str) {
                             site.waf = value.to_owned();
                         }
+                        if let Some((style, page)) = &normalized_error_page {
+                            if reference.site == "default" || site.type_ != config::TYPE_CLOSE {
+                                site.error_page.style = style.clone();
+                                site.error_page.page = page.clone();
+                            }
+                        }
                     }
                 }
                 other => return json_error(400, format!("未知的批量操作 {other:?}")),
@@ -2545,6 +2583,16 @@ impl Module {
                     .iter()
                     .any(|(l, s)| l == &listener.key && s == &site.key)
             });
+        }
+        let error_pages = state.cfg.error_pages.clone();
+        for listener in &mut state.cfg.listeners {
+            if !touched.contains(&listener.key) {
+                continue;
+            }
+            if let Err(error) = check_error_page_refs(listener, &error_pages) {
+                state.cfg.listeners = old_listeners;
+                return json_error(400, error);
+            }
         }
         if let Err(error) = Self::save_locked(&state) {
             return json_error(500, format!("保存失败: {error}"));
@@ -5637,6 +5685,92 @@ mod tests {
         assert_eq!(result["changed"], 1);
         let list = json_body(module.handle(&Request::new("GET", "/api/webservice/listeners")));
         assert_eq!(list[0]["sites"][0]["domains"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_site_set_error_page_options() {
+        let module = setup();
+        let created = create_listener(
+            &module,
+            "web",
+            80,
+            json!([
+                {"key": "a", "name": "a", "domains": ["a.example.com"], "type": "redirect",
+                 "redirectTo": "https://x.example.com", "errorPage": {"intercept": true, "codes": "404"}},
+                {"key": "close", "name": "close", "type": "close", "domains": ["close.example.com"]},
+            ]),
+        );
+        let listener_key = created["key"].as_str().unwrap().to_owned();
+        let refs = json!([
+            {"listener": listener_key, "site": "a"},
+            {"listener": listener_key, "site": "default"},
+            {"listener": listener_key, "site": "close"},
+        ]);
+        let status = |body: Value| {
+            module
+                .handle(&request("POST", "/api/webservice/sites/batch", body))
+                .unwrap()
+                .status
+        };
+        let set = |style: &str, page: &str| {
+            json!({
+                "sites": refs.clone(),
+                "action": "set",
+                "options": {"errorPage": {"style": style, "page": page}},
+            })
+        };
+
+        let response = module
+            .handle(&request(
+                "POST",
+                "/api/webservice/sites/batch",
+                set(" blueprint ", ""),
+            ))
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(Some(response))["changed"], 2);
+        let (a_style, default_style, close_style, intercept, codes) = {
+            let state = Module::lock(&module.state);
+            let listener = &state.cfg.listeners[0];
+            let site = listener.sites.iter().find(|site| site.key == "a").unwrap();
+            let close = listener
+                .sites
+                .iter()
+                .find(|site| site.key == "close")
+                .unwrap();
+            (
+                site.error_page.style.clone(),
+                listener.default.error_page.style.clone(),
+                close.error_page.style.clone(),
+                site.error_page.intercept,
+                site.error_page.codes.clone(),
+            )
+        };
+        assert_eq!(a_style, "blueprint");
+        assert_eq!(default_style, "blueprint");
+        assert_eq!(close_style, "");
+        assert!(intercept);
+        assert_eq!(codes, "404");
+
+        let again = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/sites/batch",
+            set("blueprint", ""),
+        )));
+        assert_eq!(again["unchanged"], 3);
+        assert_eq!(again["changed"], 0);
+
+        assert_eq!(status(set("custom", "none")), 400);
+        assert_eq!(status(set("nope", "")), 400);
+        let a_style = Module::lock(&module.state).cfg.listeners[0]
+            .sites
+            .iter()
+            .find(|site| site.key == "a")
+            .unwrap()
+            .error_page
+            .style
+            .clone();
+        assert_eq!(a_style, "blueprint");
     }
 
     #[test]

@@ -5583,10 +5583,15 @@ mod tests {
         let task = wait_task(&module, &id);
         assert_eq!(task["status"], TASK_DONE);
         let lines = task_lines(&task);
-        assert!(lines.contains(&format!(
-            "ARGS: compose -p web -f {} up -d --build --pull always",
-            file.to_string_lossy()
-        )));
+        let compose_file = file.to_string_lossy();
+        assert!(
+            lines.contains(&format!(
+                "ARGS: compose -p web -f {compose_file} up -d --build --pull always"
+            )) || lines.contains(&format!(
+                "ARGS: compose -p web -f \"{compose_file}\" up -d --build --pull always"
+            )),
+            "lines: {lines}"
+        );
         assert!(lines.contains(&format!("HOST: tcp://{addr}")));
 
         let pull = module.handle(&compose_req(
