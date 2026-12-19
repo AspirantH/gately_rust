@@ -14,6 +14,7 @@ use crate::runtime::{
     now_minute, now_ns, pool_key, resolve_client, select_site, ClientInfo, ConnMeta,
     ConnectionHandle, ListenerActions, TrafficStats, UpstreamPool,
 };
+use crate::visitors_store::Hit;
 use crate::AdminListenGuard;
 use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
 use gately_module::{Request, Response, Runtime};
@@ -763,6 +764,7 @@ fn proxy_error_response(
 struct ProxySnapshot {
     listener: Listener,
     settings: Settings,
+    visitors: Arc<crate::visitors_store::VisitorStore>,
     pools: HashMap<String, Arc<UpstreamPool>>,
     traffic: HashMap<String, Arc<TrafficStats>>,
     site_traffic: HashMap<String, Arc<TrafficStats>>,
@@ -797,11 +799,45 @@ impl ProxyHandler {
         Some(ProxySnapshot {
             listener,
             settings: state.cfg.settings.clone(),
+            visitors: Arc::clone(&state.visitors),
             pools: state.pools.clone(),
             traffic: state.traffic.clone(),
             site_traffic: state.site_traffic.clone(),
             actions: state.actions.clone(),
         })
+    }
+
+    /// 在请求结束时上报一次访客审计；路径不含查询串，未匹配站点由调用方标记。
+    #[allow(clippy::too_many_arguments)]
+    fn record_visit(
+        &self,
+        snapshot: &ProxySnapshot,
+        request: &Request,
+        client: &ClientInfo,
+        host: &str,
+        site: Option<&Site>,
+        unmatched: bool,
+        status: u16,
+        bytes: u64,
+        deny: &str,
+    ) {
+        let matched = site.filter(|_| !unmatched);
+        let path = request.path.split('?').next().unwrap_or("");
+        snapshot.visitors.record(Hit {
+            addr: client.addr,
+            listener: self.listener_key.clone(),
+            site: matched.map(|item| item.key.clone()).unwrap_or_default(),
+            site_name: matched.map(|item| item.label()).unwrap_or_default(),
+            unmatched,
+            host: crate::runtime::normalize_host(host),
+            method: request.method.clone(),
+            path: path.to_owned(),
+            status: i64::from(status),
+            deny: deny.to_owned(),
+            bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
+            ua: request.header("user-agent").unwrap_or("").to_owned(),
+            ..Hit::default()
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -857,8 +893,21 @@ impl HttpHandler for ProxyHandler {
             if let Some(actions) = snapshot.actions.get(&self.listener_key) {
                 actions.record_not_found(client.addr, start_sec);
             }
-            return Response::not_found();
+            let response = Response::not_found();
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                None,
+                true,
+                response.status,
+                response.body.len() as u64,
+                "",
+            );
+            return response;
         };
+        let unmatched = std::ptr::eq(site, &snapshot.listener.default);
         let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
         let key = pool_key(
@@ -868,7 +917,19 @@ impl HttpHandler for ProxyHandler {
             location.as_ref().map(|item| item.prefix.as_str()),
         );
         let Some(pool) = snapshot.pools.get(&key).cloned() else {
-            return Response::not_found();
+            let response = Response::not_found();
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                response.status,
+                response.body.len() as u64,
+                "",
+            );
+            return response;
         };
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
@@ -1006,6 +1067,17 @@ impl HttpHandler for ProxyHandler {
                     site_stats.end_request(id);
                 }
             }
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                444,
+                0,
+                "",
+            );
             return Response::text(444, "");
         }
         if !site.disable_keep_alives {
@@ -1038,6 +1110,17 @@ impl HttpHandler for ProxyHandler {
             traffic.record_bytes(incoming, outgoing);
             traffic.end();
         }
+        self.record_visit(
+            &snapshot,
+            request,
+            &client,
+            host,
+            Some(site),
+            unmatched,
+            response.status,
+            outgoing,
+            "",
+        );
         response
     }
 
@@ -1062,8 +1145,10 @@ impl HttpHandler for ProxyHandler {
             if let Some(actions) = snapshot.actions.get(&self.listener_key) {
                 actions.record_not_found(client.addr, start_sec);
             }
+            self.record_visit(&snapshot, request, &client, host, None, true, 404, 0, "");
             return None;
         };
+        let unmatched = std::ptr::eq(site, &snapshot.listener.default);
         let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
         let key = pool_key(
@@ -1072,7 +1157,20 @@ impl HttpHandler for ProxyHandler {
             user_route,
             location.as_ref().map(|item| item.prefix.as_str()),
         );
-        let pool = snapshot.pools.get(&key).cloned()?;
+        let Some(pool) = snapshot.pools.get(&key).cloned() else {
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                404,
+                0,
+                "",
+            );
+            return None;
+        };
         let traffic = snapshot.traffic.get(&key).cloned();
         let site_key = format!("{}/{}", self.listener_key, site.key);
         let site_stats = snapshot.site_traffic.get(&site_key).cloned();
@@ -1156,6 +1254,17 @@ impl HttpHandler for ProxyHandler {
                 let response =
                     proxy_error_response(error, site, request, host, &client.addr.to_string());
                 let outgoing = response.body.len() as u64;
+                self.record_visit(
+                    &snapshot,
+                    request,
+                    &client,
+                    host,
+                    Some(site),
+                    unmatched,
+                    response.status,
+                    outgoing,
+                    "",
+                );
                 if let Some(site_stats) = &site_stats {
                     site_stats.record_error();
                     site_stats.note_down(now_ns() / 1_000_000_000, outgoing);
@@ -1307,6 +1416,17 @@ impl HttpHandler for ProxyHandler {
                     traffic.record_bytes(incoming, outgoing);
                     traffic.end();
                 }
+                self.record_visit(
+                    &snapshot,
+                    request,
+                    &client,
+                    host,
+                    Some(site),
+                    unmatched,
+                    status,
+                    outgoing,
+                    "",
+                );
             }
             Err(error) => {
                 pool.record_bytes(attempt.index, incoming as i64);
@@ -1324,6 +1444,17 @@ impl HttpHandler for ProxyHandler {
                         site_stats.end_request(id);
                     }
                 }
+                self.record_visit(
+                    &snapshot,
+                    request,
+                    &client,
+                    host,
+                    Some(site),
+                    unmatched,
+                    502,
+                    0,
+                    "",
+                );
                 return Some(Err(error));
             }
         }
@@ -1840,6 +1971,60 @@ mod tests {
         let points = stats.series(end + 1, 4);
         assert_eq!(points.iter().map(|point| point.bytes).sum::<i64>(), 11);
         assert!(points.iter().filter(|point| point.bytes > 0).count() >= 2);
+    }
+
+    #[test]
+    fn proxy_request_records_visitor_without_query_string() {
+        let (addr, upstream) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let test_site = site(&format!("http://{addr}"));
+        let key = pool_key("l1", "s1", None, None);
+        let listener = Listener {
+            key: "l1".into(),
+            enable: true,
+            port: 80,
+            sites: vec![test_site.clone()],
+            ..Listener::default()
+        };
+        let state = Arc::new(Mutex::new(crate::State {
+            cfg: crate::FileConfig {
+                settings: Settings {
+                    enable: true,
+                    ..Settings::default()
+                },
+                listeners: vec![listener],
+                ..crate::FileConfig::default()
+            },
+            pools: HashMap::from([(
+                key,
+                Arc::new(UpstreamPool::new(&test_site.targets, &test_site.lb_policy).unwrap()),
+            )]),
+            ..crate::State::default()
+        }));
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+        let mut request = Request::new("GET", "/record");
+        request.query = "token=secret".into();
+        request.headers = vec![
+            ("host".into(), "app.test".into()),
+            (REMOTE_ADDR_HEADER.into(), "203.0.113.9:1234".into()),
+        ];
+
+        let response = handler.handle(&request);
+        upstream.join().unwrap();
+        assert_eq!(response.status, 200);
+
+        let result = {
+            let state = state.lock().unwrap_or_else(|error| error.into_inner());
+            serde_json::to_value(
+                state
+                    .visitors
+                    .query(crate::visitors_store::VisitorQuery::default(), &|_| false),
+            )
+            .unwrap()
+        };
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["summary"]["requests"], 1);
+        assert_eq!(result["items"][0]["ip"], "203.0.113.9");
+        assert_eq!(result["items"][0]["lastReq"]["path"], "/record");
     }
 
     #[test]

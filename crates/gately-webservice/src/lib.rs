@@ -18,6 +18,7 @@ mod panel_preview;
 mod panel_sunpanel;
 mod proxy;
 mod runtime;
+mod visitors_store;
 
 pub use adminaddr::{
     hold_web_listen, is_admin_addr, is_web_listen_addr, set_admin_listen, Guard as AdminListenGuard,
@@ -64,6 +65,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use visitors_store::{VisitorQuery, VisitorStore};
 
 const ID: &str = "webservice";
 const TITLE: &str = "Web 服务";
@@ -141,6 +143,8 @@ struct State {
     pools: HashMap<String, Arc<UpstreamPool>>,
     cache: HashMap<String, CacheEntry>,
     replay: ReplayRing,
+    /// 访客审计的纯内存存储；与 State 一起被数据面短时借用。
+    visitors: Arc<VisitorStore>,
     bans: Vec<Value>,
     geoip: Value,
     started: bool,
@@ -159,6 +163,7 @@ impl Default for State {
             pools: HashMap::new(),
             cache: HashMap::new(),
             replay: ReplayRing::new(1),
+            visitors: Arc::new(VisitorStore::default()),
             bans: Vec::new(),
             geoip: json!({"loaded": false}),
             started: false,
@@ -1893,21 +1898,87 @@ impl Module {
         }
     }
 
-    fn visitor_settings_info(settings: &VisitorSettings) -> Value {
-        let mut info = serde_json::to_value(settings.effective()).unwrap_or(Value::Null);
-        info["count"] = json!(0);
-        info["fileBytes"] = json!(0);
-        info
+    fn visitor_settings_info(state: &State) -> Value {
+        serde_json::to_value(state.visitors.info()).unwrap_or(Value::Null)
     }
 
     fn handle_visitors(&self, request: &Request, action: &str) -> Response {
         let mut state = Self::lock(&self.state);
         match action {
-            "list" => json_response(json!({"visitors": [], "total": 0})),
-            "detail" => json_response(json!({"visitor": {}, "requests": []})),
-            "delete" => json_response(json!({"deleted": 0})),
+            "list" => {
+                let int_param = |name: &str| -> i64 {
+                    query_param_decoded(request, name)
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0)
+                };
+                let query = VisitorQuery {
+                    days: int_param("days"),
+                    q: topo_clip(&query_param_decoded(request, "q").unwrap_or_default(), 128),
+                    filter: query_param_decoded(request, "filter").unwrap_or_default(),
+                    site: topo_clip(
+                        &query_param_decoded(request, "site").unwrap_or_default(),
+                        256,
+                    ),
+                    sort: query_param_decoded(request, "sort").unwrap_or_default(),
+                    offset: int_param("offset").max(0) as usize,
+                    limit: int_param("limit").max(0) as usize,
+                };
+                let result = state
+                    .visitors
+                    .query(query, &|addr| visitor_banned(&state.bans, addr));
+                let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
+                value["info"] = Self::visitor_settings_info(&state);
+                value["listeners"] =
+                    serde_json::to_value(visitor_listener_names(&state)).unwrap_or(Value::Null);
+                json_response(value)
+            }
+            "detail" => {
+                let raw = query_param_decoded(request, "ip").unwrap_or_default();
+                let Ok(addr) = raw.trim().parse::<IpAddr>() else {
+                    return json_error(400, "IP 地址无效");
+                };
+                let addr = unmap_ip(addr);
+                let Some(detail) = state
+                    .visitors
+                    .detail(addr, &|addr| visitor_banned(&state.bans, addr))
+                else {
+                    return json_error(404, "没有这个访客的记录");
+                };
+                let mut value = serde_json::to_value(detail).unwrap_or(Value::Null);
+                value["listeners"] =
+                    serde_json::to_value(visitor_listener_names(&state)).unwrap_or(Value::Null);
+                json_response(value)
+            }
+            "delete" => {
+                #[derive(serde::Deserialize, Default)]
+                #[serde(default, rename_all = "camelCase")]
+                struct DeleteRequest {
+                    ips: Vec<String>,
+                    all: bool,
+                }
+                let body: DeleteRequest = match parse_body(request) {
+                    Ok(value) => value,
+                    Err(response) => return response,
+                };
+                let deleted = if body.all {
+                    state.visitors.clear()
+                } else {
+                    if body.ips.is_empty() || body.ips.len() > 1000 {
+                        return json_error(400, "请选择要删除的访客（一次最多 1000 个）");
+                    }
+                    let mut addrs = Vec::with_capacity(body.ips.len());
+                    for text in &body.ips {
+                        match text.trim().parse::<IpAddr>() {
+                            Ok(addr) => addrs.push(unmap_ip(addr)),
+                            Err(_) => return json_error(400, "IP 地址无效"),
+                        }
+                    }
+                    state.visitors.delete(&addrs)
+                };
+                json_response(json!({"deleted": deleted}))
+            }
             "settings" if request.method.eq_ignore_ascii_case("GET") => {
-                json_response(Self::visitor_settings_info(&state.cfg.visitors))
+                json_response(Self::visitor_settings_info(&state))
             }
             "settings" => {
                 let mut submitted: VisitorSettings = match parse_body(request) {
@@ -1923,7 +1994,8 @@ impl Module {
                     state.cfg.visitors = old;
                     return json_error(500, format!("保存失败: {error}"));
                 }
-                json_response(Self::visitor_settings_info(&submitted))
+                state.visitors.apply(submitted);
+                json_response(Self::visitor_settings_info(&state))
             }
             _ => placeholder("visitors"),
         }
@@ -4199,6 +4271,7 @@ impl ModuleTrait for Module {
         state.logs = Some(Arc::clone(&env.logs));
         state.cfg = cfg;
         state.replay = ReplayRing::new(state.cfg.replay.effective().size_mb);
+        state.visitors = Arc::new(VisitorStore::new(state.cfg.visitors.clone()));
         Self::publish_locked(&state);
         drop(state);
         let state = Self::lock(&self.state);
@@ -4590,6 +4663,39 @@ fn listener_addr_label(listener: &Listener) -> String {
     } else {
         format!("{host}:{}", listener.port)
     }
+}
+
+/// 从现有封禁表读取访客是否被封禁；无法解析的条目按未封禁处理，不编造状态。
+fn visitor_banned(bans: &[Value], addr: IpAddr) -> bool {
+    let key = ban_limit_key(addr);
+    let now = SystemTime::now();
+    bans.iter().any(|entry| {
+        if entry["key"].as_str() != Some(key.as_str()) {
+            return false;
+        }
+        if entry["permanent"].as_bool().unwrap_or(false) {
+            return true;
+        }
+        entry["until"]
+            .as_str()
+            .and_then(|value| gately_banlist::parse_rfc3339(value).ok())
+            .is_some_and(|until| until > now)
+    })
+}
+
+/// 与 Go `listenerNamesLocked` 一致：返回监听 key 到显示名称的映射。
+fn visitor_listener_names(state: &State) -> HashMap<String, String> {
+    state
+        .cfg
+        .listeners
+        .iter()
+        .map(|listener| {
+            (
+                listener.key.clone(),
+                listener_log_label(listener, &state.cfg.listeners),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -7002,6 +7108,263 @@ mod tests {
                 max: 10_000,
             }
         );
+    }
+
+    fn record_visitor_hit(
+        module: &Module,
+        addr: &str,
+        edit: impl FnOnce(&mut crate::visitors_store::Hit),
+    ) {
+        let mut hit = crate::visitors_store::Hit::new(
+            addr.parse().unwrap(),
+            runtime::now_ns() / 1_000_000_000,
+        );
+        hit.listener = "l1".into();
+        hit.site = "s1".into();
+        hit.site_name = "Site".into();
+        hit.host = "app.test".into();
+        hit.method = "GET".into();
+        hit.path = "/probe".into();
+        hit.status = 200;
+        hit.bytes = 10;
+        hit.ua = "agent".into();
+        edit(&mut hit);
+        Module::lock(&module.state).visitors.record(hit);
+    }
+
+    #[test]
+    fn visitors_api_list_query_detail_and_listeners() {
+        let module = setup();
+        Module::lock(&module.state).cfg.listeners.push(Listener {
+            key: "l1".into(),
+            name: "Web".into(),
+            port: 80,
+            ..Listener::default()
+        });
+        record_visitor_hit(&module, "192.0.2.1", |hit| hit.ua = "ua-a".into());
+        record_visitor_hit(&module, "192.0.2.1", |hit| hit.ua = "ua-a".into());
+        record_visitor_hit(&module, "192.0.2.2", |hit| {
+            hit.status = 403;
+            hit.deny = "ip".into();
+            hit.unmatched = true;
+            hit.site.clear();
+        });
+        record_visitor_hit(&module, "192.0.2.3", |hit| {
+            hit.site = "s2".into();
+            hit.path = "/c".into();
+            hit.ua = "ua-c".into();
+        });
+
+        let body = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "",
+            json!({}),
+        )));
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["items"].as_array().unwrap().len(), 3);
+        assert_eq!(body["summary"]["requests"], 4);
+        assert_eq!(body["summary"]["denied"], 1);
+        assert_eq!(body["summary"]["new"], 3);
+        assert_eq!(body["daily"].as_array().unwrap().len(), 30);
+        assert_eq!(body["info"]["count"], 3);
+        assert_eq!(body["info"]["fileBytes"], 0);
+        assert!(body["info"].get("savedAt").is_none());
+        assert!(body["info"].get("error").is_none());
+        assert_eq!(body["listeners"]["l1"], "Web");
+        let items = body["items"].as_array().unwrap();
+        let first = items.iter().find(|item| item["ip"] == "192.0.2.1").unwrap();
+        assert_eq!(first["requests"], 2);
+        assert_eq!(first["agent"], "ua-a");
+        assert_eq!(first["lastReq"]["path"], "/probe");
+
+        let by_agent = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "q=ua-c",
+            json!({}),
+        )));
+        assert_eq!(by_agent["total"], 1);
+        assert_eq!(by_agent["items"][0]["ip"], "192.0.2.3");
+
+        let denied = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "filter=denied",
+            json!({}),
+        )));
+        assert_eq!(denied["total"], 1);
+        assert_eq!(denied["summary"]["denied"], 1);
+
+        let by_site = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "site=l1%2Fs2",
+            json!({}),
+        )));
+        assert_eq!(by_site["total"], 1);
+        assert_eq!(by_site["items"][0]["ip"], "192.0.2.3");
+
+        let sorted = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "sort=requests&limit=1",
+            json!({}),
+        )));
+        assert_eq!(sorted["total"], 3);
+        assert_eq!(sorted["items"].as_array().unwrap().len(), 1);
+        assert_eq!(sorted["items"][0]["ip"], "192.0.2.1");
+
+        let paged = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "sort=requests&limit=1&offset=1",
+            json!({}),
+        )));
+        assert_eq!(paged["items"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["items"][0]["ip"], "192.0.2.2");
+
+        let detail = module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors/detail",
+            "ip=192.0.2.1",
+            json!({}),
+        ));
+        assert_eq!(detail.as_ref().unwrap().status, 200);
+        let detail = json_body(detail);
+        assert_eq!(detail["requests"], 2);
+        assert_eq!(detail["status"][1], 2);
+        assert_eq!(detail["bytes"], 20);
+        assert_eq!(detail["deny"].as_array().unwrap().len(), 0);
+        assert_eq!(detail["sites"][0]["req"], 2);
+        assert_eq!(detail["paths"][0]["path"], "/probe");
+        assert_eq!(detail["agents"][0]["ua"], "ua-a");
+        assert_eq!(detail["daily"].as_array().unwrap().len(), 30);
+        assert!(detail["lastReq"].is_object());
+        assert!(detail["noiseOnly"].is_boolean());
+        assert!(detail.get("country").is_none());
+        assert_eq!(detail["listeners"]["l1"], "Web");
+
+        record_visitor_hit(&module, "127.0.0.1", |_| {});
+        let lan = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors/detail",
+            "ip=127.0.0.1",
+            json!({}),
+        )));
+        assert_eq!(lan["country"], "LAN");
+
+        let missing = module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors/detail",
+            "ip=192.0.2.99",
+            json!({}),
+        ));
+        assert_eq!(missing.unwrap().status, 404);
+        let invalid = module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors/detail",
+            "ip=not-an-ip",
+            json!({}),
+        ));
+        assert_eq!(invalid.unwrap().status, 400);
+    }
+
+    #[test]
+    fn visitors_api_delete_validates_ips_and_supports_all() {
+        let module = setup();
+        record_visitor_hit(&module, "192.0.2.1", |_| {});
+        record_visitor_hit(&module, "192.0.2.2", |_| {});
+
+        let deleted = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/visitors/delete",
+            json!({"ips": ["192.0.2.1", "192.0.2.99"]}),
+        )));
+        assert_eq!(deleted, json!({"deleted": 1}));
+        assert_eq!(
+            json_body(module.handle(&request(
+                "GET",
+                "/api/webservice/visitors/settings",
+                json!({}),
+            )))["count"],
+            1
+        );
+
+        let invalid = module.handle(&request(
+            "POST",
+            "/api/webservice/visitors/delete",
+            json!({"ips": ["not-an-ip"]}),
+        ));
+        assert_eq!(invalid.unwrap().status, 400);
+        let too_many = module.handle(&request(
+            "POST",
+            "/api/webservice/visitors/delete",
+            json!({"ips": vec!["192.0.2.1"; 1001]}),
+        ));
+        assert_eq!(too_many.unwrap().status, 400);
+        let empty = module.handle(&request(
+            "POST",
+            "/api/webservice/visitors/delete",
+            json!({}),
+        ));
+        assert_eq!(empty.unwrap().status, 400);
+
+        let cleared = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/visitors/delete",
+            json!({"all": true}),
+        )));
+        assert_eq!(cleared, json!({"deleted": 1}));
+        let list = json_body(module.handle(&query_request(
+            "GET",
+            "/api/webservice/visitors",
+            "",
+            json!({}),
+        )));
+        assert_eq!(list["total"], 0);
+    }
+
+    #[test]
+    fn visitor_settings_count_reflects_memory_and_disable_stops_recording() {
+        let module = setup();
+        record_visitor_hit(&module, "192.0.2.1", |_| {});
+        let settings = json_body(module.handle(&request(
+            "GET",
+            "/api/webservice/visitors/settings",
+            json!({}),
+        )));
+        assert_eq!(settings["count"], 1);
+        assert_eq!(settings["disable"], false);
+
+        let saved = json_body(module.handle(&request(
+            "PUT",
+            "/api/webservice/visitors/settings",
+            json!({"disable": true, "days": 30, "max": 10000}),
+        )));
+        assert_eq!(saved["disable"], true);
+        assert_eq!(saved["count"], 1);
+        record_visitor_hit(&module, "192.0.2.2", |_| {});
+        let after = json_body(module.handle(&request(
+            "GET",
+            "/api/webservice/visitors/settings",
+            json!({}),
+        )));
+        assert_eq!(after["count"], 1);
+
+        let reenabled = json_body(module.handle(&request(
+            "PUT",
+            "/api/webservice/visitors/settings",
+            json!({"disable": false}),
+        )));
+        assert_eq!(reenabled["disable"], false);
+        record_visitor_hit(&module, "192.0.2.3", |_| {});
+        let final_settings = json_body(module.handle(&request(
+            "GET",
+            "/api/webservice/visitors/settings",
+            json!({}),
+        )));
+        assert_eq!(final_settings["count"], 2);
     }
 
     fn ban_request(method: &str, body: Value, remote: Option<&str>) -> Request {
