@@ -14,6 +14,7 @@ mod error_styles;
 mod hop;
 mod login_preview;
 mod lucky;
+mod panel_preview;
 mod panel_sunpanel;
 mod proxy;
 mod runtime;
@@ -4368,7 +4369,7 @@ impl ModuleTrait for Module {
             ("GET", ["logs", "sources"]) => Some(self.handle_logs(request, "sources")),
             ("GET", ["logs", "export"]) => Some(self.handle_logs(request, "export")),
             ("GET", ["panels", "icons"]) => Some(panel_icons_response()),
-            ("POST", ["panels", "preview"]) => Some(placeholder("panels/preview")),
+            ("POST", ["panels", "preview"]) => Some(panel_preview::handle(request)),
             ("POST", ["panels", "favicon"]) => Some(placeholder("panels/favicon")),
             ("POST", ["panels", "sunpanel"]) => {
                 Some(panel_sunpanel::handle_panel_sunpanel(request))
