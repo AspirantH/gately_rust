@@ -924,9 +924,12 @@ impl Site {
         if !self.ip_list.is_empty() {
             gately_iplist::parse_prefixes(&self.ip_list).map_err(|error| error.0)?;
         }
+        self.ip_sets = trim_list(&self.ip_sets);
+        self.ip_deny_list = clean_list(&self.ip_deny_list);
         if !self.ip_deny_list.is_empty() {
             gately_iplist::parse_prefixes(&self.ip_deny_list).map_err(|error| error.0)?;
         }
+        self.ip_deny_sets = trim_list(&self.ip_deny_sets);
         let mut headers = self.request_headers.clone();
         headers.extend(self.response_headers.iter().cloned());
         validate_header_lines(&headers)?;
@@ -1988,6 +1991,69 @@ mod tests {
             targets: vec!["http://127.0.0.1:8080".into()],
             ..Site::default()
         }
+    }
+
+    #[test]
+    fn site_ip_fields_normalize_like_go() {
+        let mut site = auth_site();
+        site.ip_sets = vec![" a ".into(), "a".into(), "".into(), " b ".into()];
+        site.ip_deny_list = vec![" 192.0.2.1 ".into(), "".into(), " 10.0.0.0/8 ".into()];
+        site.ip_deny_sets = vec![" s1 ".into(), "s1".into(), " ".into(), "s2".into()];
+        site.validate().unwrap();
+        fn as_strings(values: &[String]) -> Vec<&str> {
+            values.iter().map(String::as_str).collect()
+        }
+        assert_eq!(as_strings(&site.ip_sets), ["a", "b"]);
+        assert_eq!(as_strings(&site.ip_deny_list), ["192.0.2.1", "10.0.0.0/8"]);
+        assert_eq!(as_strings(&site.ip_deny_sets), ["s1", "s2"]);
+
+        let mut default = Site {
+            enable: true,
+            ..auth_site()
+        };
+        default.ip_sets = vec![" a ".into(), "a".into()];
+        default.ip_deny_list = vec![" 192.0.2.1 ".into()];
+        default.ip_deny_sets = vec![" s1 ".into(), "s1".into()];
+        default.validate_for_save(true).unwrap();
+        assert_eq!(as_strings(&default.ip_sets), ["a"]);
+        assert_eq!(as_strings(&default.ip_deny_list), ["192.0.2.1"]);
+        assert_eq!(as_strings(&default.ip_deny_sets), ["s1"]);
+    }
+
+    #[test]
+    fn site_ip_deny_list_is_cleaned_before_parse() {
+        let mut site = auth_site();
+        site.ip_deny_list = vec!["".into(), " bad ".into()];
+        assert_eq!(site.validate().unwrap_err(), "无效的 IP \"bad\"");
+    }
+
+    #[test]
+    fn site_ip_list_and_rule_fields_are_not_normalized() {
+        let ip_list = vec![" 192.0.2.1 ".into(), "192.0.2.1".into()];
+        let rule_ip_list = vec![" 198.51.100.1 ".into(), "198.51.100.1".into()];
+        let rule_ip_sets = vec![" r ".into(), "r".into()];
+        let mut site = auth_site();
+        site.ip_list = ip_list.clone();
+        site.rules = vec![PathRule {
+            prefix: "/x".into(),
+            auth: "".into(),
+            ip_mode: "".into(),
+            ip_list: rule_ip_list.clone(),
+            ip_sets: rule_ip_sets.clone(),
+        }];
+        site.validate().unwrap();
+        assert_eq!(site.ip_list, ip_list);
+        assert_eq!(site.rules[0].ip_list, rule_ip_list);
+        assert_eq!(site.rules[0].ip_sets, rule_ip_sets);
+    }
+
+    #[test]
+    fn site_ip_mode_validation_precedes_normalization() {
+        let mut site = auth_site();
+        site.ip_mode = "bogus".into();
+        site.ip_sets = vec![" a ".into()];
+        assert_eq!(site.validate().unwrap_err(), "未知的访问控制模式 \"bogus\"");
+        assert_eq!(site.ip_sets, vec![" a ".to_owned()]);
     }
 
     #[test]
