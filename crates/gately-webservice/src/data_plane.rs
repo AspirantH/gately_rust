@@ -3490,13 +3490,16 @@ vt/XpSyON0fVwbaFghpd1qo5
 
     fn synthetic_client_hello(host: &str) -> Vec<u8> {
         let name = host.as_bytes();
-        let mut sni = vec![0u8];
-        sni.extend_from_slice(&(name.len() as u16).to_be_bytes());
-        sni.extend_from_slice(name);
+        let mut entry = vec![0u8];
+        entry.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        entry.extend_from_slice(name);
+        let mut sni_list = Vec::new();
+        sni_list.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+        sni_list.extend_from_slice(&entry);
         let mut extensions = Vec::new();
         extensions.extend_from_slice(&0u16.to_be_bytes());
-        extensions.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        extensions.extend_from_slice(&sni);
+        extensions.extend_from_slice(&(sni_list.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_list);
         let mut body = Vec::new();
         body.extend_from_slice(&0x0303u16.to_be_bytes());
         body.extend_from_slice(&[0u8; 32]);
