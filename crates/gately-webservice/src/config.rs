@@ -31,6 +31,93 @@ const MAX_CLIENT_IDLE_SECONDS: i64 = 3600;
 const MAX_CONNECT_TIMEOUT_SECONDS: i64 = 300;
 const MAX_TLS_HANDSHAKE_TIMEOUT_SECONDS: i64 = 300;
 const MAX_RESPONSE_HEADER_TIMEOUT_SECONDS: i64 = 86400;
+const PROXY_INVALID_MESSAGE: &str =
+    "代理地址需为 http://、https:// 或 socks5:// 开头的地址，例如 http://127.0.0.1:7890";
+const MAX_ROBOTS_TEXT: usize = 16 << 10;
+
+fn normalize_proxy(setting: &str) -> String {
+    let trimmed = setting.trim();
+    if trimmed.eq_ignore_ascii_case("direct") {
+        "direct".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("update") {
+        "update".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn validate_proxy(setting: &str) -> Result<(), String> {
+    let normalized = normalize_proxy(setting);
+    if normalized.is_empty() || normalized == "direct" || normalized == "update" {
+        return Ok(());
+    }
+    validate_proxy_url(&normalized)
+}
+
+fn validate_proxy_url(raw: &str) -> Result<(), String> {
+    let invalid = || PROXY_INVALID_MESSAGE.to_owned();
+    if raw
+        .chars()
+        .any(|value| value.is_ascii_control() || value == ' ')
+    {
+        return Err(invalid());
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(invalid());
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    ) {
+        return Err(invalid());
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if !tail.is_empty() && tail != "/" {
+        return Err(invalid());
+    }
+    if tail.starts_with('?') || tail.starts_with('#') {
+        return Err(invalid());
+    }
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else {
+            return Err(invalid());
+        };
+        let host = &stripped[..end];
+        let rest = &stripped[end + 1..];
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        if rest.is_empty() {
+            (host, None)
+        } else if let Some(port) = rest.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return Err(invalid());
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(port) = port {
+        if port.is_empty() || !port.bytes().all(|value| value.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let port: u32 = port.parse().map_err(|_| invalid())?;
+        if !(1..=65535).contains(&port) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
 
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
@@ -778,6 +865,141 @@ impl Site {
         if self.user_header.is_empty() && !self.identity_headers.is_empty() {
             // 新配置只使用 identityHeaders。
         }
+        self.fill_proxy_defaults();
+    }
+
+    /// Go `Site.fillProxyDefaults`。
+    fn fill_proxy_defaults(&mut self) {
+        if self.health.enable {
+            if self.health.mode.is_empty() {
+                self.health.mode = "http".to_owned();
+            }
+            if self.health.mode == "http" && self.health.path.is_empty() {
+                self.health.path = "/".to_owned();
+            }
+            if self.health.interval == 0 {
+                self.health.interval = 10;
+            }
+            if self.health.timeout == 0 {
+                self.health.timeout = 3;
+            }
+            if self.health.fails == 0 {
+                self.health.fails = 3;
+            }
+            if self.health.passes == 0 {
+                self.health.passes = 2;
+            }
+        }
+        if self.rate_limit.enable && self.rate_limit.rate > 0.0 && self.rate_limit.burst == 0 {
+            self.rate_limit.burst = self.rate_limit.rate as i64 + 1;
+        }
+        if self.cache.enable && self.cache.max_mb == 0 {
+            self.cache.max_mb = 64;
+        }
+    }
+
+    /// Go `Site.validateProxyExtras`（正则有效性因不新增 crate 暂不校验）。
+    fn validate_proxy_extras(&mut self) -> Result<(), String> {
+        self.fill_proxy_defaults();
+        if !matches!(
+            self.lb_policy.as_str(),
+            "" | LB_RANDOM | LB_IP_HASH | LB_LEAST_CONN
+        ) {
+            return Err(format!("未知的负载均衡策略 {:?}", self.lb_policy));
+        }
+        self.timeouts.validate()?;
+
+        self.upstream_proxy = normalize_proxy(&self.upstream_proxy);
+        if self.upstream_proxy == "direct" {
+            self.upstream_proxy.clear();
+        }
+        validate_proxy(&self.upstream_proxy)?;
+
+        if self.health.enable {
+            if !matches!(self.health.mode.as_str(), "http" | "tcp") {
+                return Err(format!("未知的健康检查方式 {:?}", self.health.mode));
+            }
+            if self.health.mode == "http" && !self.health.path.starts_with('/') {
+                return Err("健康检查路径需以 / 开头".into());
+            }
+            if !(1..=3600).contains(&self.health.interval)
+                || !(1..=60).contains(&self.health.timeout)
+                || !(1..=20).contains(&self.health.fails)
+                || !(1..=20).contains(&self.health.passes)
+            {
+                return Err(
+                    "健康检查参数超出范围（间隔 1-3600 秒、超时 1-60 秒、次数 1-20）".into(),
+                );
+            }
+        }
+        if self.rate_limit.enable {
+            if self.rate_limit.rate <= 0.0 && self.rate_limit.max_conns <= 0 {
+                return Err("限流需要设置每秒请求数或并发上限".into());
+            }
+            if self.rate_limit.rate < 0.0
+                || self.rate_limit.max_conns < 0
+                || self.rate_limit.burst < 0
+            {
+                return Err("限流参数不能为负数".into());
+            }
+        }
+        if self.cache.enable {
+            if !(0..=MAX_CACHE_TTL).contains(&self.cache.ttl) {
+                return Err("缓存时间需在 0 到 30 天之间".into());
+            }
+            if !(1..=4096).contains(&self.cache.max_mb) {
+                return Err("缓存容量需在 1 到 4096 MB 之间".into());
+            }
+            self.cache.validate()?;
+        }
+        for rewrite in &mut self.rewrites {
+            rewrite.pattern = rewrite.pattern.trim().to_owned();
+            if rewrite.pattern.is_empty() {
+                return Err(format!(
+                    "重写规则 {:?} 不是有效的正则表达式",
+                    rewrite.pattern
+                ));
+            }
+            if rewrite.to.is_empty() {
+                return Err(format!("重写规则 {:?} 缺少目标", rewrite.pattern));
+            }
+            if rewrite.redirect {
+                if rewrite.code == 0 {
+                    rewrite.code = 302;
+                }
+                if !matches!(rewrite.code, 301 | 302 | 307 | 308) {
+                    return Err("重定向状态码只能是 301/302/307/308".into());
+                }
+            } else if !rewrite.to.starts_with('/') {
+                return Err(format!("重写目标 {:?} 需以 / 开头", rewrite.to));
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `Site.validateSiteFiles` 的 robots.txt 部分（favicon 校验暂不实现）。
+    fn validate_site_files(&mut self) -> Result<(), String> {
+        self.robots = self.robots.trim().to_owned();
+        match self.robots.as_str() {
+            "" | "disallow" => self.robots_text.clear(),
+            "custom" => {
+                self.robots_text = self.robots_text.replace("\r\n", "\n");
+                if self.robots_text.trim().is_empty() {
+                    return Err("自定义 robots.txt 的内容不能为空".into());
+                }
+                if self.robots_text.len() > MAX_ROBOTS_TEXT {
+                    return Err("自定义 robots.txt 内容过长（上限 16 KB）".into());
+                }
+                if self.robots_text.contains('\0') {
+                    return Err("自定义 robots.txt 需为 UTF-8 文本".into());
+                }
+                if !self.robots_text.ends_with('\n') {
+                    self.robots_text.push('\n');
+                }
+            }
+            _ => return Err("robots.txt 设置无效".into()),
+        }
+        Ok(())
     }
 
     /// Go `Site.probeHost`：探测域名须规范化且属于本站点的非通配域名。
@@ -949,12 +1171,6 @@ impl Site {
             return Err("转发认证不能与基本认证、网页认证同时启用".into());
         }
         hash_site_users(&mut self.users)?;
-        if !matches!(
-            self.lb_policy.as_str(),
-            "" | LB_RANDOM | LB_IP_HASH | LB_LEAST_CONN
-        ) {
-            return Err(format!("不支持的负载均衡策略 {:?}", self.lb_policy));
-        }
         for rule in &self.rules {
             if !gately_iplist::valid_mode(&rule.ip_mode) {
                 return Err(format!(
@@ -985,11 +1201,10 @@ impl Site {
             validate_header_lines(&location.request_headers)?;
         }
         self.client_timeouts.validate()?;
-        self.timeouts.validate()?;
+        self.validate_proxy_extras()?;
         if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
             return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
         }
-        self.cache.validate()?;
         self.login_style = self.login_style.trim().to_owned();
         if !self.login_style.is_empty()
             && self.login_style != LOGIN_STYLE_DEFAULT
@@ -998,6 +1213,7 @@ impl Site {
             return Err(format!("未知的登录页样式 {:?}", self.login_style));
         }
         self.error_page.validate()?;
+        self.validate_site_files()?;
         self.validate_knock(is_default.unwrap_or(false))?;
         Ok(())
     }
@@ -3006,5 +3222,157 @@ mod tests {
 
         config.rules[1].path = "/a/*".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn proxy_defaults_and_extras_match_go() {
+        let mut site = auth_site();
+        site.upstream_proxy = " Direct ".into();
+        site.health.enable = true;
+        site.rate_limit.enable = true;
+        site.rate_limit.rate = 3.5;
+        site.cache.enable = true;
+        site.cache.max_mb = 0;
+        site.rewrites.push(Rewrite {
+            pattern: "  /old/(.*)  ".into(),
+            to: "/new/$1".into(),
+            ..Rewrite::default()
+        });
+        site.rewrites.push(Rewrite {
+            pattern: "/jump".into(),
+            to: "https://example.com".into(),
+            redirect: true,
+            ..Rewrite::default()
+        });
+        site.validate().unwrap();
+        assert_eq!(site.upstream_proxy, "");
+        assert_eq!(site.health.mode, "http");
+        assert_eq!(site.health.path, "/");
+        assert_eq!(site.health.interval, 10);
+        assert_eq!(site.health.timeout, 3);
+        assert_eq!(site.health.fails, 3);
+        assert_eq!(site.health.passes, 2);
+        assert_eq!(site.rate_limit.burst, 4);
+        assert_eq!(site.cache.max_mb, 64);
+        assert_eq!(site.rewrites[0].pattern, "/old/(.*)");
+        assert_eq!(site.rewrites[1].code, 302);
+
+        let mut invalid = auth_site();
+        invalid.lb_policy = "roundrobin".into();
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "未知的负载均衡策略 \"roundrobin\""
+        );
+
+        let mut invalid = auth_site();
+        invalid.timeouts.connect = -1;
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "后端连接超时需在 1 到 300 秒之间（0 为默认 10 秒）"
+        );
+
+        let mut invalid = auth_site();
+        invalid.upstream_proxy = "ftp://127.0.0.1:1080".into();
+        assert_eq!(invalid.validate().unwrap_err(), PROXY_INVALID_MESSAGE);
+
+        let mut invalid = auth_site();
+        invalid.upstream_proxy = " UPDATE ".into();
+        invalid.validate().unwrap();
+        assert_eq!(invalid.upstream_proxy, "update");
+
+        let mut invalid = auth_site();
+        invalid.health.enable = true;
+        invalid.health.mode = "ping".into();
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "未知的健康检查方式 \"ping\""
+        );
+
+        let mut invalid = auth_site();
+        invalid.health.enable = true;
+        invalid.health.path = "health".into();
+        assert_eq!(invalid.validate().unwrap_err(), "健康检查路径需以 / 开头");
+
+        let mut invalid = auth_site();
+        invalid.rate_limit.enable = true;
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "限流需要设置每秒请求数或并发上限"
+        );
+
+        let mut invalid = auth_site();
+        invalid.cache.enable = true;
+        invalid.cache.ttl = MAX_CACHE_TTL + 1;
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "缓存时间需在 0 到 30 天之间"
+        );
+
+        let mut invalid = auth_site();
+        invalid.rewrites.push(Rewrite {
+            pattern: " ".into(),
+            to: "/new".into(),
+            ..Rewrite::default()
+        });
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "重写规则 \"\" 不是有效的正则表达式"
+        );
+
+        let mut invalid = auth_site();
+        invalid.rewrites.push(Rewrite {
+            pattern: "/old".into(),
+            to: "new".into(),
+            ..Rewrite::default()
+        });
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "重写目标 \"new\" 需以 / 开头"
+        );
+    }
+
+    #[test]
+    fn site_files_robots_validation_matches_go() {
+        let mut site = auth_site();
+        site.robots = " custom ".into();
+        site.robots_text = "User-agent: *\r\nDisallow: /".into();
+        site.validate().unwrap();
+        assert_eq!(site.robots, "custom");
+        assert_eq!(site.robots_text, "User-agent: *\nDisallow: /\n");
+
+        let mut disabled = auth_site();
+        disabled.robots = " disallow ".into();
+        disabled.robots_text = "hidden".into();
+        disabled.validate().unwrap();
+        assert_eq!(disabled.robots, "disallow");
+        assert_eq!(disabled.robots_text, "");
+
+        let mut empty = auth_site();
+        empty.robots = "custom".into();
+        empty.robots_text = "  ".into();
+        assert_eq!(
+            empty.validate().unwrap_err(),
+            "自定义 robots.txt 的内容不能为空"
+        );
+
+        let mut long = auth_site();
+        long.robots = "custom".into();
+        long.robots_text = "a".repeat(MAX_ROBOTS_TEXT + 1);
+        assert_eq!(
+            long.validate().unwrap_err(),
+            "自定义 robots.txt 内容过长（上限 16 KB）"
+        );
+
+        let mut nul = auth_site();
+        nul.robots = "custom".into();
+        nul.robots_text = "a\0b".into();
+        assert_eq!(
+            nul.validate().unwrap_err(),
+            "自定义 robots.txt 需为 UTF-8 文本"
+        );
+
+        let mut unknown = auth_site();
+        unknown.robots = "all".into();
+        assert_eq!(unknown.validate().unwrap_err(), "robots.txt 设置无效");
     }
 }
