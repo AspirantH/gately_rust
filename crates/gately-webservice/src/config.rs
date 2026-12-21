@@ -21,6 +21,13 @@ pub const LB_RANDOM: &str = "random";
 pub const LB_IP_HASH: &str = "ip_hash";
 pub const LB_LEAST_CONN: &str = "least_conn";
 
+const DEFAULT_KNOCK_MINUTES: i64 = 360;
+const MIN_KNOCK_MINUTES: i64 = 5;
+const MAX_KNOCK_MINUTES: i64 = 7 * 24 * 60;
+const DEFAULT_KNOCK_V6_PREFIX: i64 = 64;
+const MIN_KNOCK_V6_PREFIX: i64 = 48;
+const MAX_PROBE_HOST: usize = 253;
+
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
         String::new()
@@ -730,6 +737,82 @@ impl Site {
         }
     }
 
+    /// Go `Site.probeHost`：探测域名须规范化且属于本站点的非通配域名。
+    fn probe_host(&self, raw: &str) -> Result<String, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(String::new());
+        }
+        let (host, ok) = gately_hostname::normalize_pattern(raw);
+        if !ok || host.is_empty() || host.len() > MAX_PROBE_HOST || host.contains(['*', '/']) {
+            return Err(format!("探测域名 {raw:?} 格式错误"));
+        }
+        for domain in &self.domains {
+            if domain != "*" && crate::runtime::match_domain(domain, &host) > 0 {
+                return Ok(host);
+            }
+        }
+        Err(format!("探测域名 {host} 需要添加到本站点的域名中"))
+    }
+
+    /// Go `Site.validateKnock`：准入、局域网免敲门与放行入口的保存期语义。
+    fn validate_knock(&mut self, is_default: bool) -> Result<(), String> {
+        self.knock = self.knock.trim().to_owned();
+        if self.knock.is_empty() {
+            self.knock_lan = false;
+        }
+        if !self.knock_lan {
+            self.knock_lan_cidrs.clear();
+        }
+        self.knock_lan_cidrs = trim_list(&self.knock_lan_cidrs);
+        gately_iplist::parse_prefixes(&self.knock_lan_cidrs).map_err(|error| error.0)?;
+
+        let grant = &mut self.knock_grant;
+        grant.rule = grant.rule.trim().to_owned();
+        if grant.rule.is_empty() {
+            *grant = KnockGrant::default();
+            return Ok(());
+        }
+        if is_default {
+            return Err("默认站点不能作为放行入口".into());
+        }
+        if !self.basic_auth && !self.web_auth {
+            return Err("放行入口需要启用基本认证或网页认证".into());
+        }
+        if grant.rule == self.knock {
+            return Err("放行入口不能要求同一条敲门规则的准入，否则未放行的访客无法登录".into());
+        }
+        if grant.minutes == 0 {
+            grant.minutes = DEFAULT_KNOCK_MINUTES;
+        }
+        if !(MIN_KNOCK_MINUTES..=MAX_KNOCK_MINUTES).contains(&grant.minutes) {
+            return Err(format!(
+                "放行时长应在 {MIN_KNOCK_MINUTES}～{MAX_KNOCK_MINUTES} 分钟之间"
+            ));
+        }
+        if grant.v6_prefix == 0 {
+            grant.v6_prefix = DEFAULT_KNOCK_V6_PREFIX;
+        }
+        if !(MIN_KNOCK_V6_PREFIX..=128).contains(&grant.v6_prefix) {
+            return Err(format!(
+                "IPv6 放行的前缀长度应在 {MIN_KNOCK_V6_PREFIX}～128 之间"
+            ));
+        }
+
+        let probe_v4 = std::mem::take(&mut self.knock_grant.probe_v4);
+        let probe_v4 = self.probe_host(&probe_v4)?;
+        self.knock_grant.probe_v4 = probe_v4;
+        let probe_v6 = std::mem::take(&mut self.knock_grant.probe_v6);
+        let probe_v6 = self.probe_host(&probe_v6)?;
+        self.knock_grant.probe_v6 = probe_v6;
+        if !self.knock_grant.probe_v4.is_empty()
+            && self.knock_grant.probe_v4 == self.knock_grant.probe_v6
+        {
+            return Err("IPv4 与 IPv6 探测域名不能相同".into());
+        }
+        Ok(())
+    }
+
     /// Go `Site.validate` 的纯配置部分（不涉及静态目录与哈希转换）。
     pub fn validate(&mut self) -> Result<(), String> {
         self.validate_inner(None)
@@ -844,9 +927,6 @@ impl Site {
         if !self.ip_deny_list.is_empty() {
             gately_iplist::parse_prefixes(&self.ip_deny_list).map_err(|error| error.0)?;
         }
-        if !self.knock_lan_cidrs.is_empty() {
-            gately_iplist::parse_prefixes(&self.knock_lan_cidrs).map_err(|error| error.0)?;
-        }
         let mut headers = self.request_headers.clone();
         headers.extend(self.response_headers.iter().cloned());
         validate_header_lines(&headers)?;
@@ -865,6 +945,7 @@ impl Site {
             return Err(format!("未知的登录页样式 {:?}", self.login_style));
         }
         self.error_page.validate()?;
+        self.validate_knock(is_default.unwrap_or(false))?;
         Ok(())
     }
 
@@ -2275,6 +2356,171 @@ mod tests {
         };
         plain.validate().unwrap();
         assert_eq!(plain.error_page, error_page);
+    }
+
+    fn knock_site() -> Site {
+        Site {
+            domains: vec!["a.example.com".into(), "*.example.com".into()],
+            targets: vec!["http://127.0.0.1:8080".into()],
+            ..Site::default()
+        }
+    }
+
+    fn knock_grant_site() -> Site {
+        let mut site = knock_site();
+        site.basic_auth = true;
+        site.users = vec!["a:pw".into()];
+        site.knock_grant.rule = "k".into();
+        site
+    }
+
+    #[test]
+    fn validate_knock_clears_disabled_state_and_normalizes_cidrs() {
+        let mut site = knock_site();
+        site.knock_lan = true;
+        site.knock_lan_cidrs = vec![" 100.64.0.0/10 ".into(), "100.64.0.0/10".into()];
+        site.validate().unwrap();
+        assert!(!site.knock_lan);
+        assert!(site.knock_lan_cidrs.is_empty());
+
+        let mut site = knock_site();
+        site.knock = " k ".into();
+        site.knock_lan = true;
+        site.knock_lan_cidrs = vec![" 100.64.0.0/10 ".into(), "100.64.0.0/10".into(), "".into()];
+        site.validate().unwrap();
+        assert_eq!(site.knock, "k");
+        assert_eq!(site.knock_lan_cidrs, vec!["100.64.0.0/10".to_owned()]);
+
+        let mut bad = knock_site();
+        bad.knock = "k".into();
+        bad.knock_lan = true;
+        bad.knock_lan_cidrs = vec!["bad".into()];
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn validate_knock_grant_requires_auth_and_rejects_default() {
+        let mut site = knock_site();
+        site.knock_grant.rule = " k ".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "放行入口需要启用基本认证或网页认证"
+        );
+
+        site.basic_auth = true;
+        site.users = vec!["a:pw".into()];
+        site.validate().unwrap();
+        assert_eq!(site.knock_grant.rule, "k");
+        assert_eq!(site.knock_grant.minutes, DEFAULT_KNOCK_MINUTES);
+        assert_eq!(site.knock_grant.v6_prefix, DEFAULT_KNOCK_V6_PREFIX);
+
+        let mut default = knock_grant_site();
+        assert_eq!(
+            default.validate_for_save(true).unwrap_err(),
+            "默认站点不能作为放行入口"
+        );
+
+        let mut with_knock_only = knock_site();
+        with_knock_only.knock = "k".into();
+        with_knock_only.knock_lan = true;
+        with_knock_only.validate_for_save(true).unwrap();
+        assert!(with_knock_only.knock_lan);
+    }
+
+    #[test]
+    fn validate_knock_rejects_same_rule_and_out_of_range_settings() {
+        let mut site = knock_grant_site();
+        site.knock = "k".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "放行入口不能要求同一条敲门规则的准入，否则未放行的访客无法登录"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.minutes = 4;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "放行时长应在 5～10080 分钟之间"
+        );
+        site.knock_grant.minutes = 10081;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "放行时长应在 5～10080 分钟之间"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.v6_prefix = 47;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "IPv6 放行的前缀长度应在 48～128 之间"
+        );
+        site.knock_grant.v6_prefix = 129;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "IPv6 放行的前缀长度应在 48～128 之间"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.minutes = MAX_KNOCK_MINUTES;
+        site.knock_grant.v6_prefix = 128;
+        site.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_knock_probe_hosts_must_match_site_domains() {
+        let mut site = knock_grant_site();
+        site.knock_grant.probe_v4 = "*.example.com".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "探测域名 \"*.example.com\" 格式错误"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.probe_v4 = "other.test".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "探测域名 other.test 需要添加到本站点的域名中"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.probe_v4 = " b.example.com ".into();
+        site.knock_grant.probe_v6 = "b.example.com".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "IPv4 与 IPv6 探测域名不能相同"
+        );
+
+        let mut site = knock_grant_site();
+        site.knock_grant.probe_v4 = " b.example.com ".into();
+        site.knock_grant.probe_v6 = "A.EXAMPLE.COM".into();
+        site.validate().unwrap();
+        assert_eq!(site.knock_grant.probe_v4, "b.example.com");
+        assert_eq!(site.knock_grant.probe_v6, "a.example.com");
+    }
+
+    #[test]
+    fn validate_knock_empty_grant_resets_and_close_skips_knock() {
+        let mut site = knock_site();
+        site.knock_grant = KnockGrant {
+            rule: "  ".into(),
+            minutes: 9,
+            v6_prefix: 47,
+            probe_v4: "x".into(),
+            probe_v6: "y".into(),
+        };
+        site.validate().unwrap();
+        assert_eq!(site.knock_grant, KnockGrant::default());
+
+        let mut close = Site {
+            type_: TYPE_CLOSE.into(),
+            knock_grant: KnockGrant {
+                rule: "k".into(),
+                minutes: 1,
+                ..KnockGrant::default()
+            },
+            ..Site::default()
+        };
+        assert!(close.validate().is_ok());
     }
 
     #[test]

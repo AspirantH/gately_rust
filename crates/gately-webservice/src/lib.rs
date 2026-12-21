@@ -5671,7 +5671,7 @@ mod tests {
 
     impl iplist::KnockGate for KnownKnockGate {
         fn rule_exists(&self, key: &str) -> bool {
-            key == "known"
+            key == "known" || key == "known2"
         }
 
         fn allowed(&self, _addr: IpAddr, _key: &str) -> bool {
@@ -5766,7 +5766,8 @@ mod tests {
         let missing_grant = post(json!({
             "name": "bad-grant", "port": 87,
             "sites": [{"name": "a", "enable": true, "domains": ["a.example.com"],
-                       "targets": ["http://127.0.0.1:8080"], "knockGrant": {"rule": "missing"}}],
+                       "targets": ["http://127.0.0.1:8080"], "basicAuth": true,
+                       "sharedUsers": true, "knockGrant": {"rule": "missing"}}],
         }));
         assert_eq!(missing_grant.status, 400);
 
@@ -5779,8 +5780,9 @@ mod tests {
         let valid = post(json!({
             "name": "web", "port": 89,
             "sites": [{"name": "a", "enable": true, "domains": ["a.example.com"],
-                       "targets": ["http://127.0.0.1:8080"], "knock": "known",
-                       "knockGrant": {"rule": "known"}}],
+                       "targets": ["http://127.0.0.1:8080"], "basicAuth": true,
+                       "sharedUsers": true, "knock": "known",
+                       "knockGrant": {"rule": "known2"}}],
         }));
         assert_eq!(valid.status, 200);
     }
