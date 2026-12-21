@@ -872,8 +872,9 @@ impl Site {
         }
         match self.type_.as_str() {
             TYPE_PROXY => {
-                if self.targets.iter().all(|target| target.trim().is_empty()) {
-                    return Err("反向代理站点需要填写后端地址".into());
+                self.targets = clean_list(&self.targets);
+                if self.targets.is_empty() {
+                    return Err("请填写后端地址".into());
                 }
                 for target in &self.targets {
                     crate::runtime::parse_upstream(target)
@@ -892,7 +893,7 @@ impl Site {
             }
             TYPE_TEXT => {
                 if !(100..=599).contains(&self.status_code) {
-                    return Err("响应状态码无效".into());
+                    return Err("状态码无效".into());
                 }
             }
             TYPE_PANEL => {
@@ -903,7 +904,7 @@ impl Site {
             }
             TYPE_STATIC => {}
             TYPE_CLOSE => return Ok(()),
-            other => return Err(format!("不支持的站点类型 {other:?}")),
+            other => return Err(format!("未知的站点类型 {other:?}")),
         }
         self.users = clean_list(&self.users);
         self.oauth_users = clean_list(&self.oauth_users);
@@ -2154,6 +2155,31 @@ mod tests {
                 "写出响应超时需在 1 到 3600 秒之间（0 为默认 60 秒）"
             );
         }
+    }
+
+    #[test]
+    fn site_type_specific_messages_and_target_cleanup_match_go() {
+        let mut site = auth_site();
+        site.targets = vec!["  http://127.0.0.1:8080  ".into(), "".into(), "   ".into()];
+        site.validate().unwrap();
+        assert_eq!(site.targets, vec!["http://127.0.0.1:8080".to_owned()]);
+
+        let mut empty = auth_site();
+        empty.targets = vec!["".into(), "  ".into()];
+        assert_eq!(empty.validate().unwrap_err(), "请填写后端地址");
+
+        let mut text = Site {
+            type_: TYPE_TEXT.into(),
+            status_code: 99,
+            ..Site::default()
+        };
+        assert_eq!(text.validate().unwrap_err(), "状态码无效");
+
+        let mut unknown = Site {
+            type_: "weird".into(),
+            ..Site::default()
+        };
+        assert_eq!(unknown.validate().unwrap_err(), "未知的站点类型 \"weird\"");
     }
 
     #[test]
