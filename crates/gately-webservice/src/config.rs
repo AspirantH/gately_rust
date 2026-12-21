@@ -28,6 +28,9 @@ const DEFAULT_KNOCK_V6_PREFIX: i64 = 64;
 const MIN_KNOCK_V6_PREFIX: i64 = 48;
 const MAX_PROBE_HOST: usize = 253;
 const MAX_CLIENT_IDLE_SECONDS: i64 = 3600;
+const MAX_CONNECT_TIMEOUT_SECONDS: i64 = 300;
+const MAX_TLS_HANDSHAKE_TIMEOUT_SECONDS: i64 = 300;
+const MAX_RESPONSE_HEADER_TIMEOUT_SECONDS: i64 = 86400;
 
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
@@ -228,6 +231,28 @@ pub struct BackendTimeouts {
     pub connect: i64,
     pub tls_handshake: i64,
     pub response_header: i64,
+}
+
+impl BackendTimeouts {
+    /// Go `BackendTimeouts.validate`：0 表示沿用默认值，不改写。
+    pub fn validate(&self) -> Result<(), String> {
+        if !(0..=MAX_CONNECT_TIMEOUT_SECONDS).contains(&self.connect) {
+            return Err(format!(
+                "后端连接超时需在 1 到 {MAX_CONNECT_TIMEOUT_SECONDS} 秒之间（0 为默认 10 秒）"
+            ));
+        }
+        if !(0..=MAX_TLS_HANDSHAKE_TIMEOUT_SECONDS).contains(&self.tls_handshake) {
+            return Err(format!(
+                "后端 TLS 握手超时需在 1 到 {MAX_TLS_HANDSHAKE_TIMEOUT_SECONDS} 秒之间（0 为默认 10 秒）"
+            ));
+        }
+        if !(0..=MAX_RESPONSE_HEADER_TIMEOUT_SECONDS).contains(&self.response_header) {
+            return Err(format!(
+                "等待后端响应头超时需在 1 到 {MAX_RESPONSE_HEADER_TIMEOUT_SECONDS} 秒之间（0 为不限）"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,6 +985,7 @@ impl Site {
             validate_header_lines(&location.request_headers)?;
         }
         self.client_timeouts.validate()?;
+        self.timeouts.validate()?;
         if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
             return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
         }
@@ -2153,6 +2179,57 @@ mod tests {
             assert_eq!(
                 site.validate().unwrap_err(),
                 "写出响应超时需在 1 到 3600 秒之间（0 为默认 60 秒）"
+            );
+        }
+    }
+
+    #[test]
+    fn backend_timeouts_validate_go_bounds_without_rewrite() {
+        for value in [
+            BackendTimeouts {
+                connect: 0,
+                tls_handshake: 0,
+                response_header: 0,
+            },
+            BackendTimeouts {
+                connect: 1,
+                tls_handshake: 1,
+                response_header: 1,
+            },
+            BackendTimeouts {
+                connect: 300,
+                tls_handshake: 300,
+                response_header: 86400,
+            },
+        ] {
+            let mut site = auth_site();
+            site.timeouts = value.clone();
+            site.validate().unwrap();
+            assert_eq!(site.timeouts, value);
+        }
+
+        for connect in [-1, 301] {
+            let mut site = auth_site();
+            site.timeouts.connect = connect;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "后端连接超时需在 1 到 300 秒之间（0 为默认 10 秒）"
+            );
+        }
+        for tls_handshake in [-1, 301] {
+            let mut site = auth_site();
+            site.timeouts.tls_handshake = tls_handshake;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "后端 TLS 握手超时需在 1 到 300 秒之间（0 为默认 10 秒）"
+            );
+        }
+        for response_header in [-1, 86401] {
+            let mut site = auth_site();
+            site.timeouts.response_header = response_header;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "等待后端响应头超时需在 1 到 86400 秒之间（0 为不限）"
             );
         }
     }
