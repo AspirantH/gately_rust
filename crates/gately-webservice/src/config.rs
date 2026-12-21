@@ -826,6 +826,10 @@ impl Site {
     fn validate_inner(&mut self, is_default: Option<bool>) -> Result<(), String> {
         self.name = self.name.trim().to_owned();
         self.fill_defaults();
+        if is_default == Some(true) {
+            self.group.clear();
+        }
+        self.group = self.group.trim().to_owned();
         if self.group.chars().count() > 64 {
             return Err("分组名称不能超过 64 个字符".into());
         }
@@ -2054,6 +2058,43 @@ mod tests {
         site.ip_sets = vec![" a ".into()];
         assert_eq!(site.validate().unwrap_err(), "未知的访问控制模式 \"bogus\"");
         assert_eq!(site.ip_sets, vec![" a ".to_owned()]);
+    }
+
+    #[test]
+    fn site_group_is_trimmed_before_length_check() {
+        let mut site = auth_site();
+        site.group = format!("  {}  ", "a".repeat(64));
+        site.validate().unwrap();
+        assert_eq!(site.group, "a".repeat(64));
+
+        let mut long = auth_site();
+        long.group = format!("  {}  ", "a".repeat(65));
+        assert_eq!(long.validate().unwrap_err(), "分组名称不能超过 64 个字符");
+    }
+
+    #[test]
+    fn default_site_group_is_cleared_before_validation() {
+        let mut default = Site {
+            enable: true,
+            group: "a".repeat(65),
+            targets: vec!["http://127.0.0.1:8080".into()],
+            ..Site::default()
+        };
+        default.validate_for_save(true).unwrap();
+        assert!(default.group.is_empty());
+
+        let mut listener = Listener {
+            port: 8443,
+            default: Site {
+                enable: true,
+                group: "a".repeat(65),
+                targets: vec!["http://127.0.0.1:8080".into()],
+                ..Site::default()
+            },
+            ..Listener::default()
+        };
+        listener.validate().unwrap();
+        assert!(listener.default.group.is_empty());
     }
 
     #[test]
