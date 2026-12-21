@@ -732,6 +732,15 @@ impl Site {
 
     /// Go `Site.validate` 的纯配置部分（不涉及静态目录与哈希转换）。
     pub fn validate(&mut self) -> Result<(), String> {
+        self.validate_inner(None)
+    }
+
+    /// Go `Site.validate(isDefault)` 的保存期语义。
+    pub fn validate_for_save(&mut self, is_default: bool) -> Result<(), String> {
+        self.validate_inner(Some(is_default))
+    }
+
+    fn validate_inner(&mut self, is_default: Option<bool>) -> Result<(), String> {
         self.name = self.name.trim().to_owned();
         self.fill_defaults();
         if self.group.chars().count() > 64 {
@@ -748,6 +757,14 @@ impl Site {
             }
         }
         self.domains = domains;
+        if let Some(is_default) = is_default {
+            if !is_default && self.type_ == TYPE_CLOSE {
+                self.error_page = ErrorPageOptions::default();
+            }
+            if !is_default && self.domains.is_empty() {
+                return Err("至少填写一个域名".into());
+            }
+        }
         match self.type_.as_str() {
             TYPE_PROXY => {
                 if self.targets.iter().all(|target| target.trim().is_empty()) {
@@ -985,7 +1002,7 @@ impl Listener {
             return Err("访问端口无效".into());
         }
         for (index, site) in self.sites.iter_mut().enumerate() {
-            if let Err(error) = site.validate() {
+            if let Err(error) = site.validate_for_save(false) {
                 let label = site.label();
                 if label.is_empty() {
                     return Err(format!("第 {} 个站点: {error}", index + 1));
@@ -996,7 +1013,7 @@ impl Listener {
         assign_site_keys(&mut self.sites);
         if self.default.enable {
             self.default
-                .validate()
+                .validate_for_save(true)
                 .map_err(|error| format!("默认站点: {error}"))?;
         } else {
             // 默认站点停用时其错误页设置仍用于未匹配任何站点的 404。
@@ -2109,11 +2126,13 @@ mod tests {
             sites: vec![
                 Site {
                     name: "a".into(),
+                    domains: vec!["a.example.com".into()],
                     targets: vec!["http://127.0.0.1:8080".into()],
                     ..Site::default()
                 },
                 Site {
                     name: "b".into(),
+                    domains: vec!["b.example.com".into()],
                     targets: vec!["http://127.0.0.1:8081".into()],
                     ..Site::default()
                 },
@@ -2139,23 +2158,27 @@ mod tests {
                 Site {
                     key: "keep".into(),
                     name: "a".into(),
+                    domains: vec!["a.example.com".into()],
                     targets: vec!["http://127.0.0.1:8080".into()],
                     ..Site::default()
                 },
                 Site {
                     key: "dup".into(),
                     name: "b".into(),
+                    domains: vec!["b.example.com".into()],
                     targets: vec!["http://127.0.0.1:8081".into()],
                     ..Site::default()
                 },
                 Site {
                     key: "dup".into(),
                     name: "c".into(),
+                    domains: vec!["c.example.com".into()],
                     targets: vec!["http://127.0.0.1:8082".into()],
                     ..Site::default()
                 },
                 Site {
                     name: "d".into(),
+                    domains: vec!["d.example.com".into()],
                     targets: vec!["http://127.0.0.1:8083".into()],
                     ..Site::default()
                 },
@@ -2169,6 +2192,89 @@ mod tests {
             .map(|site| site.key.as_str())
             .collect();
         assert_eq!(keys, ["keep", "dup", "s3", "s4"]);
+    }
+
+    #[test]
+    fn site_save_validation_requires_domain_only_for_non_default() {
+        let mut listener = Listener {
+            port: 8443,
+            sites: vec![Site {
+                name: "a".into(),
+                targets: vec!["http://127.0.0.1:8080".into()],
+                ..Site::default()
+            }],
+            ..Listener::default()
+        };
+        assert_eq!(listener.validate().unwrap_err(), "站点 a: 至少填写一个域名");
+
+        let mut default_only = Listener {
+            port: 8443,
+            default: Site {
+                enable: true,
+                targets: vec!["http://127.0.0.1:8080".into()],
+                ..Site::default()
+            },
+            ..Listener::default()
+        };
+        default_only.validate().unwrap();
+        assert!(default_only.default.domains.is_empty());
+    }
+
+    #[test]
+    fn site_save_validation_clears_close_error_page_except_default() {
+        let error_page = ErrorPageOptions {
+            style: "custom".into(),
+            page: "hidden".into(),
+            codes: "404".into(),
+            ..ErrorPageOptions::default()
+        };
+        let mut listener = Listener {
+            port: 8443,
+            sites: vec![Site {
+                name: "close".into(),
+                domains: vec!["close.example.com".into()],
+                type_: TYPE_CLOSE.into(),
+                error_page: error_page.clone(),
+                ..Site::default()
+            }],
+            default: Site {
+                enable: true,
+                type_: TYPE_CLOSE.into(),
+                error_page: error_page.clone(),
+                ..Site::default()
+            },
+            ..Listener::default()
+        };
+        listener.validate().unwrap();
+        assert_eq!(listener.sites[0].error_page, ErrorPageOptions::default());
+        assert_eq!(listener.default.error_page, error_page);
+    }
+
+    #[test]
+    fn site_save_validation_domain_check_precedes_close_type_return() {
+        let error_page = ErrorPageOptions {
+            style: "custom".into(),
+            page: "hidden".into(),
+            ..ErrorPageOptions::default()
+        };
+        let mut site = Site {
+            type_: TYPE_CLOSE.into(),
+            error_page: error_page.clone(),
+            ..Site::default()
+        };
+        assert_eq!(
+            site.validate_for_save(false).unwrap_err(),
+            "至少填写一个域名"
+        );
+        assert_eq!(site.error_page, ErrorPageOptions::default());
+
+        let mut plain = Site {
+            type_: TYPE_CLOSE.into(),
+            error_page: error_page.clone(),
+            ..Site::default()
+        };
+        plain.validate().unwrap();
+        assert_eq!(plain.error_page, error_page);
     }
 
     #[test]
