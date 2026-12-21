@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Component;
 
 use crate::runtime::CustomPageReport;
@@ -34,6 +35,8 @@ const MAX_RESPONSE_HEADER_TIMEOUT_SECONDS: i64 = 86400;
 const PROXY_INVALID_MESSAGE: &str =
     "代理地址需为 http://、https:// 或 socks5:// 开头的地址，例如 http://127.0.0.1:7890";
 const MAX_ROBOTS_TEXT: usize = 16 << 10;
+const MAX_FAVICON_BYTES: usize = 64 << 10;
+const MAX_IDENTITY_HEADERS: usize = 16;
 
 fn normalize_proxy(setting: &str) -> String {
     let trimmed = setting.trim();
@@ -667,6 +670,72 @@ fn validate_header_lines(list: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// 与 Go `httpguts.ValidHeaderFieldName` 一致：请求头名称须为合法 token。
+fn valid_header_field_name(name: &str) -> bool {
+    const TCHAR: &[u8] = b"!#$%&'*+-.^_`|~";
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || TCHAR.contains(&byte))
+}
+
+/// 与 Go `textproto.CanonicalMIMEHeaderKey` 一致：连字符后的首字母大写，其余小写。
+fn canonical_mime_header_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut upper = true;
+    for ch in name.chars() {
+        if upper {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+        upper = ch == '-';
+    }
+    out
+}
+
+/// 与 Go `headerVariantKey` 一致：大小写不敏感，`-` 与 `_` 视为相同。
+fn header_variant_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+/// 与 Go `forbiddenUserHeaders` 一致：不能用来传递身份信息的请求头。
+fn is_forbidden_identity_header(name: &str) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "Host",
+        "Cookie",
+        "Authorization",
+        "Proxy-Authorization",
+        "Content-Length",
+        "Content-Type",
+        "Transfer-Encoding",
+        "Connection",
+        "Upgrade",
+        "Te",
+        "Trailer",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Port",
+        "X-Real-Ip",
+        "X-Real-Port",
+        "X-Forwarded-For-Port",
+    ];
+    let key = header_variant_key(name);
+    FORBIDDEN.iter().any(|item| header_variant_key(item) == key)
+}
+
+/// 与 Go `routeUserKey` 一致：第三方登录标识不区分大小写，站点用户保持原样。
+fn route_user_key(name: &str) -> String {
+    if name.contains(':') {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn redirect_part_index(name: &str, prefix: &str) -> bool {
     let Some(index) = name.strip_prefix(prefix) else {
         return false;
@@ -977,7 +1046,7 @@ impl Site {
         Ok(())
     }
 
-    /// Go `Site.validateSiteFiles` 的 robots.txt 部分（favicon 校验暂不实现）。
+    /// Go `Site.validateSiteFiles`：robots.txt 与 favicon 校验。
     fn validate_site_files(&mut self) -> Result<(), String> {
         self.robots = self.robots.trim().to_owned();
         match self.robots.as_str() {
@@ -998,6 +1067,10 @@ impl Site {
                 }
             }
             _ => return Err("robots.txt 设置无效".into()),
+        }
+        self.favicon = self.favicon.trim().to_owned();
+        if !self.favicon.is_empty() {
+            validate_favicon(&self.favicon)?;
         }
         Ok(())
     }
@@ -1078,6 +1151,265 @@ impl Site {
         Ok(())
     }
 
+    /// 与 Go `Site.identityHeaders` 一致：旧版 UserHeader 视为一行“用户名”身份头。
+    fn identity_headers(&self) -> Vec<IdentityHeader> {
+        if self.user_header.trim().is_empty() {
+            return self.identity_headers.clone();
+        }
+        for header in &self.identity_headers {
+            if header_variant_key(header.header.trim())
+                == header_variant_key(self.user_header.trim())
+            {
+                return self.identity_headers.clone();
+            }
+        }
+        let mut out = Vec::with_capacity(self.identity_headers.len() + 1);
+        out.push(IdentityHeader {
+            header: self.user_header.trim().to_owned(),
+            field: "user".to_owned(),
+        });
+        out.extend(self.identity_headers.iter().cloned());
+        out
+    }
+
+    /// Go `Site.validateIdentityHeaders`：整理并校验身份请求头。
+    fn validate_identity_headers(&mut self) -> Result<(), String> {
+        self.user_header = self.user_header.trim().to_owned();
+        for header in &self.identity_headers {
+            if !self.user_header.is_empty()
+                && header_variant_key(header.header.trim()) == header_variant_key(&self.user_header)
+                && header.field.trim() != "user"
+            {
+                return Err(format!("身份请求头 {} 重复", header.header.trim()));
+            }
+        }
+        let list = self.identity_headers();
+        self.user_header.clear();
+        if list.len() > MAX_IDENTITY_HEADERS {
+            return Err(format!("身份请求头最多 {MAX_IDENTITY_HEADERS} 条"));
+        }
+        let mut configured: HashMap<String, String> = HashMap::new();
+        for line in &self.request_headers {
+            let name = line.split_once(':').map_or(line.as_str(), |(name, _)| name);
+            configured.insert(header_variant_key(name.trim()), String::new());
+        }
+        for location in &self.locations {
+            for line in &location.request_headers {
+                let name = line.split_once(':').map_or(line.as_str(), |(name, _)| name);
+                let key = header_variant_key(name.trim());
+                configured
+                    .entry(key)
+                    .or_insert_with(|| location.prefix.clone());
+            }
+        }
+        let mut out = Vec::with_capacity(list.len());
+        let mut seen = HashSet::new();
+        for (index, mut header) in list.into_iter().enumerate() {
+            header.header = header.header.trim().to_owned();
+            header.field = header.field.trim().to_owned();
+            if header.header.is_empty() {
+                return Err(format!("第 {} 条身份请求头需要填写请求头名称", index + 1));
+            }
+            if !valid_header_field_name(&header.header) {
+                return Err(format!("身份请求头 {:?} 无效", header.header));
+            }
+            header.header = canonical_mime_header_key(&header.header);
+            if is_forbidden_identity_header(&header.header) {
+                return Err(format!("不能用 {} 传递身份信息", header.header));
+            }
+            let needs_shared = match header.field.as_str() {
+                "user" => false,
+                "email" | "name" | "groups" => true,
+                _ => {
+                    return Err(format!(
+                        "身份请求头 {} 的字段 {:?} 无效",
+                        header.header, header.field
+                    ))
+                }
+            };
+            if needs_shared && !self.shared_users && self.forward_auth.url.is_empty() {
+                return Err("传递邮箱、显示名或分组需要启用共享用户或转发认证".into());
+            }
+            let key = header_variant_key(&header.header);
+            if !seen.insert(key.clone()) {
+                return Err(format!("身份请求头 {} 重复", header.header));
+            }
+            if let Some(prefix) = configured.get(&key) {
+                if prefix.is_empty() {
+                    return Err(format!(
+                        "身份请求头 {} 与站点的请求头设置冲突",
+                        header.header
+                    ));
+                }
+                return Err(format!(
+                    "身份请求头 {} 与分路径规则 {} 的请求头设置冲突",
+                    header.header, prefix
+                ));
+            }
+            out.push(header);
+        }
+        self.identity_headers = out;
+        Ok(())
+    }
+
+    /// Go `Site.validateLocations`：分路径后端校验。
+    fn validate_locations(&mut self) -> Result<(), String> {
+        if self.locations.is_empty() {
+            return Ok(());
+        }
+        if self.type_ != TYPE_PROXY {
+            return Err("分路径后端仅适用于反向代理站点".into());
+        }
+        let mut seen = HashSet::new();
+        for location in &mut self.locations {
+            location.prefix = location.prefix.trim().to_owned();
+            if !location.prefix.starts_with('/') || location.prefix.contains([' ', '?', '#']) {
+                return Err(format!(
+                    "路径前缀 {:?} 需以 / 开头且不含空格、? 或 #",
+                    location.prefix
+                ));
+            }
+            if !seen.insert(location.prefix.clone()) {
+                return Err(format!("路径前缀 {} 重复", location.prefix));
+            }
+            location.targets = clean_list(&location.targets);
+            for target in &location.targets {
+                crate::runtime::parse_upstream(target)?;
+            }
+            location.request_headers = clean_list(&location.request_headers);
+            validate_header_lines(&location.request_headers)?;
+            if location.targets.is_empty()
+                && location.request_headers.is_empty()
+                && !location.strip_prefix
+            {
+                return Err(format!(
+                    "路径 {} 需要填写后端、请求头、h2c 设置或开启去掉前缀",
+                    location.prefix
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `Site.validateUserRoutes`：按用户分流规则校验。
+    fn validate_user_routes(&mut self) -> Result<(), String> {
+        self.user_header = self.user_header.trim().to_owned();
+        if self.user_routes.is_empty() && self.identity_headers().is_empty() {
+            self.identity_headers.clear();
+            return Ok(());
+        }
+        match self.type_.as_str() {
+            TYPE_PROXY => {}
+            TYPE_REDIRECT | TYPE_STATIC | TYPE_PANEL | TYPE_TEXT => {
+                if self.user_routes.is_empty() {
+                    return Err("非反向代理站点需要先添加按用户分流规则才能传递身份信息".into());
+                }
+            }
+            _ => return Err("按用户分流与传递身份信息不适用于断开连接站点".into()),
+        }
+        if !self.basic_auth && !self.web_auth && self.forward_auth.url.is_empty() {
+            return Err("按用户分流与传递身份信息需要先启用基本认证、网页认证或转发认证".into());
+        }
+        self.validate_identity_headers()?;
+        let mut seen = HashSet::new();
+        for (index, route) in self.user_routes.iter_mut().enumerate() {
+            route.users = clean_list(&route.users);
+            route.targets = clean_list(&route.targets);
+            if route.users.is_empty() {
+                return Err(format!("第 {} 条按用户分流规则需要填写用户", index + 1));
+            }
+            if route.targets.is_empty() {
+                return Err(format!("第 {} 条按用户分流规则需要填写后端", index + 1));
+            }
+            for name in &route.users {
+                if !seen.insert(route_user_key(name)) {
+                    return Err(format!("用户 {} 出现在多条按用户分流规则中", name));
+                }
+            }
+            for target in &route.targets {
+                crate::runtime::parse_upstream(target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `Site.validateAccess`：国家过滤、路径规则与认证互斥。
+    fn validate_access(&mut self) -> Result<(), String> {
+        if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
+            return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
+        }
+        let mut codes: Vec<String> = Vec::new();
+        let mut seen_countries = HashSet::new();
+        for country in &self.countries {
+            let code = country.trim().to_uppercase();
+            if code.is_empty() || !seen_countries.insert(code.clone()) {
+                continue;
+            }
+            if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                return Err(format!(
+                    "国家代码 {:?} 无效，需为两位 ISO 代码（如 CN、US）",
+                    code
+                ));
+            }
+            codes.push(code);
+        }
+        self.countries = codes;
+        if !self.country_mode.is_empty() && self.countries.is_empty() {
+            return Err("启用国家过滤时至少填写一个国家代码".into());
+        }
+
+        let mut seen_prefixes = HashSet::new();
+        for rule in &mut self.rules {
+            rule.prefix = rule.prefix.trim().to_owned();
+            if !rule.prefix.starts_with('/') {
+                return Err(format!("路径规则 {:?} 需以 / 开头", rule.prefix));
+            }
+            if rule.prefix != "/" {
+                while rule.prefix.ends_with('/') {
+                    rule.prefix.pop();
+                }
+            }
+            if !seen_prefixes.insert(rule.prefix.clone()) {
+                return Err(format!("路径规则 {} 重复", rule.prefix));
+            }
+            if !matches!(rule.auth.as_str(), "" | "off" | "on") {
+                return Err(format!("路径规则 {} 的认证设置无效", rule.prefix));
+            }
+            if !gately_iplist::valid_mode(&rule.ip_mode) {
+                return Err(format!("路径规则 {} 的访问控制模式无效", rule.prefix));
+            }
+            rule.ip_list = clean_list(&rule.ip_list);
+            rule.ip_sets = trim_list(&rule.ip_sets);
+            if !rule.ip_list.is_empty() {
+                gately_iplist::parse_prefixes(&rule.ip_list)
+                    .map_err(|error| format!("路径规则 {}: {}", rule.prefix, error.0))?;
+            }
+        }
+
+        let has_auth = self.basic_auth || self.web_auth || !self.forward_auth.url.trim().is_empty();
+        if self.pass_auth_cookies && has_auth {
+            return Err(
+                "转发 Gately 登录 Cookie 时本站点不能启用认证，认证由后端 Gately 负责".into(),
+            );
+        }
+        if self.admin_pass && !self.basic_auth && !self.web_auth {
+            self.admin_pass = false;
+        }
+        if self.trust_auth_users && !self.basic_auth && !self.web_auth {
+            self.trust_auth_users = false;
+        }
+        if self.trust_backend_auth && (has_auth || self.type_ != TYPE_PROXY) {
+            self.trust_backend_auth = false;
+        }
+        if self.auth_optional && !has_auth {
+            return Err("仅对指定路径认证需要先启用基本认证、网页认证或转发认证".into());
+        }
+        if !self.share_links.is_empty() && !has_auth {
+            return Err("分享链接用于绕过认证，请先启用基本认证、网页认证或转发认证".into());
+        }
+        Ok(())
+    }
+
     /// Go `Site.validate` 的纯配置部分（不涉及静态目录与哈希转换）。
     pub fn validate(&mut self) -> Result<(), String> {
         self.validate_inner(None)
@@ -1124,8 +1456,7 @@ impl Site {
                     return Err("请填写后端地址".into());
                 }
                 for target in &self.targets {
-                    crate::runtime::parse_upstream(target)
-                        .map_err(|error| format!("后端地址 {target:?} 无效: {error}"))?;
+                    crate::runtime::parse_upstream(target)?;
                 }
             }
             TYPE_REDIRECT => {
@@ -1170,18 +1501,9 @@ impl Site {
         if !self.forward_auth.url.is_empty() && (self.basic_auth || self.web_auth) {
             return Err("转发认证不能与基本认证、网页认证同时启用".into());
         }
+        self.validate_locations()?;
+        self.validate_user_routes()?;
         hash_site_users(&mut self.users)?;
-        for rule in &self.rules {
-            if !gately_iplist::valid_mode(&rule.ip_mode) {
-                return Err(format!(
-                    "路径规则使用了未知的访问控制模式 {:?}",
-                    rule.ip_mode
-                ));
-            }
-            if !rule.ip_list.is_empty() {
-                gately_iplist::parse_prefixes(&rule.ip_list).map_err(|error| error.0)?;
-            }
-        }
         if !gately_iplist::valid_mode(&self.ip_mode) {
             return Err(format!("未知的访问控制模式 {:?}", self.ip_mode));
         }
@@ -1197,14 +1519,8 @@ impl Site {
         let mut headers = self.request_headers.clone();
         headers.extend(self.response_headers.iter().cloned());
         validate_header_lines(&headers)?;
-        for location in &self.locations {
-            validate_header_lines(&location.request_headers)?;
-        }
         self.client_timeouts.validate()?;
         self.validate_proxy_extras()?;
-        if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
-            return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
-        }
         self.login_style = self.login_style.trim().to_owned();
         if !self.login_style.is_empty()
             && self.login_style != LOGIN_STYLE_DEFAULT
@@ -1215,7 +1531,7 @@ impl Site {
         self.error_page.validate()?;
         self.validate_site_files()?;
         self.validate_knock(is_default.unwrap_or(false))?;
-        Ok(())
+        self.validate_access()
     }
 
     /// API 输出的脱敏视图。
@@ -1955,6 +2271,106 @@ fn valid_base64_payload(payload: &str) -> bool {
     gately_core::crypto::base64url_decode(&url_safe).is_some()
 }
 
+/// 与 Go `bytes.TrimSpace` 等价的 ASCII 空白裁剪。
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && is_space(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_space(bytes[end - 1]) {
+        end -= 1;
+    }
+    &bytes[start..end]
+}
+
+/// 与 Go `sniffIcon` 一致：按文件头识别图标格式。
+fn sniff_icon(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if data.starts_with(&[0, 0, 1, 0]) && data.len() >= 6 {
+        return Some("image/x-icon");
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if std::str::from_utf8(data).is_err() {
+        return None;
+    }
+    let head = &data[..data.len().min(1024)];
+    let head = trim_ascii_whitespace(head);
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let lower = String::from_utf8_lossy(head).to_ascii_lowercase();
+    if lower.starts_with("<svg")
+        || ((lower.starts_with("<?xml")
+            || lower.starts_with("<!doctype svg")
+            || lower.starts_with("<!--"))
+            && lower.contains("<svg"))
+    {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+/// 与 Go `parseFavicon` 一致：校验 data: 地址并嗅探图标格式。
+fn validate_favicon(uri: &str) -> Result<(), String> {
+    let rest = uri
+        .strip_prefix("data:")
+        .ok_or_else(|| "站点图标需为上传的图片".to_owned())?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "站点图标格式无效".to_owned())?;
+    if !meta.ends_with(";base64") {
+        return Err("站点图标格式无效".to_owned());
+    }
+    if payload.len() > MAX_FAVICON_BYTES * 4 / 3 + 8 {
+        return Err("站点图标过大（上限 64 KB）".to_owned());
+    }
+    let data = decode_standard_base64(payload).ok_or_else(|| "站点图标格式无效".to_owned())?;
+    if data.is_empty() {
+        return Err("站点图标格式无效".to_owned());
+    }
+    if data.len() > MAX_FAVICON_BYTES {
+        return Err("站点图标过大（上限 64 KB）".to_owned());
+    }
+    if sniff_icon(&data).is_none() {
+        return Err("站点图标需为 PNG、ICO、JPEG、GIF、WebP 或 SVG 图片".to_owned());
+    }
+    Ok(())
+}
+
+/// 标准 base64 解码：校验填充，再转成 url-safe 交给 `base64url_decode`。
+fn decode_standard_base64(payload: &str) -> Option<Vec<u8>> {
+    if payload.is_empty() || !payload.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = payload
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding > 2 {
+        return None;
+    }
+    let core = &payload[..payload.len() - padding];
+    if !core
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return None;
+    }
+    let url_safe = core.replace('+', "-").replace('/', "_");
+    gately_core::crypto::base64url_decode(&url_safe)
+}
+
 fn valid_http_prefix(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -2294,7 +2710,7 @@ mod tests {
     }
 
     #[test]
-    fn site_ip_list_and_rule_fields_are_not_normalized() {
+    fn site_ip_list_and_rule_fields_normalization_matches_go() {
         let ip_list = vec![" 192.0.2.1 ".into(), "192.0.2.1".into()];
         let rule_ip_list = vec![" 198.51.100.1 ".into(), "198.51.100.1".into()];
         let rule_ip_sets = vec![" r ".into(), "r".into()];
@@ -2308,9 +2724,13 @@ mod tests {
             ip_sets: rule_ip_sets.clone(),
         }];
         site.validate().unwrap();
+        // 站点级 ip_list 不写回；路径规则的 ip_list 走 cleanList（仅 trim）、ip_sets 走 uniqueList（trim+去重）。
         assert_eq!(site.ip_list, ip_list);
-        assert_eq!(site.rules[0].ip_list, rule_ip_list);
-        assert_eq!(site.rules[0].ip_sets, rule_ip_sets);
+        assert_eq!(
+            site.rules[0].ip_list,
+            vec!["198.51.100.1".to_owned(), "198.51.100.1".to_owned()]
+        );
+        assert_eq!(site.rules[0].ip_sets, vec!["r".to_owned()]);
     }
 
     #[test]
@@ -3374,5 +3794,624 @@ mod tests {
         let mut unknown = auth_site();
         unknown.robots = "all".into();
         assert_eq!(unknown.validate().unwrap_err(), "robots.txt 设置无效");
+    }
+
+    fn base64_standard(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let value = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((value >> 18) & 63) as usize] as char);
+            out.push(TABLE[((value >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((value >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(value & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn site_country_normalization_matches_go() {
+        let mut site = auth_site();
+        site.country_mode = "allow".into();
+        site.countries = vec![
+            " cn ".into(),
+            "CN".into(),
+            "".into(),
+            "us".into(),
+            "US".into(),
+        ];
+        assert!(site.validate().is_ok());
+        assert_eq!(site.countries, vec!["CN".to_owned(), "US".to_owned()]);
+
+        let mut upper = auth_site();
+        upper.country_mode = "deny".into();
+        upper.countries = vec!["de".into()];
+        upper.validate().unwrap();
+        assert_eq!(upper.countries, vec!["DE".to_owned()]);
+
+        let mut bad = auth_site();
+        bad.countries = vec!["C".into()];
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            "国家代码 \"C\" 无效，需为两位 ISO 代码（如 CN、US）"
+        );
+        let mut bad = auth_site();
+        bad.countries = vec!["12".into()];
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            "国家代码 \"12\" 无效，需为两位 ISO 代码（如 CN、US）"
+        );
+
+        let mut empty = auth_site();
+        empty.country_mode = "allow".into();
+        assert_eq!(
+            empty.validate().unwrap_err(),
+            "启用国家过滤时至少填写一个国家代码"
+        );
+
+        let mut off = auth_site();
+        off.countries = vec!["cn".into()];
+        off.validate().unwrap();
+        assert_eq!(off.countries, vec!["CN".to_owned()]);
+
+        let mut unknown = auth_site();
+        unknown.country_mode = "bogus".into();
+        assert_eq!(
+            unknown.validate().unwrap_err(),
+            "未知的国家过滤模式 \"bogus\""
+        );
+    }
+
+    #[test]
+    fn site_path_rules_validation_matches_go() {
+        let mut site = auth_site();
+        site.rules = vec![PathRule {
+            prefix: " /api/ ".into(),
+            auth: "off".into(),
+            ip_mode: "whitelist".into(),
+            ip_list: vec![" 10.0.0.0/8 ".into()],
+            ip_sets: vec![" s1 ".into(), "s1".into()],
+        }];
+        site.validate().unwrap();
+        assert_eq!(site.rules[0].prefix, "/api");
+        assert_eq!(site.rules[0].ip_list, vec!["10.0.0.0/8".to_owned()]);
+        assert_eq!(site.rules[0].ip_sets, vec!["s1".to_owned()]);
+
+        let mut root = auth_site();
+        root.rules = vec![PathRule {
+            prefix: " / ".into(),
+            ..PathRule::default()
+        }];
+        root.validate().unwrap();
+        assert_eq!(root.rules[0].prefix, "/");
+
+        for prefix in ["api", "", "  "] {
+            let mut bad = auth_site();
+            bad.rules = vec![PathRule {
+                prefix: prefix.into(),
+                ..PathRule::default()
+            }];
+            assert_eq!(
+                bad.validate().unwrap_err(),
+                format!("路径规则 {:?} 需以 / 开头", prefix.trim())
+            );
+        }
+
+        let mut dup = auth_site();
+        dup.rules = vec![
+            PathRule {
+                prefix: "/a/".into(),
+                ..PathRule::default()
+            },
+            PathRule {
+                prefix: "/a".into(),
+                ..PathRule::default()
+            },
+        ];
+        assert_eq!(dup.validate().unwrap_err(), "路径规则 /a 重复");
+
+        let mut bad_auth = auth_site();
+        bad_auth.rules = vec![PathRule {
+            prefix: "/a".into(),
+            auth: "yes".into(),
+            ..PathRule::default()
+        }];
+        assert_eq!(
+            bad_auth.validate().unwrap_err(),
+            "路径规则 /a 的认证设置无效"
+        );
+
+        let mut bad_mode = auth_site();
+        bad_mode.rules = vec![PathRule {
+            prefix: "/a".into(),
+            ip_mode: "bogus".into(),
+            ..PathRule::default()
+        }];
+        assert_eq!(
+            bad_mode.validate().unwrap_err(),
+            "路径规则 /a 的访问控制模式无效"
+        );
+
+        let mut bad_ip = auth_site();
+        bad_ip.rules = vec![PathRule {
+            prefix: "/a".into(),
+            ip_list: vec!["bad".into()],
+            ..PathRule::default()
+        }];
+        assert_eq!(
+            bad_ip.validate().unwrap_err(),
+            "路径规则 /a: 无效的 IP \"bad\""
+        );
+    }
+
+    #[test]
+    fn site_auth_mutual_exclusion_matches_go() {
+        let mut site = auth_site();
+        site.pass_auth_cookies = true;
+        site.basic_auth = true;
+        site.shared_users = true;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "转发 Gately 登录 Cookie 时本站点不能启用认证，认证由后端 Gately 负责"
+        );
+
+        let mut site = auth_site();
+        site.pass_auth_cookies = true;
+        site.forward_auth.url = "http://auth.example.com".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "转发 Gately 登录 Cookie 时本站点不能启用认证，认证由后端 Gately 负责"
+        );
+
+        let mut site = auth_site();
+        site.admin_pass = true;
+        site.trust_auth_users = true;
+        site.trust_backend_auth = true;
+        site.validate().unwrap();
+        assert!(!site.admin_pass);
+        assert!(!site.trust_auth_users);
+        assert!(site.trust_backend_auth);
+
+        let mut site = auth_site();
+        site.basic_auth = true;
+        site.shared_users = true;
+        site.admin_pass = true;
+        site.trust_auth_users = true;
+        site.trust_backend_auth = true;
+        site.validate().unwrap();
+        assert!(site.admin_pass);
+        assert!(site.trust_auth_users);
+        assert!(!site.trust_backend_auth);
+
+        let mut site = auth_site();
+        site.type_ = TYPE_TEXT.into();
+        site.status_code = 200;
+        site.trust_backend_auth = true;
+        site.validate().unwrap();
+        assert!(!site.trust_backend_auth);
+
+        let mut optional = auth_site();
+        optional.auth_optional = true;
+        assert_eq!(
+            optional.validate().unwrap_err(),
+            "仅对指定路径认证需要先启用基本认证、网页认证或转发认证"
+        );
+
+        let mut share = auth_site();
+        share.share_links = vec![ShareLink::default()];
+        assert_eq!(
+            share.validate().unwrap_err(),
+            "分享链接用于绕过认证，请先启用基本认证、网页认证或转发认证"
+        );
+    }
+
+    #[test]
+    fn site_locations_validation_matches_go() {
+        let mut site = auth_site();
+        site.locations = vec![Location {
+            prefix: " /api ".into(),
+            targets: vec![" http://127.0.0.1:8081 ".into()],
+            request_headers: vec![" X-Test: 1 ".into()],
+            strip_prefix: true,
+            ..Location::default()
+        }];
+        site.validate().unwrap();
+        assert_eq!(site.locations[0].prefix, "/api");
+        assert_eq!(
+            site.locations[0].targets,
+            vec!["http://127.0.0.1:8081".to_owned()]
+        );
+        assert_eq!(
+            site.locations[0].request_headers,
+            vec!["X-Test: 1".to_owned()]
+        );
+
+        let mut non_proxy = Site {
+            type_: TYPE_TEXT.into(),
+            status_code: 200,
+            locations: vec![Location {
+                prefix: "/api".into(),
+                targets: vec!["http://127.0.0.1:8081".into()],
+                ..Location::default()
+            }],
+            ..Site::default()
+        };
+        assert_eq!(
+            non_proxy.validate().unwrap_err(),
+            "分路径后端仅适用于反向代理站点"
+        );
+
+        for prefix in ["api", "/a b", "/a?b", "/a#b"] {
+            let mut bad = auth_site();
+            bad.locations = vec![Location {
+                prefix: prefix.into(),
+                targets: vec!["http://127.0.0.1:8081".into()],
+                ..Location::default()
+            }];
+            assert_eq!(
+                bad.validate().unwrap_err(),
+                format!("路径前缀 {:?} 需以 / 开头且不含空格、? 或 #", prefix)
+            );
+        }
+
+        let mut dup = auth_site();
+        dup.locations = vec![
+            Location {
+                prefix: "/api".into(),
+                targets: vec!["http://127.0.0.1:8081".into()],
+                ..Location::default()
+            },
+            Location {
+                prefix: "/api".into(),
+                targets: vec!["http://127.0.0.1:8082".into()],
+                ..Location::default()
+            },
+        ];
+        assert_eq!(dup.validate().unwrap_err(), "路径前缀 /api 重复");
+
+        let mut bad_target = auth_site();
+        bad_target.locations = vec![Location {
+            prefix: "/api".into(),
+            targets: vec!["ftp://example.com".into()],
+            ..Location::default()
+        }];
+        assert_eq!(
+            bad_target.validate().unwrap_err(),
+            "后端地址 \"ftp://example.com\" 需为 http(s)://主机:端口"
+        );
+
+        let mut bad_header = auth_site();
+        bad_header.locations = vec![Location {
+            prefix: "/api".into(),
+            request_headers: vec!["Bad Header: x".into()],
+            ..Location::default()
+        }];
+        assert_eq!(
+            bad_header.validate().unwrap_err(),
+            "请求头名称 \"Bad Header\" 含有非法字符"
+        );
+
+        let mut empty = auth_site();
+        empty.locations = vec![Location {
+            prefix: "/api".into(),
+            ..Location::default()
+        }];
+        assert_eq!(
+            empty.validate().unwrap_err(),
+            "路径 /api 需要填写后端、请求头、h2c 设置或开启去掉前缀"
+        );
+    }
+
+    #[test]
+    fn site_user_routes_and_identity_headers_match_go() {
+        let mut site = auth_site();
+        site.user_routes = vec![UserRoute {
+            users: vec![" alice ".into(), "".into()],
+            targets: vec![" http://127.0.0.1:8081 ".into()],
+        }];
+        site.basic_auth = true;
+        site.shared_users = true;
+        site.user_header = " X-Remote-User ".into();
+        site.validate().unwrap();
+        assert_eq!(site.user_routes[0].users, vec!["alice".to_owned()]);
+        assert_eq!(
+            site.user_routes[0].targets,
+            vec!["http://127.0.0.1:8081".to_owned()]
+        );
+        assert!(site.user_header.is_empty());
+        assert_eq!(site.identity_headers[0].header, "X-Remote-User");
+        assert_eq!(site.identity_headers[0].field, "user");
+
+        let mut no_auth = auth_site();
+        no_auth.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        assert_eq!(
+            no_auth.validate().unwrap_err(),
+            "按用户分流与传递身份信息需要先启用基本认证、网页认证或转发认证"
+        );
+
+        let mut non_proxy = Site {
+            type_: TYPE_TEXT.into(),
+            status_code: 200,
+            identity_headers: vec![IdentityHeader {
+                header: "X-User".into(),
+                field: "user".into(),
+            }],
+            ..Site::default()
+        };
+        assert_eq!(
+            non_proxy.validate().unwrap_err(),
+            "非反向代理站点需要先添加按用户分流规则才能传递身份信息"
+        );
+
+        // 断开连接站点在 validate 的类型分支提前返回，不进入 validateUserRoutes。
+        let mut close = Site {
+            type_: TYPE_CLOSE.into(),
+            identity_headers: vec![IdentityHeader {
+                header: "X-User".into(),
+                field: "user".into(),
+            }],
+            ..Site::default()
+        };
+        assert!(close.validate().is_ok());
+
+        let mut no_users = auth_site();
+        no_users.basic_auth = true;
+        no_users.shared_users = true;
+        no_users.user_routes = vec![UserRoute {
+            users: vec![],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        assert_eq!(
+            no_users.validate().unwrap_err(),
+            "第 1 条按用户分流规则需要填写用户"
+        );
+
+        let mut no_targets = auth_site();
+        no_targets.basic_auth = true;
+        no_targets.shared_users = true;
+        no_targets.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec![],
+        }];
+        assert_eq!(
+            no_targets.validate().unwrap_err(),
+            "第 1 条按用户分流规则需要填写后端"
+        );
+
+        let mut dup_user = auth_site();
+        dup_user.basic_auth = true;
+        dup_user.shared_users = true;
+        dup_user.user_routes = vec![
+            UserRoute {
+                users: vec!["alice".into()],
+                targets: vec!["http://127.0.0.1:8081".into()],
+            },
+            UserRoute {
+                users: vec!["alice".into()],
+                targets: vec!["http://127.0.0.1:8082".into()],
+            },
+        ];
+        assert_eq!(
+            dup_user.validate().unwrap_err(),
+            "用户 alice 出现在多条按用户分流规则中"
+        );
+
+        let mut bad_target = auth_site();
+        bad_target.basic_auth = true;
+        bad_target.shared_users = true;
+        bad_target.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["ftp://example.com".into()],
+        }];
+        assert_eq!(
+            bad_target.validate().unwrap_err(),
+            "后端地址 \"ftp://example.com\" 需为 http(s)://主机:端口"
+        );
+
+        let mut bad_header = auth_site();
+        bad_header.basic_auth = true;
+        bad_header.shared_users = true;
+        bad_header.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        bad_header.identity_headers = vec![IdentityHeader {
+            header: "Authorization".into(),
+            field: "user".into(),
+        }];
+        assert_eq!(
+            bad_header.validate().unwrap_err(),
+            "不能用 Authorization 传递身份信息"
+        );
+
+        let mut bad_field = auth_site();
+        bad_field.basic_auth = true;
+        bad_field.shared_users = true;
+        bad_field.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        bad_field.identity_headers = vec![IdentityHeader {
+            header: "X-Role".into(),
+            field: "role".into(),
+        }];
+        assert_eq!(
+            bad_field.validate().unwrap_err(),
+            "身份请求头 X-Role 的字段 \"role\" 无效"
+        );
+
+        let mut needs_shared = auth_site();
+        needs_shared.basic_auth = true;
+        needs_shared.users = vec!["alice:pw".into()];
+        needs_shared.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        needs_shared.identity_headers = vec![IdentityHeader {
+            header: "X-Email".into(),
+            field: "email".into(),
+        }];
+        assert_eq!(
+            needs_shared.validate().unwrap_err(),
+            "传递邮箱、显示名或分组需要启用共享用户或转发认证"
+        );
+
+        let mut conflict = auth_site();
+        conflict.basic_auth = true;
+        conflict.shared_users = true;
+        conflict.user_routes = vec![UserRoute {
+            users: vec!["alice".into()],
+            targets: vec!["http://127.0.0.1:8081".into()],
+        }];
+        conflict.identity_headers = vec![IdentityHeader {
+            header: "X-User".into(),
+            field: "user".into(),
+        }];
+        conflict.request_headers = vec!["X_User: fixed".into()];
+        assert_eq!(
+            conflict.validate().unwrap_err(),
+            "身份请求头 X-User 与站点的请求头设置冲突"
+        );
+
+        let mut cleared = auth_site();
+        cleared.basic_auth = true;
+        cleared.shared_users = true;
+        cleared.identity_headers = vec![IdentityHeader {
+            header: "X-User".into(),
+            field: "user".into(),
+        }];
+        cleared.validate().unwrap();
+        assert_eq!(cleared.identity_headers.len(), 1);
+        assert_eq!(cleared.identity_headers[0].header, "X-User");
+    }
+
+    #[test]
+    fn site_files_favicon_validation_matches_go() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let mut site = auth_site();
+        site.favicon = format!(" data:image/png;base64,{} ", base64_standard(png));
+        site.validate().unwrap();
+        assert_eq!(
+            site.favicon,
+            format!("data:image/png;base64,{}", base64_standard(png))
+        );
+
+        let ico = b"\x00\x00\x01\x00\x01\x00\x10\x10";
+        let mut site = auth_site();
+        site.favicon = format!("data:image/x-icon;base64,{}", base64_standard(ico));
+        site.validate().unwrap();
+
+        let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+        let mut site = auth_site();
+        site.favicon = format!("data:image/jpeg;base64,{}", base64_standard(jpeg));
+        site.validate().unwrap();
+
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let mut site = auth_site();
+        site.favicon = format!("data:image/gif;base64,{}", base64_standard(gif));
+        site.validate().unwrap();
+
+        let webp = b"RIFF\x1a\x00\x00\x00WEBPVP8 ";
+        let mut site = auth_site();
+        site.favicon = format!("data:image/webp;base64,{}", base64_standard(webp));
+        site.validate().unwrap();
+
+        let svg = b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        let mut site = auth_site();
+        site.favicon = format!("data:image/svg+xml;base64,{}", base64_standard(svg));
+        site.validate().unwrap();
+
+        let mut no_data = auth_site();
+        no_data.favicon = "https://example.com/favicon.ico".into();
+        assert_eq!(no_data.validate().unwrap_err(), "站点图标需为上传的图片");
+
+        let mut no_meta = auth_site();
+        no_meta.favicon = format!("data:{}", base64_standard(png));
+        assert_eq!(no_meta.validate().unwrap_err(), "站点图标格式无效");
+
+        let mut bad_b64 = auth_site();
+        bad_b64.favicon = "data:image/png;base64,@@@@".into();
+        assert_eq!(bad_b64.validate().unwrap_err(), "站点图标格式无效");
+
+        let mut empty_data = auth_site();
+        empty_data.favicon = "data:image/png;base64,".into();
+        assert_eq!(empty_data.validate().unwrap_err(), "站点图标格式无效");
+
+        let mut unknown_type = auth_site();
+        unknown_type.favicon = format!("data:image/png;base64,{}", base64_standard(b"hello world"));
+        assert_eq!(
+            unknown_type.validate().unwrap_err(),
+            "站点图标需为 PNG、ICO、JPEG、GIF、WebP 或 SVG 图片"
+        );
+
+        let mut too_large = auth_site();
+        too_large.favicon = format!(
+            "data:image/png;base64,{}",
+            base64_standard(&vec![b'x'; MAX_FAVICON_BYTES + 1])
+        );
+        assert_eq!(
+            too_large.validate().unwrap_err(),
+            "站点图标过大（上限 64 KB）"
+        );
+    }
+
+    #[test]
+    fn parse_upstream_error_messages_match_go() {
+        assert_eq!(
+            crate::runtime::parse_upstream("   ").unwrap_err(),
+            "后端地址为空"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("ftp://example.com").unwrap_err(),
+            "后端地址 \"ftp://example.com\" 需为 http(s)://主机:端口"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x:bad").unwrap_err(),
+            "后端地址 \"http://x:bad\" 需为 http(s)://主机:端口"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x:99999").unwrap_err(),
+            "后端地址 \"http://x:99999\" 需为 http(s)://主机:端口"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x weight=0").unwrap_err(),
+            "权重 \"weight=0\" 需为 1-100 的整数"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x weight=101").unwrap_err(),
+            "权重 \"weight=101\" 需为 1-100 的整数"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x weight=abc").unwrap_err(),
+            "权重 \"weight=abc\" 需为 1-100 的整数"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x foo=1").unwrap_err(),
+            "无法识别的后端参数 \"foo=1\"（支持 weight=N、backup）"
+        );
+        assert_eq!(
+            crate::runtime::parse_upstream("http://x # note").unwrap_err(),
+            "无法识别的后端参数 \"#\"（支持 weight=N、backup）"
+        );
+        let spec = crate::runtime::parse_upstream("HTTP://127.0.0.1:8080 weight=2 backup").unwrap();
+        assert_eq!(spec.weight, 2);
+        assert!(spec.backup);
+        let spec = crate::runtime::parse_upstream("https://[::1]:8443").unwrap();
+        assert_eq!(spec.url, "https://[::1]:8443");
     }
 }

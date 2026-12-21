@@ -873,6 +873,42 @@ impl ProxyHandler {
             response_timeout,
         }
     }
+
+    /// 站点自带的 robots.txt / favicon.ico 直接响应，对应 Go `siteHandler.serveSiteFile`。
+    ///
+    /// 位于选中站点之后、任何上游规划/认证之前：这些请求不带登录凭据，因此不要求认证。
+    /// Rust 数据面没有独立的 WAF/认证中间件，选中站点即为等价注入点。
+    fn serve_site_file(
+        &self,
+        snapshot: &ProxySnapshot,
+        request: &Request,
+        client: &ClientInfo,
+        host: &str,
+        site: &Site,
+        unmatched: bool,
+    ) -> Option<Response> {
+        let (robots, favicon) = crate::sitefiles::compile_site_files(site);
+        let path = request.path.split('?').next().unwrap_or("");
+        let response = crate::sitefiles::site_file_response(
+            robots.as_ref(),
+            favicon.as_ref(),
+            &request.method,
+            path,
+            request.header("if-none-match"),
+        )?;
+        self.record_visit(
+            snapshot,
+            request,
+            client,
+            host,
+            Some(site),
+            unmatched,
+            response.status,
+            response.body.len() as u64,
+            "",
+        );
+        Some(response)
+    }
 }
 
 impl HttpHandler for ProxyHandler {
@@ -908,6 +944,12 @@ impl HttpHandler for ProxyHandler {
             return response;
         };
         let unmatched = std::ptr::eq(site, &snapshot.listener.default);
+        // 站点自带的 robots.txt / favicon.ico 直接响应，排在访问控制/WAF 之后、认证之前。
+        if let Some(response) =
+            self.serve_site_file(&snapshot, request, &client, host, site, unmatched)
+        {
+            return response;
+        }
         let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
         let key = pool_key(
@@ -1149,6 +1191,13 @@ impl HttpHandler for ProxyHandler {
             return None;
         };
         let unmatched = std::ptr::eq(site, &snapshot.listener.default);
+        // 与 `handle` 一致：站点自带文件优先于上游流式转发。
+        if let Some(response) =
+            self.serve_site_file(&snapshot, request, &client, host, site, unmatched)
+        {
+            let encoded = gately_http::encode_response(&response, &request.method);
+            return Some(stream.write_all(&encoded));
+        }
         let user_route = match_user_route(site, &request.headers);
         let location = match_location(site, &request.path).cloned();
         let key = pool_key(
@@ -2025,6 +2074,111 @@ mod tests {
         assert_eq!(result["summary"]["requests"], 1);
         assert_eq!(result["items"][0]["ip"], "203.0.113.9");
         assert_eq!(result["items"][0]["lastReq"]["path"], "/record");
+    }
+
+    fn site_handler_state(test_site: Site) -> Arc<Mutex<crate::State>> {
+        let key = pool_key("l1", "s1", None, None);
+        let listener = Listener {
+            key: "l1".into(),
+            enable: true,
+            port: 80,
+            sites: vec![test_site.clone()],
+            ..Listener::default()
+        };
+        Arc::new(Mutex::new(crate::State {
+            cfg: crate::FileConfig {
+                settings: Settings {
+                    enable: true,
+                    ..Settings::default()
+                },
+                listeners: vec![listener],
+                ..crate::FileConfig::default()
+            },
+            pools: HashMap::from([(
+                key,
+                Arc::new(UpstreamPool::new(&test_site.targets, &test_site.lb_policy).unwrap()),
+            )]),
+            ..crate::State::default()
+        }))
+    }
+
+    fn site_request(method: &str, path: &str, if_none_match: Option<&str>) -> Request {
+        let mut request = Request::new(method, path);
+        let mut headers = vec![
+            ("host".into(), "app.test".into()),
+            (REMOTE_ADDR_HEADER.into(), "203.0.113.9:1234".into()),
+        ];
+        if let Some(tag) = if_none_match {
+            headers.push(("if-none-match".into(), tag.to_owned()));
+        }
+        request.headers = headers;
+        request
+    }
+
+    #[test]
+    fn serves_site_files_without_upstream() {
+        let mut test_site = site("http://10.0.0.1:80");
+        test_site.robots = "disallow".into();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let encoded = gately_core::crypto::base64url_encode(png)
+            .replace('-', "+")
+            .replace('_', "/");
+        test_site.favicon = format!("data:image/png;base64,{encoded}");
+        let state = site_handler_state(test_site);
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+
+        let robots = handler.handle(&site_request("GET", "/robots.txt", None));
+        assert_eq!(robots.status, 200);
+        assert_eq!(robots.body, b"User-agent: *\nDisallow: /\n");
+        assert!(robots
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("etag") && value.starts_with('"')));
+        assert!(robots.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control") && value == "public, max-age=3600"
+        }));
+
+        let favicon = handler.handle(&site_request("GET", "/favicon.ico", None));
+        assert_eq!(favicon.status, 200);
+        assert_eq!(favicon.body, png);
+        assert!(favicon.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type") && value == "image/png"
+        }));
+        assert!(favicon.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("cache-control") && value == "public, max-age=86400"
+        }));
+
+        let tag = robots
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let not_modified = handler.handle(&site_request("GET", "/robots.txt", Some(&tag)));
+        assert_eq!(not_modified.status, 304);
+        assert!(not_modified.body.is_empty());
+
+        let head = handler.handle(&site_request("HEAD", "/robots.txt", None));
+        assert_eq!(head.status, 200);
+        assert!(head.body.is_empty());
+        assert!(head
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length")));
+    }
+
+    #[test]
+    fn site_files_ignore_unconfigured_paths_and_methods() {
+        let mut test_site = site("http://10.0.0.1:80");
+        test_site.robots = "disallow".into();
+        let state = site_handler_state(test_site);
+        let handler = ProxyHandler::new(state, "l1");
+        // 未配置图标时 /favicon.ico 落到数据面，不产生站点文件响应。
+        let response = handler.handle(&site_request("GET", "/favicon.ico", None));
+        assert!(response
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("etag")));
     }
 
     #[test]

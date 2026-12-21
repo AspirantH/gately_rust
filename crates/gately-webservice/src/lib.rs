@@ -19,6 +19,7 @@ mod panel_preview;
 mod panel_sunpanel;
 mod proxy;
 mod runtime;
+mod sitefiles;
 mod visitors_store;
 
 pub use adminaddr::{
@@ -5253,6 +5254,7 @@ fn visitor_listener_names(state: &State) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gately_http::Handler;
     use gately_logbuf::LogBuffer;
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -9743,5 +9745,73 @@ mod tests {
         assert_eq!(invalid["series"].as_array().unwrap().len(), 60);
         let too_large = json_body(module.handle(&stats_query("minutes=1441")));
         assert_eq!(too_large["series"].as_array().unwrap().len(), 60);
+    }
+
+    #[test]
+    fn site_files_flow_from_config_to_data_plane() {
+        let module = setup();
+        let png = b"\x89PNG\r\n\x1a\n";
+        let mut encoded = gately_core::crypto::base64url_encode(png)
+            .replace('-', "+")
+            .replace('_', "/");
+        while !encoded.len().is_multiple_of(4) {
+            encoded.push('=');
+        }
+        let created = create_listener(
+            &module,
+            "web",
+            18080,
+            json!([{
+                "key": "s1",
+                "name": "s1",
+                "enable": true,
+                "domains": ["site.example.com"],
+                "targets": ["http://127.0.0.1:8080"],
+                "robots": "disallow",
+                "favicon": format!("data:image/png;base64,{encoded}"),
+            }]),
+        );
+        let key = created["key"].as_str().unwrap().to_owned();
+
+        // 配置保存后视图可见 robots 设置。
+        let view = listeners_view(&module);
+        let listener = find_listener(&view, &key);
+        assert_eq!(listener["sites"][0]["robots"], "disallow");
+
+        // 从模块状态构建数据面处理器：/robots.txt 与 /favicon.ico 不经后端直接响应。
+        let handler = data_plane::ProxyHandler::new(Arc::clone(&module.state), &key);
+        let robots = handler.handle(&Request {
+            headers: vec![
+                ("host".into(), "site.example.com".into()),
+                (
+                    gately_http::REMOTE_ADDR_HEADER.into(),
+                    "203.0.113.7:1111".into(),
+                ),
+            ],
+            ..Request::new("GET", "/robots.txt")
+        });
+        assert_eq!(robots.status, 200);
+        assert_eq!(robots.body, b"User-agent: *\nDisallow: /\n");
+        let expected = format!(
+            "\"{}\"",
+            &gately_core::crypto::sha256_hex(b"User-agent: *\nDisallow: /\n")[..16]
+        );
+        assert!(robots
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("etag") && value == &expected));
+
+        let favicon = handler.handle(&Request {
+            headers: vec![
+                ("host".into(), "site.example.com".into()),
+                (
+                    gately_http::REMOTE_ADDR_HEADER.into(),
+                    "203.0.113.7:1111".into(),
+                ),
+            ],
+            ..Request::new("GET", "/favicon.ico")
+        });
+        assert_eq!(favicon.status, 200);
+        assert_eq!(favicon.body, png);
     }
 }

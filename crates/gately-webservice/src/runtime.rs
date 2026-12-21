@@ -110,55 +110,85 @@ pub struct UpstreamSpec {
 }
 
 pub fn parse_upstream(target: &str) -> Result<UpstreamSpec, String> {
+    let fields: Vec<&str> = target.split_whitespace().collect();
+    let url = *fields.first().ok_or_else(|| "后端地址为空".to_owned())?;
+    let invalid = || format!("后端地址 {url:?} 需为 http(s)://主机:端口");
+
+    let (scheme, rest) = url.split_once("://").ok_or_else(invalid)?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(invalid());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return Err(invalid());
+    }
+    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
+        let end = inner.find(']').ok_or_else(invalid)?;
+        let host = &inner[..end];
+        let tail = &inner[end + 1..];
+        if host.is_empty() {
+            return Err(invalid());
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port) = tail.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(invalid());
+        };
+        (host, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(port) = port {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let value: u32 = port.parse().map_err(|_| invalid())?;
+        if !(1..=65535).contains(&value) {
+            return Err(invalid());
+        }
+    }
+
     let mut weight = 1i64;
     let mut backup = false;
-    let mut url = None;
-    for part in target.split_whitespace() {
-        if part.starts_with('#') {
-            break;
-        }
-        if let Some(value) = part.strip_prefix("weight=") {
-            weight = value.parse().map_err(|_| format!("无效的权重 {value:?}"))?;
-            if weight < 1 {
-                return Err("后端权重至少为 1".into());
-            }
-        } else if part == "backup" {
+    for field in fields.iter().skip(1) {
+        if *field == "backup" {
             backup = true;
-        } else if url.is_none() {
-            url = Some(part.to_owned());
+        } else if let Some(value) = field.strip_prefix("weight=") {
+            let parsed: i64 = value
+                .parse()
+                .map_err(|_| format!("权重 {field:?} 需为 1-100 的整数"))?;
+            if !(1..=100).contains(&parsed) {
+                return Err(format!("权重 {field:?} 需为 1-100 的整数"));
+            }
+            weight = parsed;
         } else {
-            return Err(format!("无法识别的后端参数 {part:?}"));
+            return Err(format!(
+                "无法识别的后端参数 {field:?}（支持 weight=N、backup）"
+            ));
         }
     }
-    let url = url.ok_or_else(|| "后端地址不能为空".to_owned())?;
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| "后端地址需要 http:// 或 https:// 前缀".to_owned())?;
-    if !matches!(scheme, "http" | "https") {
-        return Err(format!("不支持的后端协议 {scheme:?}"));
-    }
-    let host = rest.split('/').next().unwrap_or(rest);
-    let host = host.rsplit_once('@').map_or(host, |(_, value)| value);
-    if host.is_empty() {
-        return Err("后端地址缺少主机".into());
-    }
-    let display_url = {
-        let without_query = url.split('?').next().unwrap_or(&url);
-        if let Some((prefix, _)) = without_query.split_once("://") {
-            if let Some((_, host)) = without_query
-                .split_once("://")
-                .and_then(|(_, r)| r.split_once('@'))
-            {
-                format!("{prefix}://{host}")
-            } else {
-                without_query.to_owned()
-            }
+
+    let without_query = url.split('?').next().unwrap_or(url);
+    let display_url = if let Some((prefix, rest)) = without_query.split_once("://") {
+        if let Some((_, host)) = rest.split_once('@') {
+            format!("{prefix}://{host}")
         } else {
             without_query.to_owned()
         }
+    } else {
+        without_query.to_owned()
     };
     Ok(UpstreamSpec {
-        url: url.clone(),
+        url: url.to_owned(),
         display_url,
         weight,
         backup,
@@ -3731,7 +3761,7 @@ mod tests {
 
     #[test]
     fn parses_upstream_specs() {
-        let spec = parse_upstream("http://user:pass@127.0.0.1:8080 weight=3 backup #x").unwrap();
+        let spec = parse_upstream("http://user:pass@127.0.0.1:8080 weight=3 backup").unwrap();
         assert_eq!(spec.weight, 3);
         assert!(spec.backup);
         assert_eq!(spec.display_url, "http://127.0.0.1:8080");

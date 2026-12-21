@@ -81,6 +81,237 @@ pub fn is_websocket_upgrade(request: &Request) -> bool {
     })
 }
 
+/// Go `httpcompress.MinSize` 的等价阈值：已知 `Content-Length` 小于该值时响应不压缩。
+pub const HTTP_COMPRESS_MIN_SIZE: usize = 256;
+
+/// Go `httpcompress.compressibleTypes` 的等价前缀列表。
+pub const COMPRESSIBLE_CONTENT_TYPES: &[&str] = &[
+    "text/",
+    "application/json",
+    "application/javascript",
+    "application/xml",
+    "application/xhtml",
+    "application/rss",
+    "application/atom",
+    "application/wasm",
+    "image/svg+xml",
+    "application/x-javascript",
+];
+
+/// 可协商出的响应压缩编码；`None` 表示不压缩（等价于 Go 返回空串）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionEncoding {
+    Br,
+    Gzip,
+}
+
+impl CompressionEncoding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
+/// 一条已识别的 `Accept-Encoding` 项。`*` 保留原名，协商时按 Go 语义映射到 gzip。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AcceptedEncoding {
+    pub name: &'static str,
+    pub quality: f64,
+}
+
+fn parse_quality(params: &str) -> f64 {
+    let mut quality = 1.0;
+    for param in params.split(';') {
+        let Some((key, value)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("q") {
+            continue;
+        }
+        match value.trim().parse::<f64>() {
+            Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => quality = value,
+            // Go 遇到非法 q 时按缺省值处理；这里同样回退到 1.0。
+            _ => quality = 1.0,
+        }
+    }
+    quality
+}
+
+/// 解析 `Accept-Encoding`，返回可识别的 `br` / `gzip` / `identity` / `*`，未知编码忽略。
+pub fn parse_accept_encoding(header: &str) -> Vec<AcceptedEncoding> {
+    let mut accepted = Vec::new();
+    for part in header.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (raw_name, params) = match part.split_once(';') {
+            Some((name, params)) => (name, params),
+            None => (part, ""),
+        };
+        let name = raw_name.trim();
+        let name = if name.eq_ignore_ascii_case("br") {
+            "br"
+        } else if name.eq_ignore_ascii_case("gzip") {
+            "gzip"
+        } else if name.eq_ignore_ascii_case("identity") {
+            "identity"
+        } else if name == "*" {
+            "*"
+        } else {
+            continue;
+        };
+        accepted.push(AcceptedEncoding {
+            name,
+            quality: parse_quality(params),
+        });
+    }
+    accepted
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompressionCandidate {
+    encoding: CompressionEncoding,
+    quality: f64,
+    explicit: bool,
+}
+
+/// 按 q 值从高到低协商 br/gzip；q=0 拒绝，非法 q 回退到 1.0，q 相同时优先 br（与 Go 一致）。
+/// `*` 按 Go 语义映射到 gzip，但显式 `gzip;q=0` 不会被通配符重新放行。
+pub fn negotiate_compression(accept_encoding: &str) -> Option<CompressionEncoding> {
+    let mut br = None;
+    let mut gzip = None;
+    let mut wildcard = None;
+    let mut gzip_denied = false;
+
+    for item in parse_accept_encoding(accept_encoding) {
+        match item.name {
+            "br" => br = (item.quality > 0.0).then_some(item.quality),
+            "gzip" => {
+                gzip_denied = item.quality == 0.0;
+                gzip = (item.quality > 0.0).then_some(item.quality);
+            }
+            "*" => wildcard = Some(item.quality),
+            _ => {}
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(quality) = br {
+        candidates.push(CompressionCandidate {
+            encoding: CompressionEncoding::Br,
+            quality,
+            explicit: true,
+        });
+    }
+    if let Some(quality) = gzip {
+        candidates.push(CompressionCandidate {
+            encoding: CompressionEncoding::Gzip,
+            quality,
+            explicit: true,
+        });
+    } else if !gzip_denied {
+        if let Some(quality) = wildcard.filter(|quality| *quality > 0.0) {
+            candidates.push(CompressionCandidate {
+                encoding: CompressionEncoding::Gzip,
+                quality,
+                explicit: false,
+            });
+        }
+    }
+
+    candidates.sort_by(|left, right| {
+        right
+            .quality
+            .partial_cmp(&left.quality)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| match (left.encoding, right.encoding) {
+                (CompressionEncoding::Br, CompressionEncoding::Gzip) => std::cmp::Ordering::Less,
+                (CompressionEncoding::Gzip, CompressionEncoding::Br) => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| right.explicit.cmp(&left.explicit))
+    });
+    candidates.first().map(|candidate| candidate.encoding)
+}
+
+/// 字符串版协商入口，返回值与 Go `httpcompress.Negotiate` 一致：`"br"` / `"gzip"` / `""`。
+pub fn negotiate_compression_str(accept_encoding: &str) -> &'static str {
+    negotiate_compression(accept_encoding).map_or("", CompressionEncoding::as_str)
+}
+
+/// 请求级协商入口；`Upgrade: websocket` 直接放行，不压缩。
+pub fn negotiate_request_compression(request: &Request) -> Option<CompressionEncoding> {
+    if request
+        .header("upgrade")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
+    {
+        return None;
+    }
+    negotiate_compression(request.header("accept-encoding").unwrap_or(""))
+}
+
+/// 请求级字符串协商入口，供 webservice/app 直接写入响应头。
+pub fn negotiate_request_compression_str(request: &Request) -> &'static str {
+    negotiate_request_compression(request).map_or("", CompressionEncoding::as_str)
+}
+
+/// 判断响应内容类型是否可压缩，等价 Go `httpcompress.Compressible`。
+pub fn is_compressible_content_type(content_type: &str) -> bool {
+    let content_type = content_type.trim().to_ascii_lowercase();
+    if content_type.starts_with("text/event-stream") {
+        return false;
+    }
+    COMPRESSIBLE_CONTENT_TYPES
+        .iter()
+        .any(|prefix| content_type.starts_with(prefix))
+}
+
+/// 压缩决策的只读输入；`content_type` 可传响应头或按前若干字节嗅探出的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionInput<'a> {
+    pub status: u16,
+    pub method: &'a str,
+    pub content_type: &'a str,
+    pub content_length: Option<usize>,
+    pub has_content_encoding: bool,
+    pub has_content_range: bool,
+}
+
+/// 压缩决策结果；`make_etag_weak` 表示需要把强 ETag 改为弱 ETag。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressionDecision {
+    pub compress: bool,
+    pub vary_accept_encoding: bool,
+    pub strip_content_length: bool,
+    pub make_etag_weak: bool,
+}
+
+/// 纯函数化 Go `compressWriter.decide` 的放行、256 字节阈值与 Vary 决策。
+pub fn decide_compression(input: CompressionInput<'_>) -> CompressionDecision {
+    let large_enough = match input.content_length {
+        Some(length) => length >= HTTP_COMPRESS_MIN_SIZE,
+        None => true,
+    };
+    let compress = !input.has_content_encoding
+        && !input.has_content_range
+        && !input.method.eq_ignore_ascii_case("HEAD")
+        && input.status >= 200
+        && input.status != 204
+        && input.status != 304
+        && input.status != 101
+        && is_compressible_content_type(input.content_type)
+        && large_enough;
+    CompressionDecision {
+        compress,
+        vary_accept_encoding: compress,
+        strip_content_length: compress,
+        make_etag_weak: compress,
+    }
+}
+
 /// 构造一条 WebSocket 文本响应；传输层随后完成握手与帧编码。
 pub fn websocket_response(body: impl Into<Vec<u8>>) -> Response {
     Response {
@@ -1051,6 +1282,134 @@ mod tests {
         assert!(text.ends_with("ok"));
         let head = encode_response(&Response::text(200, "ok"), "HEAD");
         assert!(!String::from_utf8(head).unwrap().ends_with("ok"));
+    }
+
+    #[test]
+    fn negotiates_accept_encoding_quality_and_preference() {
+        assert_eq!(negotiate_compression_str("gzip"), "gzip");
+        assert_eq!(negotiate_compression_str("br"), "br");
+        assert_eq!(negotiate_compression_str("BR, GZip"), "br");
+        assert_eq!(negotiate_compression_str("gzip;q=1, br;q=0.1"), "gzip");
+        assert_eq!(negotiate_compression_str("gzip;q=0.4, br;q=0.8"), "br");
+        assert_eq!(negotiate_compression_str("gzip;q=0.5, br;q=0.5"), "br");
+        assert_eq!(negotiate_compression_str("gzip, br;q=0.5"), "gzip");
+    }
+
+    #[test]
+    fn rejects_zero_quality_and_unknown_encodings() {
+        assert_eq!(negotiate_compression("gzip;q=0"), None);
+        assert_eq!(negotiate_compression("BR;Q=0, gzip;q=0"), None);
+        assert_eq!(negotiate_compression_str("br;q=0, gzip;q=0.5"), "gzip");
+        assert_eq!(negotiate_compression_str("deflate, identity"), "");
+        assert_eq!(negotiate_compression_str("identity"), "");
+        assert_eq!(negotiate_compression_str("deflate, br;q=0, gzip"), "gzip");
+    }
+
+    #[test]
+    fn wildcard_and_invalid_quality_fall_back() {
+        assert_eq!(negotiate_compression_str("*"), "gzip");
+        assert_eq!(negotiate_compression_str("*;q=0"), "");
+        assert_eq!(negotiate_compression_str("br;q=0, *"), "gzip");
+        assert_eq!(negotiate_compression_str("gzip;q=0, *"), "");
+        assert_eq!(negotiate_compression_str("gzip;q=oops"), "gzip");
+        assert_eq!(negotiate_compression_str("gzip;q=2, br;q=0.5"), "gzip");
+        assert_eq!(
+            parse_accept_encoding("gzip; q=0.5, br, deflate"),
+            vec![
+                AcceptedEncoding {
+                    name: "gzip",
+                    quality: 0.5,
+                },
+                AcceptedEncoding {
+                    name: "br",
+                    quality: 1.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn websocket_upgrade_request_skips_compression() {
+        let mut request = Request::new("GET", "/api/system/confirm/connect");
+        request
+            .headers
+            .push(("accept-encoding".into(), "gzip".into()));
+        assert_eq!(negotiate_request_compression_str(&request), "gzip");
+        request.headers.push(("upgrade".into(), "WebSocket".into()));
+        assert_eq!(negotiate_request_compression(&request), None);
+        assert_eq!(negotiate_request_compression_str(&request), "");
+    }
+
+    #[test]
+    fn compression_decision_respects_threshold_and_vary() {
+        let base = CompressionInput {
+            status: 200,
+            method: "GET",
+            content_type: "application/json; charset=utf-8",
+            content_length: Some(HTTP_COMPRESS_MIN_SIZE),
+            has_content_encoding: false,
+            has_content_range: false,
+        };
+        assert_eq!(
+            decide_compression(base),
+            CompressionDecision {
+                compress: true,
+                vary_accept_encoding: true,
+                strip_content_length: true,
+                make_etag_weak: true,
+            }
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                content_length: Some(HTTP_COMPRESS_MIN_SIZE - 1),
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            decide_compression(CompressionInput {
+                content_length: None,
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                content_type: "text/event-stream",
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                status: 204,
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                method: "HEAD",
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                has_content_encoding: true,
+                ..base
+            })
+            .compress
+        );
+        assert!(
+            !decide_compression(CompressionInput {
+                has_content_range: true,
+                ..base
+            })
+            .compress
+        );
+        assert!(is_compressible_content_type("TEXT/HTML"));
+        assert!(!is_compressible_content_type("image/png"));
     }
 
     #[test]
