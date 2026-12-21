@@ -320,6 +320,36 @@ pub struct ForwardAuth {
     pub login_from_location: bool,
 }
 
+impl ForwardAuth {
+    /// Go `ForwardAuth.validate`。
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.url = self.url.trim().to_owned();
+        self.login_url = self.login_url.trim().to_owned();
+        self.copy_headers = clean_list(&self.copy_headers);
+        if self.url.is_empty() {
+            return Ok(());
+        }
+        if !has_http_scheme_and_host(&self.url) {
+            return Err("转发认证地址需为完整的 http(s) 地址".into());
+        }
+        if !self.login_url.is_empty() {
+            let probe = self
+                .login_url
+                .replace("{url}", "x")
+                .replace("{method}", "GET");
+            if !has_http_scheme_and_host(&probe) {
+                return Err("登录跳转地址需为完整的 http(s) 地址".into());
+            }
+        }
+        for header in &self.copy_headers {
+            if header.contains([' ', ':']) {
+                return Err(format!("头名称 {header:?} 无效"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct KnockGrant {
@@ -608,6 +638,75 @@ fn has_redirect_scheme_and_host(value: &str) -> bool {
     !host.is_empty() && !host.contains(['{', '}', ' ', '\\'])
 }
 
+fn has_http_scheme_and_host(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let Some(host) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    !host.is_empty() && !host.contains(['{', '}', ' ', '\\'])
+}
+
+fn clean_list(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Go `thirdauth.ValidateEntries`：支持行尾 ` #备注`，要求提供方与标识均非空。
+fn validate_oauth_entries(entries: &[String]) -> Result<(), String> {
+    for entry in entries {
+        let trimmed = entry
+            .split_once(" #")
+            .map_or(entry.as_str(), |(value, _)| value)
+            .trim();
+        let valid = trimmed.split_once(':').is_some_and(|(provider, identity)| {
+            !provider.trim().is_empty() && !identity.trim().is_empty()
+        });
+        if !valid {
+            return Err(format!("第三方身份格式应为 提供方:标识，实际 {entry:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Go `hashSiteUsers`：明文转 bcrypt，已有合法哈希保持不变。
+fn hash_site_users(users: &mut [String]) -> Result<(), String> {
+    for entry in &*users {
+        let Some((name, _)) = entry.split_once(':') else {
+            return Err(format!("用户格式应为 用户名:密码，实际 {entry:?}"));
+        };
+        if name.is_empty() {
+            return Err(format!("用户格式应为 用户名:密码，实际 {entry:?}"));
+        }
+    }
+    for entry in users.iter_mut() {
+        let (name, password) = entry.split_once(':').expect("用户格式已校验");
+        let stored = if password.is_empty() || password == SECRET_MASK {
+            return Err(format!("请为站点用户 {name} 设置密码"));
+        } else if password.starts_with("$2") {
+            if !gately_auth::is_valid_bcrypt_hash(password) {
+                return Err(format!("站点用户 {name} 的密码哈希无效"));
+            }
+            password.to_owned()
+        } else if password.len() > 72 {
+            return Err(format!("站点用户 {name} 的密码不能超过 72 字节"));
+        } else {
+            // Go bcrypt.DefaultCost，与共享用户保持一致。
+            gately_auth::hash_bcrypt_with_cost(password, 10)?
+        };
+        *entry = format!("{name}:{stored}");
+    }
+    Ok(())
+}
+
 impl Site {
     /// Go `Site.fillDefaults`。
     pub fn fill_defaults(&mut self) {
@@ -680,9 +779,28 @@ impl Site {
                     return Err("请选择导航面板".into());
                 }
             }
-            TYPE_STATIC | TYPE_CLOSE => {}
+            TYPE_STATIC => {}
+            TYPE_CLOSE => return Ok(()),
             other => return Err(format!("不支持的站点类型 {other:?}")),
         }
+        self.users = clean_list(&self.users);
+        self.oauth_users = clean_list(&self.oauth_users);
+        if self.basic_auth && self.users.is_empty() && !self.shared_users {
+            return Err("启用基本认证时至少添加一个用户".into());
+        }
+        if self.web_auth
+            && self.users.is_empty()
+            && self.oauth_users.is_empty()
+            && !self.shared_users
+        {
+            return Err("启用网页认证时至少添加一个用户或第三方登录身份".into());
+        }
+        validate_oauth_entries(&self.oauth_users)?;
+        self.forward_auth.validate()?;
+        if !self.forward_auth.url.is_empty() && (self.basic_auth || self.web_auth) {
+            return Err("转发认证不能与基本认证、网页认证同时启用".into());
+        }
+        hash_site_users(&mut self.users)?;
         if !matches!(
             self.lb_policy.as_str(),
             "" | LB_RANDOM | LB_IP_HASH | LB_LEAST_CONN
@@ -1764,6 +1882,124 @@ mod tests {
             expand_redirect_vars("https://{2}").unwrap_err(),
             "站点域名只支持一个通配符，不能使用 {2}"
         );
+    }
+
+    fn auth_site() -> Site {
+        Site {
+            type_: TYPE_PROXY.into(),
+            targets: vec!["http://127.0.0.1:8080".into()],
+            ..Site::default()
+        }
+    }
+
+    #[test]
+    fn site_auth_requires_users_and_validates_oauth_entries() {
+        let mut site = auth_site();
+        site.basic_auth = true;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "启用基本认证时至少添加一个用户"
+        );
+        site.shared_users = true;
+        assert!(site.validate().is_ok());
+
+        let mut site = auth_site();
+        site.web_auth = true;
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "启用网页认证时至少添加一个用户或第三方登录身份"
+        );
+        site.oauth_users = vec!["github:alice".into()];
+        assert!(site.validate().is_ok());
+        site.oauth_users = vec!["github".into()];
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "第三方身份格式应为 提供方:标识，实际 \"github\""
+        );
+        site.oauth_users = vec![" qq:UID_X  # 备注 ".into()];
+        assert!(site.validate().is_ok());
+    }
+
+    #[test]
+    fn site_forward_auth_validation_and_conflicts() {
+        let mut site = auth_site();
+        site.forward_auth.url = "ftp://example.com".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "转发认证地址需为完整的 http(s) 地址"
+        );
+
+        let mut site = auth_site();
+        site.forward_auth.url = "http://auth.example.com".into();
+        site.forward_auth.login_url = "relative".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "登录跳转地址需为完整的 http(s) 地址"
+        );
+
+        let mut site = auth_site();
+        site.forward_auth.url = "http://auth.example.com".into();
+        site.forward_auth.copy_headers = vec!["Bad Header".into()];
+        assert_eq!(site.validate().unwrap_err(), "头名称 \"Bad Header\" 无效");
+
+        let mut site = auth_site();
+        site.forward_auth.url = "http://auth.example.com".into();
+        site.basic_auth = true;
+        site.users = vec!["bob:pw".into()];
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "转发认证不能与基本认证、网页认证同时启用"
+        );
+    }
+
+    #[test]
+    fn site_users_are_hashed_and_validated() {
+        let mut site = auth_site();
+        site.basic_auth = true;
+        site.users = vec!["bob:plaintext".into()];
+        site.validate().unwrap();
+        let password = site.users[0].split_once(':').unwrap().1;
+        assert_ne!(password, "plaintext");
+        assert!(gately_auth::is_valid_bcrypt_hash(password));
+        let hashed = site.users.clone();
+        site.validate().unwrap();
+        assert_eq!(site.users, hashed);
+
+        let mut site = auth_site();
+        site.users = vec!["bob:".into()];
+        assert_eq!(site.validate().unwrap_err(), "请为站点用户 bob 设置密码");
+
+        let mut site = auth_site();
+        let long = format!("bob:{}", "x".repeat(73));
+        site.users = vec![long];
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "站点用户 bob 的密码不能超过 72 字节"
+        );
+
+        let mut site = auth_site();
+        site.users = vec!["bob:$2invalid".into()];
+        assert_eq!(site.validate().unwrap_err(), "站点用户 bob 的密码哈希无效");
+
+        for entry in ["bob", ":pw"] {
+            let mut site = auth_site();
+            site.users = vec![entry.into()];
+            assert_eq!(
+                site.validate().unwrap_err(),
+                format!("用户格式应为 用户名:密码，实际 {entry:?}")
+            );
+        }
+
+        let mut close = Site {
+            type_: TYPE_CLOSE.into(),
+            basic_auth: true,
+            forward_auth: ForwardAuth {
+                url: "ftp://example.com".into(),
+                ..ForwardAuth::default()
+            },
+            ..Site::default()
+        };
+        assert!(close.validate().is_ok());
     }
 
     #[test]

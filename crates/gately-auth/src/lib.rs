@@ -1043,6 +1043,17 @@ fn io_auth(error: std::io::Error) -> AuthError {
     AuthError::Config(error.to_string())
 }
 
+/// 纯 bcrypt 哈希入口，供其他模块按指定成本保存口令，不附带账号密码强度策略。
+pub fn hash_bcrypt_with_cost(password: &str, cost: u32) -> Result<String, String> {
+    bcrypt::hash(password, cost).map_err(|error| error.to_string())
+}
+
+/// 判断字符串是否是结构合法的 bcrypt 哈希，不检查口令内容。
+pub fn is_valid_bcrypt_hash(hash: &str) -> bool {
+    use std::str::FromStr;
+    bcrypt::HashParts::from_str(hash).is_ok()
+}
+
 /// 生成命令行密码重置请求；空密码表示恢复默认密码。
 pub fn new_password_reset(password: &str) -> Result<ResetRequest, AuthError> {
     new_password_reset_with_cost(password, DEFAULT_BCRYPT_COST)
