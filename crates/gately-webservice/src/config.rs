@@ -27,6 +27,7 @@ const MAX_KNOCK_MINUTES: i64 = 7 * 24 * 60;
 const DEFAULT_KNOCK_V6_PREFIX: i64 = 64;
 const MIN_KNOCK_V6_PREFIX: i64 = 48;
 const MAX_PROBE_HOST: usize = 253;
+const MAX_CLIENT_IDLE_SECONDS: i64 = 3600;
 
 pub fn mask(value: &str) -> String {
     if value.is_empty() {
@@ -234,6 +235,23 @@ pub struct BackendTimeouts {
 pub struct ClientTimeouts {
     pub read_idle: i64,
     pub write_idle: i64,
+}
+
+impl ClientTimeouts {
+    /// Go `ClientTimeouts.validate`：0 表示沿用默认值，不改写。
+    pub fn validate(&self) -> Result<(), String> {
+        if !(0..=MAX_CLIENT_IDLE_SECONDS).contains(&self.read_idle) {
+            return Err(format!(
+                "读取请求体超时需在 1 到 {MAX_CLIENT_IDLE_SECONDS} 秒之间（0 为默认 60 秒）"
+            ));
+        }
+        if !(0..=MAX_CLIENT_IDLE_SECONDS).contains(&self.write_idle) {
+            return Err(format!(
+                "写出响应超时需在 1 到 {MAX_CLIENT_IDLE_SECONDS} 秒之间（0 为默认 60 秒）"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -940,6 +958,7 @@ impl Site {
         for location in &self.locations {
             validate_header_lines(&location.request_headers)?;
         }
+        self.client_timeouts.validate()?;
         if !matches!(self.country_mode.as_str(), "" | "allow" | "deny") {
             return Err(format!("未知的国家过滤模式 {:?}", self.country_mode));
         }
@@ -2095,6 +2114,46 @@ mod tests {
         };
         listener.validate().unwrap();
         assert!(listener.default.group.is_empty());
+    }
+
+    #[test]
+    fn client_timeouts_validate_go_bounds_without_rewrite() {
+        for value in [
+            ClientTimeouts {
+                read_idle: 0,
+                write_idle: 0,
+            },
+            ClientTimeouts {
+                read_idle: 1,
+                write_idle: 3600,
+            },
+            ClientTimeouts {
+                read_idle: 3600,
+                write_idle: 1,
+            },
+        ] {
+            let mut site = auth_site();
+            site.client_timeouts = value.clone();
+            site.validate().unwrap();
+            assert_eq!(site.client_timeouts, value);
+        }
+
+        for read_idle in [-1, 3601] {
+            let mut site = auth_site();
+            site.client_timeouts.read_idle = read_idle;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "读取请求体超时需在 1 到 3600 秒之间（0 为默认 60 秒）"
+            );
+        }
+        for write_idle in [-1, 3601] {
+            let mut site = auth_site();
+            site.client_timeouts.write_idle = write_idle;
+            assert_eq!(
+                site.validate().unwrap_err(),
+                "写出响应超时需在 1 到 3600 秒之间（0 为默认 60 秒）"
+            );
+        }
     }
 
     #[test]
