@@ -20,6 +20,12 @@ pub use client::Client;
 mod runtime;
 pub use runtime::{run_self_upgrade_cli, Module};
 
+mod watcher;
+pub use watcher::{
+    container_event_notice, events_path, parse_event_line, DockerEvent, EventWatcher,
+    EVENTS_POLL_INTERVAL, EVENTS_RECONNECT_DELAY,
+};
+
 pub const ID: &str = "docker";
 pub const TITLE: &str = "Docker";
 pub const ROLE_ADMIN: &str = "admin";

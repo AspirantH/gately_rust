@@ -16,11 +16,20 @@ use crate::runtime::{
 };
 use crate::visitors_store::Hit;
 use crate::AdminListenGuard;
-use gately_http::{self, Handler as HttpHandler, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER};
+use crate::{site_cookie_name, verify_basic_password, verify_site_session};
+use gately_core::crypto::{base64url_decode, base64url_encode, constant_time_eq, hmac_sha256};
+use gately_http::{
+    self, Handler as HttpHandler, RawStream, StreamHandle, LOCAL_ADDR_HEADER, REMOTE_ADDR_HEADER,
+};
 use gately_module::{Request, Response, Runtime};
+use native_tls::{Identity, Protocol, TlsAcceptor};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,6 +38,210 @@ use std::time::{Duration, Instant};
 pub const MAX_PROXY_ATTEMPTS: usize = 3;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 分享链接令牌的查询参数，与 Go `shareParam` 一致。
+pub(crate) const SHARE_PARAM: &str = "_gs";
+const SHARE_MAX_SESSION_SECS: i64 = 24 * 3600;
+
+/// 对应 Go `shareSession` 的签名载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ShareSessionBlob {
+    link: String,
+    host: String,
+    scope: String,
+    exp: i64,
+}
+
+/// 分享链接的处理结果：`Handled` 已写出兑换响应，`Allowed` 表示分享会话有效可直达后端，
+/// `Denied` 表示凭据无效，应继续正常认证流程。
+#[derive(Debug)]
+pub(crate) enum ShareOutcome {
+    NotApplicable,
+    Handled(Response),
+    Allowed,
+    Denied,
+}
+
+/// 对应 Go `cleanReqPath`：消除 `.` / `..` / 重复斜杠，避免用 `/public/../admin` 绕过前缀规则。
+fn clean_req_path(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or("");
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// 按路径段边界判断前缀，与 Go `prefixMatch` 一致。
+fn share_prefix_match(prefix: &str, path: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+fn share_covers(link: &crate::config::ShareLink, path: &str) -> bool {
+    link.path_prefix.is_empty() || share_prefix_match(&link.path_prefix, &clean_req_path(path))
+}
+
+fn share_expired(link: &crate::config::ShareLink, now: i64) -> bool {
+    if link.expires_at.trim().is_empty() {
+        return false;
+    }
+    crate::runtime::parse_rfc3339_secs(&link.expires_at).is_none_or(|expires| now > expires)
+}
+
+fn query_get(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .find_map(|part| match part.split_once('=') {
+            Some((name, value)) if name == key => Some(value.to_owned()),
+            None if part == key => Some(String::new()),
+            _ => None,
+        })
+}
+
+fn query_without(query: &str, key: &str) -> String {
+    query
+        .split('&')
+        .filter(|part| match part.split_once('=') {
+            Some((name, _)) => name != key,
+            None => *part != key,
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn cookie_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+        .and_then(|(_, value)| {
+            value.split(';').find_map(|part| {
+                let (key, cookie) = part.trim().split_once('=')?;
+                (key == name).then_some(cookie)
+            })
+        })
+}
+
+fn share_cookie_name(listener_key: &str, site_key: &str) -> String {
+    let sanitize = |value: &str| -> String {
+        value
+            .chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+            .collect()
+    };
+    format!(
+        "gately_share_{}_{}_sh",
+        sanitize(listener_key),
+        sanitize(site_key)
+    )
+}
+
+fn share_scope(listener_key: &str, site_key: &str) -> String {
+    format!("{listener_key}/{site_key}")
+}
+
+fn host_only(host: &str) -> String {
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        inner.split_once(']').map_or(inner, |(value, _)| value)
+    } else {
+        host.split_once(':').map_or(host, |(value, _)| value)
+    };
+    host.trim().to_ascii_lowercase()
+}
+
+/// 站点或 location 开启 h2c 时向上游声明明文 HTTP/2 升级；关闭时保持原有 HTTP/1.1 行为。
+pub(crate) fn h2c_enabled(site: &Site, location: Option<&Location>) -> bool {
+    site.upstream_h2c || location.is_some_and(|item| item.upstream_h2c)
+}
+
+/// 在规划好的请求头中注入 h2c 升级声明，供 `connect_upstream` 原样发往后端。
+pub(crate) fn apply_h2c_headers(headers: &mut Vec<(String, String)>) {
+    set_header(headers, "connection", "Upgrade, HTTP2-Settings".to_owned());
+    set_header(headers, "upgrade", "h2c".to_owned());
+    set_header(headers, "HTTP2-Settings", String::new());
+}
+
+/// 判断请求是否为协议升级（WebSocket 或 h2c），用于保留逐跳头并切换到原始转发。
+fn is_upgrade_request(request: &Request) -> bool {
+    let upgrade = request
+        .header("upgrade")
+        .is_some_and(|value| !value.trim().is_empty());
+    let connection_upgrade = request.header("connection").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    upgrade && connection_upgrade
+}
+
+fn upgrade_requested(headers: &[(String, String)]) -> bool {
+    let upgrade = headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty());
+    let connection_upgrade = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    upgrade && connection_upgrade
+}
+
+fn is_h2c_upgrade(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("upgrade") && value.trim().eq_ignore_ascii_case("h2c")
+    })
+}
+
+fn decode_basic(value: &str) -> Option<(String, String)> {
+    let encoded = value.trim().strip_prefix("Basic ")?.trim();
+    let translated = encoded.replace('+', "-").replace('/', "_");
+    let decoded = base64url_decode(translated.trim_end_matches('='))?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (name, password) = text.split_once(':')?;
+    Some((name.to_owned(), password.to_owned()))
+}
+
+/// 用站点认证密钥 HMAC 签名分享会话；与 Go `signBlob` 的防篡改语义一致。
+fn sign_share_blob(secret: &str, session: &ShareSessionBlob) -> String {
+    let payload = base64url_encode(&serde_json::to_vec(session).unwrap_or_default());
+    let mac = hmac_sha256(secret.as_bytes(), payload.as_bytes());
+    format!("{payload}.{}", base64url_encode(&mac))
+}
+
+fn verify_share_blob(secret: &str, value: &str) -> Option<ShareSessionBlob> {
+    let (payload, signature) = value.split_once('.')?;
+    let got = base64url_decode(signature)?;
+    let expected = hmac_sha256(secret.as_bytes(), payload.as_bytes());
+    if !constant_time_eq(&got, &expected) {
+        return None;
+    }
+    let bytes = base64url_decode(payload)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 对应 Go `findShareByToken`：遍历全部链接并使用常量时间比较，避免通过耗时推断令牌。
+fn find_share_by_token<'a>(
+    site: &'a crate::Site,
+    token: &str,
+) -> Option<&'a crate::config::ShareLink> {
+    let mut found = None;
+    for link in &site.share_links {
+        if constant_time_eq(link.token.as_bytes(), token.as_bytes()) {
+            found = Some(link);
+        }
+    }
+    found
+}
 
 /// 数据面错误分类；只有拨号失败会换后端，读/写超时单独映射到 504。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,14 +340,16 @@ fn connect_upstream(
     } else {
         format!("{}?{}", plan.path, plan.query)
     };
+    let upgrade = upgrade_requested(&plan.headers);
     let mut request = format!("{method} {target} HTTP/1.1\r\n").into_bytes();
     request.extend_from_slice(format!("Host: {}\r\n", plan.host).as_bytes());
     for (name, value) in &plan.headers {
         // 同名头保留规划器写入的那一份，避免 Host/长度/连接策略出现歧义。
-        if name.eq_ignore_ascii_case("host")
-            || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("connection")
-        {
+        if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        // 非升级请求的连接策略由这里统一决定；升级时保留 Upgrade/Sec-WebSocket-* 等逐跳头。
+        if !upgrade && name.eq_ignore_ascii_case("connection") {
             continue;
         }
         // 拒绝头名/值中的 CR/LF，避免把访客数据拼成额外请求行或请求头。
@@ -144,7 +359,16 @@ fn connect_upstream(
         request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     request.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    request.extend_from_slice(b"Connection: close\r\n\r\n");
+    if upgrade {
+        if is_h2c_upgrade(&plan.headers) {
+            request.extend_from_slice(b"Connection: Upgrade, HTTP2-Settings\r\n");
+        } else {
+            request.extend_from_slice(b"Connection: Upgrade\r\n");
+        }
+    } else {
+        request.extend_from_slice(b"Connection: close\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
     request.extend_from_slice(body);
     stream.write_all(&request).map_err(|error| {
         if is_timeout(&error) {
@@ -210,7 +434,17 @@ fn forward_with_sink(
     if let Some(sink) = &sink {
         sink.up(body.len());
     }
-    let (mut raw, _) = read_response_head(&mut stream)?;
+    let (mut raw, head_end) = read_response_head(&mut stream)?;
+    // 101 之后连接切换为原始字节流，不能再等到 EOF；把头交给调用方后立刻返回。
+    if let Ok(head) = gately_http::parse_response_head(&raw[..head_end + 4]) {
+        if head.status == 101 {
+            return Ok(UpstreamResponse {
+                status: head.status,
+                headers: head.headers,
+                body: Vec::new(),
+            });
+        }
+    }
     let mut chunk = [0u8; 8192];
     loop {
         if handle.as_ref().is_some_and(ConnectionHandle::is_killed) {
@@ -400,6 +634,12 @@ impl ProxyAttempt<'_> {
                         https: self.https,
                         hop: self.hop,
                     })
+                    .map(|mut plan| {
+                        if h2c_enabled(self.site, self.location) {
+                            apply_h2c_headers(&mut plan.headers);
+                        }
+                        plan
+                    })
                     .map_err(|_| ProxyError::Protocol)
                 });
             if plan.is_err() {
@@ -480,6 +720,12 @@ impl ProxyAttempt<'_> {
                         https: self.https,
                         hop: self.hop,
                     })
+                    .map(|mut plan| {
+                        if h2c_enabled(self.site, self.location) {
+                            apply_h2c_headers(&mut plan.headers);
+                        }
+                        plan
+                    })
                     .map_err(|_| ProxyError::Protocol)
                 });
             if plan.is_err() {
@@ -534,8 +780,19 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: String) {
     headers.push((name.to_owned(), value));
 }
 
-/// 转发前去掉 hop-by-hop 与正文边界头，避免把上游的连接策略泄漏给访客。
-fn filtered_response_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+/// 转发前去掉 hop-by-hop 与正文边界头；101 升级响应必须保留 Upgrade/Connection/
+/// Sec-WebSocket-Accept/Sec-WebSocket-Protocol 等头，否则浏览器握手会失败。
+fn filtered_response_headers(headers: &[(String, String)], status: u16) -> Vec<(String, String)> {
+    if status == 101 {
+        let mut out = headers.to_vec();
+        if !out
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        {
+            out.push(("connection".to_owned(), "Upgrade".to_owned()));
+        }
+        return out;
+    }
     headers
         .iter()
         .filter(|(name, _)| {
@@ -568,27 +825,27 @@ fn is_event_stream(headers: &[(String, String)]) -> bool {
 
 /// 只统计正文写出：响应头由调用方直接写流，不进入站点下行速率。
 struct CountingWriter<'a> {
-    stream: TcpStream,
+    stream: StreamHandle,
     bytes: u64,
     site: SiteSink<'a>,
 }
 
 impl<'a> CountingWriter<'a> {
-    fn new(stream: &TcpStream, site: SiteSink<'a>) -> io::Result<Self> {
-        Ok(Self {
-            stream: stream.try_clone()?,
+    fn new(stream: &StreamHandle, site: SiteSink<'a>) -> Self {
+        Self {
+            stream: stream.clone(),
             bytes: 0,
             site,
-        })
+        }
     }
 }
 
 impl Write for CountingWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let size = self.stream.write(buffer)?;
-        self.bytes += size as u64;
-        self.site.down(size);
-        Ok(size)
+        self.stream.write_all(buffer)?;
+        self.bytes += buffer.len() as u64;
+        self.site.down(buffer.len());
+        Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -708,7 +965,7 @@ fn pump_chunked(
 }
 
 fn write_stream_head(
-    writer: &mut dyn Write,
+    writer: &StreamHandle,
     status: u16,
     headers: &[(String, String)],
 ) -> io::Result<()> {
@@ -729,6 +986,103 @@ fn write_stream_head(
     }
     head.extend_from_slice(b"connection: close\r\n\r\n");
     writer.write_all(&head)
+}
+
+/// 101 响应头不能补 `connection: close`，否则升级随即被关闭。
+fn write_upgrade_head(
+    writer: &StreamHandle,
+    status: u16,
+    headers: &[(String, String)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status,
+        gately_http::reason_phrase(status)
+    )
+    .into_bytes();
+    for (name, value) in headers {
+        if name.is_empty() || name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid response header",
+            ));
+        }
+        head.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    writer.write_all(&head)
+}
+
+/// 101 之后客户端与后端之间按原始字节双向转发，不解析 WebSocket 帧或 h2c 帧。
+fn pump_raw_bidirectional(
+    upstream: &mut TcpStream,
+    client: &StreamHandle,
+    initial: &[u8],
+    upstream_sink: Option<UpstreamSink<'_>>,
+    site_sink: SiteSink<'_>,
+) -> io::Result<u64> {
+    if !initial.is_empty() {
+        if let Some(sink) = upstream_sink {
+            sink.down(initial.len());
+        }
+        client.write_all(initial)?;
+        client.flush()?;
+    }
+    upstream.set_read_timeout(None)?;
+    let client_read = client.clone();
+    client_read.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut upstream_write = upstream.try_clone()?;
+    let done = Arc::new(AtomicBool::new(false));
+    let bridge_done = Arc::clone(&done);
+    let bridge = thread::spawn(move || -> io::Result<u64> {
+        let mut buffer = [0u8; 8192];
+        let mut bytes = 0u64;
+        loop {
+            if bridge_done.load(Ordering::Relaxed) {
+                break;
+            }
+            match client_read.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(size) => {
+                    upstream_write.write_all(&buffer[..size])?;
+                    bytes += size as u64;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let _ = upstream_write.shutdown(Shutdown::Write);
+        Ok(bytes)
+    });
+    let mut writer = CountingWriter::new(client, site_sink);
+    let mut buffer = [0u8; 8192];
+    loop {
+        match upstream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => {
+                if let Some(sink) = upstream_sink {
+                    sink.down(size);
+                }
+                writer.write_all(&buffer[..size])?;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                done.store(true, Ordering::Relaxed);
+                let _ = bridge.join();
+                return Err(error);
+            }
+        }
+    }
+    writer.flush()?;
+    let bytes = writer.bytes;
+    done.store(true, Ordering::Relaxed);
+    let _ = client.shutdown();
+    let _ = bridge.join();
+    Ok(bytes)
 }
 
 fn proxy_error_response(
@@ -874,6 +1228,301 @@ impl ProxyHandler {
         }
     }
 
+    /// 对应 Go `siteHandler.tryShare`：在认证之前兑换/校验分享会话。
+    /// 有效令牌下发短期签名 Cookie 并重定向；有效 Cookie 返回 `Allowed`，可直接放行到后端。
+    fn try_share(&self, site: &crate::Site, request: &Request, host: &str) -> ShareOutcome {
+        if site.share_links.is_empty() {
+            return ShareOutcome::NotApplicable;
+        }
+        let has_auth = site.basic_auth || site.web_auth || !site.forward_auth.url.trim().is_empty();
+        if !has_auth {
+            return ShareOutcome::NotApplicable;
+        }
+        let scope = share_scope(&self.listener_key, &site.key);
+        let now = crate::runtime::now_secs();
+        let secret = {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.cfg.settings.auth_secret.clone()
+        };
+        if secret.is_empty() {
+            return ShareOutcome::NotApplicable;
+        }
+        let cookie_name = share_cookie_name(&self.listener_key, &site.key);
+        let request_host = host_only(host);
+        if let Some(token) = query_get(&request.query, SHARE_PARAM) {
+            if token.is_empty() {
+                return ShareOutcome::NotApplicable;
+            }
+            let Some(link) = find_share_by_token(site, &token) else {
+                return ShareOutcome::Denied;
+            };
+            let link_key = link.key.clone();
+            let expires_at = link.expires_at.clone();
+            let max_uses = link.max_uses;
+            let link_name = link.name.clone();
+            if share_expired(link, now) || !share_covers(link, &request.path) {
+                return ShareOutcome::Denied;
+            }
+            let used = {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                let counter = state
+                    .share_uses
+                    .entry(format!("{scope}|{link_key}"))
+                    .or_insert(0);
+                if max_uses > 0 && *counter >= max_uses {
+                    false
+                } else {
+                    *counter += 1;
+                    true
+                }
+            };
+            if !used {
+                return ShareOutcome::Denied;
+            }
+            let ttl = if expires_at.trim().is_empty() {
+                SHARE_MAX_SESSION_SECS
+            } else {
+                crate::runtime::parse_rfc3339_secs(&expires_at)
+                    .map_or(0, |expires| expires.saturating_sub(now))
+                    .min(SHARE_MAX_SESSION_SECS)
+            };
+            if ttl <= 0 {
+                return ShareOutcome::Denied;
+            }
+            let session = ShareSessionBlob {
+                link: link_key,
+                host: request_host,
+                scope,
+                exp: now.saturating_add(ttl),
+            };
+            let value = sign_share_blob(&secret, &session);
+            let mut target = request.path.clone();
+            let rest = query_without(&request.query, SHARE_PARAM);
+            if !rest.is_empty() {
+                target.push('?');
+                target.push_str(&rest);
+            }
+            let mut response = Response::empty(302);
+            response.headers.push(("location".into(), target));
+            response.headers.push((
+                "set-cookie".into(),
+                format!("{cookie_name}={value}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax"),
+            ));
+            Self::log_share(&self.state, &format!("分享链接「{link_name}」被兑换"));
+            return ShareOutcome::Handled(response);
+        }
+        let Some(value) = cookie_get(&request.headers, &cookie_name) else {
+            return ShareOutcome::NotApplicable;
+        };
+        let Some(session) = verify_share_blob(&secret, value) else {
+            return ShareOutcome::Denied;
+        };
+        if session.exp <= now || session.host != request_host || session.scope != scope {
+            return ShareOutcome::Denied;
+        }
+        let Some(link) = site
+            .share_links
+            .iter()
+            .find(|link| link.key == session.link)
+        else {
+            return ShareOutcome::Denied;
+        };
+        if share_expired(link, now) || !share_covers(link, &request.path) {
+            return ShareOutcome::Denied;
+        }
+        ShareOutcome::Allowed
+    }
+
+    fn log_share(state: &Arc<Mutex<crate::State>>, message: &str) {
+        let state = state.lock().unwrap_or_else(|error| error.into_inner());
+        crate::Module::log_locked(&state, crate::ID, message);
+    }
+
+    fn unauthorized_response() -> Response {
+        let mut response = Response::text(401, "401 Unauthorized");
+        response.headers.push((
+            "www-authenticate".to_owned(),
+            "Basic realm=\"Gately\", charset=\"UTF-8\"".to_owned(),
+        ));
+        response
+    }
+
+    fn url_encode(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    fn is_browser(request: &Request) -> bool {
+        request
+            .header("user-agent")
+            .is_some_and(|value| value.contains("Mozilla/"))
+            && request
+                .header("accept")
+                .is_some_and(|value| value.contains("text/html"))
+    }
+
+    /// 对应 Go `siteHandler.serveInner` 中认证检查：分享会话已放行时跳过，否则按转发认证/
+    /// 网页认证/基本认证顺序校验；未启用认证时直接放行。
+    fn auth_gate(
+        &self,
+        snapshot: &ProxySnapshot,
+        site: &Site,
+        request: &Request,
+        client: &ClientInfo,
+        host: &str,
+        share_allowed: bool,
+    ) -> Option<Response> {
+        if share_allowed {
+            return None;
+        }
+        let forward = !site.forward_auth.url.trim().is_empty();
+        if !site.basic_auth && !site.web_auth && !forward {
+            return None;
+        }
+        if forward {
+            return self.forward_auth_check(site, request, client, host);
+        }
+        let scope = format!("{}/{}", self.listener_key, site.key);
+        let secret = snapshot.settings.auth_secret.clone();
+        if site.web_auth {
+            if let Some(value) = cookie_get(&request.headers, &site_cookie_name(&scope)) {
+                if verify_site_session(
+                    &secret,
+                    value,
+                    &scope,
+                    host,
+                    &site.users,
+                    &snapshot.settings.auth_users,
+                    &site.oauth_users,
+                ) {
+                    return None;
+                }
+            }
+            if Self::is_browser(request) {
+                let mut target = request.path.clone();
+                if !request.query.is_empty() {
+                    target.push('?');
+                    target.push_str(&request.query);
+                }
+                let mut response = Response::empty(302);
+                response.headers.push((
+                    "location".to_owned(),
+                    format!("/__gately_auth/login?next={}", Self::url_encode(&target)),
+                ));
+                return Some(response);
+            }
+        }
+        if let Some((name, password)) = request.header("authorization").and_then(decode_basic) {
+            for entry in &site.users {
+                if let Some((user, hash)) = entry.split_once(':') {
+                    if user == name && verify_basic_password(&password, hash) {
+                        return None;
+                    }
+                }
+            }
+            if site.shared_users {
+                if let Some(user) = snapshot
+                    .settings
+                    .auth_users
+                    .iter()
+                    .find(|user| user.name == name && user.totp_secret.is_empty())
+                {
+                    if verify_basic_password(&password, &user.password) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Self::unauthorized_response())
+    }
+
+    /// 转发认证的最小实现：把访客请求头交给认证服务，2xx 放行，401 按配置跳转或返回 401。
+    fn forward_auth_check(
+        &self,
+        site: &Site,
+        request: &Request,
+        client: &ClientInfo,
+        host: &str,
+    ) -> Option<Response> {
+        let skip = [
+            "content-length",
+            "content-type",
+            "connection",
+            "upgrade",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "keep-alive",
+            "proxy-connection",
+            "expect",
+        ];
+        let mut outbound = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .get(site.forward_auth.url.trim());
+        for (name, value) in &request.headers {
+            if name.is_empty()
+                || name.contains(['\r', '\n', ':', ' '])
+                || skip.contains(&name.to_ascii_lowercase().as_str())
+                || name.to_ascii_lowercase().starts_with("x-original-")
+                || name.to_ascii_lowercase().starts_with("x-forwarded-")
+            {
+                continue;
+            }
+            outbound = outbound.set(name, value);
+        }
+        let uri = if request.query.is_empty() {
+            request.path.clone()
+        } else {
+            format!("{}?{}", request.path, request.query)
+        };
+        let scheme = if client.https { "https" } else { "http" };
+        let original = format!("{scheme}://{host}{uri}");
+        outbound = outbound
+            .set("X-Original-Method", &request.method)
+            .set("X-Original-URL", &original)
+            .set("X-Original-URI", &uri)
+            .set("X-Forwarded-Method", &request.method)
+            .set("X-Forwarded-Proto", scheme)
+            .set("X-Forwarded-Host", host)
+            .set("X-Forwarded-Uri", &uri)
+            .set("X-Forwarded-For", &client.addr.to_string());
+        match outbound.call() {
+            Ok(response) if (200..300).contains(&response.status()) => None,
+            Ok(response) if response.status() == 401 => {
+                let configured = site.forward_auth.login_url.trim();
+                let location = if !configured.is_empty() {
+                    Some(
+                        configured
+                            .replace("{url}", &Self::url_encode(&original))
+                            .replace("{method}", &Self::url_encode(&request.method)),
+                    )
+                } else if site.forward_auth.login_from_location {
+                    response.header("location").map(str::to_owned)
+                } else {
+                    None
+                };
+                match location {
+                    Some(location) => {
+                        let mut denied = Response::empty(302);
+                        denied.headers.push(("location".to_owned(), location));
+                        Some(denied)
+                    }
+                    None => Some(Self::unauthorized_response()),
+                }
+            }
+            Ok(_) => Some(Self::unauthorized_response()),
+            Err(_) => Some(Response::text(502, "502 Bad Gateway")),
+        }
+    }
+
     /// 站点自带的 robots.txt / favicon.ico 直接响应，对应 Go `siteHandler.serveSiteFile`。
     ///
     /// 位于选中站点之后、任何上游规划/认证之前：这些请求不带登录凭据，因此不要求认证。
@@ -948,6 +1597,40 @@ impl HttpHandler for ProxyHandler {
         if let Some(response) =
             self.serve_site_file(&snapshot, request, &client, host, site, unmatched)
         {
+            return response;
+        }
+        // 分享链接先于认证/上游规划执行：有效令牌兑换后返回 302，有效会话继续直达后端。
+        let share = self.try_share(site, request, host);
+        let share_allowed = matches!(share, ShareOutcome::Allowed);
+        if let ShareOutcome::Handled(response) = share {
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                response.status,
+                response.body.len() as u64,
+                "",
+            );
+            return response;
+        }
+        // 认证门禁位于站点文件之后、上游规划之前；ShareLinks 的 Denied 继续走正常认证。
+        if let Some(response) =
+            self.auth_gate(&snapshot, site, request, &client, host, share_allowed)
+        {
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                response.status,
+                response.body.len() as u64,
+                "auth",
+            );
             return response;
         }
         let user_route = match_user_route(site, &request.headers);
@@ -1059,19 +1742,22 @@ impl HttpHandler for ProxyHandler {
             Ok(outcome) => {
                 let upstream_bytes = outcome.response.body.len() as u64;
                 pool.record_bytes(outcome.index, incoming as i64 + upstream_bytes as i64);
-                let mut headers = filtered_response_headers(&outcome.response.headers);
+                let mut headers =
+                    filtered_response_headers(&outcome.response.headers, outcome.response.status);
                 let mut body = outcome.response.body;
                 let status = outcome.response.status;
-                apply_response_policy(
-                    &mut headers,
-                    &mut body,
-                    status,
-                    site,
-                    &request.headers,
-                    host,
-                    &request.path,
-                    &visitor_addr,
-                );
+                if status != 101 {
+                    apply_response_policy(
+                        &mut headers,
+                        &mut body,
+                        status,
+                        site,
+                        &request.headers,
+                        host,
+                        &request.path,
+                        &visitor_addr,
+                    );
+                }
                 let outgoing = body.len() as u64;
                 (
                     Response {
@@ -1122,7 +1808,7 @@ impl HttpHandler for ProxyHandler {
             );
             return Response::text(444, "");
         }
-        if !site.disable_keep_alives {
+        if response.status != 101 && !site.disable_keep_alives {
             set_header(&mut response.headers, "connection", "keep-alive".into());
         }
         if let Some(site_stats) = &site_stats {
@@ -1166,11 +1852,12 @@ impl HttpHandler for ProxyHandler {
         response
     }
 
-    fn handle_stream(&self, request: &Request, stream: &mut TcpStream) -> Option<io::Result<()>> {
-        if !request
+    fn handle_stream(&self, request: &Request, stream: &StreamHandle) -> Option<io::Result<()>> {
+        let event_stream = request
             .header("accept")
-            .is_some_and(|value| value.contains("text/event-stream"))
-        {
+            .is_some_and(|value| value.contains("text/event-stream"));
+        let upgrade = is_upgrade_request(request);
+        if !event_stream && !upgrade {
             return None;
         }
         let snapshot = self.snapshot()?;
@@ -1195,6 +1882,40 @@ impl HttpHandler for ProxyHandler {
         if let Some(response) =
             self.serve_site_file(&snapshot, request, &client, host, site, unmatched)
         {
+            let encoded = gately_http::encode_response(&response, &request.method);
+            return Some(stream.write_all(&encoded));
+        }
+        let share = self.try_share(site, request, host);
+        let share_allowed = matches!(share, ShareOutcome::Allowed);
+        if let ShareOutcome::Handled(response) = share {
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                response.status,
+                response.body.len() as u64,
+                "",
+            );
+            let encoded = gately_http::encode_response(&response, &request.method);
+            return Some(stream.write_all(&encoded));
+        }
+        if let Some(response) =
+            self.auth_gate(&snapshot, site, request, &client, host, share_allowed)
+        {
+            self.record_visit(
+                &snapshot,
+                request,
+                &client,
+                host,
+                Some(site),
+                unmatched,
+                response.status,
+                response.body.len() as u64,
+                "auth",
+            );
             let encoded = gately_http::encode_response(&response, &request.method);
             return Some(stream.write_all(&encoded));
         }
@@ -1337,7 +2058,7 @@ impl HttpHandler for ProxyHandler {
             }
         };
         if let Some(handle) = &conn_handle {
-            handle.register(stream);
+            handle.register_client(stream);
         }
         let upstream_sink = UpstreamSink {
             pool: &pool,
@@ -1362,7 +2083,7 @@ impl HttpHandler for ProxyHandler {
                     .then(|| value.trim().parse::<usize>().ok())
                     .flatten()
             });
-            let mut headers = filtered_response_headers(&head.headers);
+            let mut headers = filtered_response_headers(&head.headers, head.status);
             apply_header_lines(
                 &mut headers,
                 &site.response_headers,
@@ -1372,6 +2093,17 @@ impl HttpHandler for ProxyHandler {
                 &visitor_addr,
             );
             let remaining = raw[head_end + 4..].to_vec();
+            if head.status == 101 {
+                write_upgrade_head(stream, head.status, &headers)?;
+                let bytes = pump_raw_bidirectional(
+                    &mut attempt.stream,
+                    stream,
+                    &remaining,
+                    Some(upstream_sink),
+                    site_sink,
+                )?;
+                return Ok((bytes, head.status, None));
+            }
             if !is_event_stream(&head.headers) && !chunked {
                 upstream_sink.down(remaining.len());
                 let mut body = remaining.to_vec();
@@ -1408,14 +2140,14 @@ impl HttpHandler for ProxyHandler {
                     .map(|position| position + 4)
                     .ok_or_else(|| io::Error::other("encoded response missing header end"))?;
                 stream.write_all(&encoded[..split])?;
-                let mut writer = CountingWriter::new(stream, site_sink)?;
+                let mut writer = CountingWriter::new(stream, site_sink);
                 writer.write_all(&encoded[split..])?;
                 writer.flush()?;
                 return Ok((writer.bytes, head.status, latency_ms));
             }
             let latency_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             write_stream_head(stream, head.status, &headers)?;
-            let mut writer = CountingWriter::new(stream, site_sink)?;
+            let mut writer = CountingWriter::new(stream, site_sink);
             attempt.stream.set_read_timeout(None)?;
             if chunked {
                 pump_chunked(
@@ -1534,9 +2266,306 @@ fn resolve_listener_addr(listener: &Listener) -> io::Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-/// 一个明文 Web 监听器的运行句柄；`stop` 取消接受循环并释放端口登记。
+/// 已读出的 ClientHello 字节先回吐给 TLS 握手，避免为嗅探 SNI 丢掉明文前缀。
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    stream: TcpStream,
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.offset < self.prefix.len() {
+            let size = self.prefix.len() - self.offset;
+            let size = size.min(buffer.len());
+            buffer[..size].copy_from_slice(&self.prefix[self.offset..self.offset + size]);
+            self.offset += size;
+            return Ok(size);
+        }
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl RawStream for PrefixedStream {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(Shutdown::Both)
+    }
+}
+
+/// TLS 握手后的连接；地址、超时与关闭仍来自底层 TCP socket。
+struct TlsClientStream(native_tls::TlsStream<PrefixedStream>);
+
+impl Read for TlsClientStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for TlsClientStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl RawStream for TlsClientStream {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.0.get_ref().stream.peer_addr()
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.get_ref().stream.local_addr()
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.get_ref().stream.set_read_timeout(timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.0.get_ref().stream.set_write_timeout(timeout)
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        self.0.get_ref().stream.shutdown(Shutdown::Both)
+    }
+}
+
+fn tls_min_protocol(min_tls: &str) -> Option<Protocol> {
+    match min_tls {
+        "1.0" => Some(Protocol::Tlsv10),
+        "1.1" => Some(Protocol::Tlsv11),
+        "1.3" => Some(Protocol::Tlsv13),
+        _ => Some(Protocol::Tlsv12),
+    }
+}
+
+fn build_tls_acceptor(min_tls: &str, cert_pem: &str, key_pem: &str) -> io::Result<TlsAcceptor> {
+    let identity = Identity::from_pkcs8(cert_pem.as_bytes(), key_pem.as_bytes())
+        .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error.to_string()))?;
+    TlsAcceptor::builder(identity)
+        .min_protocol_version(tls_min_protocol(min_tls))
+        .build()
+        .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Option<usize> {
+    let bytes = data.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]) as usize)
+}
+
+/// 从 TLS ClientHello 中读取 SNI host_name；只做长度边界检查，不做完整握手解析。
+fn client_hello_server_name(data: &[u8]) -> Option<String> {
+    if *data.first()? != 0x16 {
+        return None;
+    }
+    let record_len = read_u16(data, 3)?;
+    let record_end = (5 + record_len).min(data.len());
+    if *data.get(5)? != 0x01 {
+        return None;
+    }
+    let mut offset = 6 + 3 + 2 + 32;
+    let session_len = *data.get(offset)? as usize;
+    offset += 1 + session_len;
+    let cipher_len = read_u16(data, offset)?;
+    offset += 2 + cipher_len;
+    let compression_len = *data.get(offset)? as usize;
+    offset += 1 + compression_len;
+    let extensions_len = read_u16(data, offset)?;
+    offset += 2;
+    let extensions_end = (offset + extensions_len).min(record_end);
+    while offset + 4 <= extensions_end {
+        let kind = read_u16(data, offset)?;
+        let length = read_u16(data, offset + 2)?;
+        offset += 4;
+        let value_end = (offset + length).min(extensions_end);
+        if kind == 0 {
+            let mut cursor = offset;
+            let list_len = read_u16(data, cursor)?;
+            cursor += 2;
+            let list_end = (cursor + list_len).min(value_end);
+            while cursor + 3 <= list_end {
+                let name_type = data[cursor];
+                let name_len = read_u16(data, cursor + 1)?;
+                cursor += 3;
+                let name_end = (cursor + name_len).min(list_end);
+                if name_type == 0 && name_end > cursor {
+                    return Some(String::from_utf8_lossy(&data[cursor..name_end]).into_owned());
+                }
+                cursor = name_end;
+            }
+        }
+        offset = value_end;
+    }
+    None
+}
+
+fn request_is_https(request: &Request) -> bool {
+    request
+        .header("x-forwarded-proto")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
+}
+
+fn https_redirect_response(request: Option<&Request>) -> Response {
+    let Some(request) = request else {
+        return Response::text(400, "400 Bad Request");
+    };
+    let Some(host) = request.header("host") else {
+        return Response::text(400, "缺少 Host 请求头，无法跳转到 HTTPS");
+    };
+    if host.is_empty() || host.contains(['\r', '\n']) {
+        return Response::text(400, "缺少 Host 请求头，无法跳转到 HTTPS");
+    }
+    let target = if request.query.is_empty() {
+        request.path.clone()
+    } else {
+        format!("{}?{}", request.path, request.query)
+    };
+    let location = format!("https://{host}{target}");
+    let status = if matches!(request.method.as_str(), "GET" | "HEAD") {
+        301
+    } else {
+        308
+    };
+    let reason = gately_http::reason_phrase(status);
+    let body = format!("<a href=\"{location}\">{reason}</a>.\n\n");
+    Response {
+        status,
+        headers: vec![
+            ("location".into(), location),
+            ("content-type".into(), "text/html; charset=utf-8".into()),
+            ("content-length".into(), body.len().to_string()),
+        ],
+        body: body.into_bytes(),
+    }
+}
+
+fn run_tls_listener(
+    listener: TcpListener,
+    min_tls: &str,
+    plain_http: &str,
+    runtime: &Runtime,
+    handler: Arc<dyn HttpHandler>,
+) -> io::Result<()> {
+    let local_ip = listener.local_addr()?.ip();
+    while !runtime.is_cancelled() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                let mut prefix = vec![0u8; 4096];
+                let size = match stream.read(&mut prefix) {
+                    Ok(size) => size,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if size == 0 {
+                    continue;
+                }
+                prefix.truncate(size);
+                if prefix.first() != Some(&0x16) {
+                    let parsed = gately_http::parse_request(&prefix).ok().flatten();
+                    let acme = parsed.as_ref().is_some_and(|request| {
+                        request.path.starts_with("/.well-known/acme-challenge/")
+                    });
+                    let forwarded = parsed.as_ref().is_some_and(request_is_https);
+                    let redirect = plain_http == "redirect" && !acme && !forwarded;
+                    let response = redirect.then(|| https_redirect_response(parsed.as_ref()));
+                    let method = parsed
+                        .as_ref()
+                        .map(|request| request.method.clone())
+                        .unwrap_or_else(|| "GET".to_owned());
+                    let serve = !redirect && plain_http == "serve";
+                    let mut prefixed = PrefixedStream {
+                        prefix,
+                        offset: 0,
+                        stream,
+                    };
+                    let handler = Arc::clone(&handler);
+                    thread::spawn(move || {
+                        if let Some(response) = response {
+                            let encoded = gately_http::encode_response(&response, &method);
+                            let _ = prefixed.write_all(&encoded);
+                            let _ = prefixed.flush();
+                        } else if serve {
+                            let _ = gately_http::serve_stream(prefixed, handler);
+                        }
+                    });
+                    continue;
+                }
+                let name = client_hello_server_name(&prefix);
+                let identity = match name.as_deref() {
+                    Some(name) => gately_ssl::tls_identity_for(name),
+                    None => gately_ssl::tls_identity_for_no_sni(local_ip),
+                };
+                let Some((cert_pem, key_pem)) = identity else {
+                    continue;
+                };
+                let acceptor = match build_tls_acceptor(min_tls, &cert_pem, &key_pem) {
+                    Ok(acceptor) => acceptor,
+                    Err(_) => continue,
+                };
+                let prefixed = PrefixedStream {
+                    prefix,
+                    offset: 0,
+                    stream,
+                };
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    if let Ok(tls) = acceptor.accept(prefixed) {
+                        let _ = gately_http::serve_stream(TlsClientStream(tls), handler);
+                    }
+                });
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// 一个明文或 TLS Web 监听器的运行句柄；`stop` 取消接受循环并释放端口登记。
 pub struct ListenerRunner {
     listener: Listener,
+    addr: SocketAddr,
     server: Option<Arc<gately_http::Server>>,
     runtime: Arc<Runtime>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -1558,21 +2587,39 @@ pub fn same_socket(left: &Listener, right: &Listener) -> bool {
 }
 
 impl ListenerRunner {
-    /// TLS 监听器直接跳过，绝不退化成明文暴露；调用方负责把原因写入 state.errors。
+    /// 绑定明文或 TLS 监听器；TLS 握手失败直接断开，绝不退化成明文暴露。
     pub fn bind(listener: &Listener, handler: Arc<dyn HttpHandler>) -> io::Result<Option<Self>> {
-        // TODO(后续增量): TLS 终止、h2c 与 HTTP/3；在此之前 TLS 监听器不启动。
-        if listener.tls {
-            return Ok(None);
-        }
         let addr = resolve_listener_addr(listener)?;
-        let server = Arc::new(gately_http::Server::bind_addr(addr, handler)?);
-        let guard = hold_web_listen(server.local_addr()?);
         let runtime = Runtime::new();
+        if listener.tls {
+            let tcp = TcpListener::bind(addr)?;
+            tcp.set_nonblocking(true)?;
+            let bound = tcp.local_addr()?;
+            let guard = hold_web_listen(bound);
+            let min_tls = listener.min_tls.clone();
+            let plain_http = listener.plain_http.clone();
+            let run_runtime = Arc::clone(&runtime);
+            let thread = thread::spawn(move || {
+                run_tls_listener(tcp, &min_tls, &plain_http, &run_runtime, handler)
+            });
+            return Ok(Some(Self {
+                listener: listener.clone(),
+                addr: bound,
+                server: None,
+                runtime,
+                thread: Some(thread),
+                guard: Some(guard),
+            }));
+        }
+        let server = Arc::new(gately_http::Server::bind_addr(addr, handler)?);
+        let bound = server.local_addr()?;
+        let guard = hold_web_listen(bound);
         let run_server = Arc::clone(&server);
         let run_runtime = Arc::clone(&runtime);
         let thread = thread::spawn(move || run_server.run(&run_runtime));
         Ok(Some(Self {
             listener: listener.clone(),
+            addr: bound,
             server: Some(server),
             runtime,
             thread: Some(thread),
@@ -1585,10 +2632,7 @@ impl ListenerRunner {
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.server
-            .as_ref()
-            .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "listener stopped"))?
-            .local_addr()
+        Ok(self.addr)
     }
 
     pub fn stop(&mut self) {
@@ -1996,6 +3040,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let visitor = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
+        let server = StreamHandle::new(server);
         let stats = Arc::new(TrafficStats::default());
         {
             let mut writer = CountingWriter::new(
@@ -2004,8 +3049,7 @@ mod tests {
                     stats: Some(&stats),
                     conn: None,
                 },
-            )
-            .unwrap();
+            );
             writer.write_all(b"first").unwrap();
             thread::sleep(Duration::from_millis(1100));
             writer.write_all(b"second").unwrap();
@@ -2227,5 +3271,306 @@ mod tests {
         assert!(!crate::is_web_listen_addr(addr.ip(), addr.port()));
         let rebound = std::net::TcpListener::bind(addr).unwrap();
         drop(rebound);
+    }
+
+    fn share_site(links: Vec<crate::config::ShareLink>) -> Site {
+        let mut test_site = site("http://127.0.0.1:9");
+        test_site.basic_auth = true;
+        test_site.users = vec!["alice:secret".into()];
+        test_site.share_links = links;
+        test_site
+    }
+
+    fn share_state(test_site: Site) -> Arc<Mutex<crate::State>> {
+        let state = site_handler_state(test_site);
+        state.lock().unwrap().cfg.settings.auth_secret = "share-secret-0123456789".into();
+        state
+    }
+
+    fn share_request(path: &str, query: &str, cookie: Option<&str>) -> Request {
+        let mut request = Request::new("GET", path);
+        request.query = query.into();
+        let mut headers = vec![("host".into(), "app.test".into())];
+        if let Some(value) = cookie {
+            headers.push(("cookie".into(), value.to_owned()));
+        }
+        request.headers = headers;
+        request
+    }
+
+    fn redeem(response: &Response) -> String {
+        let header = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .expect("set-cookie");
+        header
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .split_once('=')
+            .unwrap()
+            .1
+            .to_owned()
+    }
+
+    #[test]
+    fn share_token_is_redeemed_and_cookie_bypasses_auth() {
+        let test_site = share_site(vec![crate::config::ShareLink {
+            key: "all".into(),
+            name: "全站".into(),
+            token: "aaaaaaaaaaaaaaaaaaaa".into(),
+            ..crate::config::ShareLink::default()
+        }]);
+        let state = share_state(test_site.clone());
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+        let request = share_request("/page", "x=1&_gs=aaaaaaaaaaaaaaaaaaaa", None);
+        let ShareOutcome::Handled(response) = handler.try_share(&test_site, &request, "app.test")
+        else {
+            panic!("有效令牌应兑换会话");
+        };
+        assert_eq!(response.status, 302);
+        assert!(response
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("location") && value == "/page?x=1"));
+        let value = redeem(&response);
+        let session = verify_share_blob("share-secret-0123456789", &value).expect("签名会话");
+        assert_eq!(session.link, "all");
+        assert_eq!(session.host, "app.test");
+        assert_eq!(session.scope, "l1/s1");
+        assert!(session.exp > crate::runtime::now_secs());
+        let cookie_header = format!("{}={}", share_cookie_name("l1", "s1"), value);
+        let follow = share_request("/page", "", Some(&cookie_header));
+        assert!(matches!(
+            handler.try_share(&test_site, &follow, "app.test"),
+            ShareOutcome::Allowed
+        ));
+        assert_eq!(state.lock().unwrap().share_uses["l1/s1|all"], 1);
+    }
+
+    #[test]
+    fn wrong_and_expired_share_tokens_do_not_bypass() {
+        let test_site = share_site(vec![
+            crate::config::ShareLink {
+                key: "all".into(),
+                token: "aaaaaaaaaaaaaaaaaaaa".into(),
+                ..crate::config::ShareLink::default()
+            },
+            crate::config::ShareLink {
+                key: "old".into(),
+                token: "cccccccccccccccccccc".into(),
+                expires_at: "2020-01-01T00:00:00Z".into(),
+                ..crate::config::ShareLink::default()
+            },
+        ]);
+        let state = share_state(test_site.clone());
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+        for token in ["zzzzzzzzzzzzzzzzzzzz", "cccccccccccccccccccc"] {
+            let request = share_request("/", &format!("_gs={token}"), None);
+            assert!(matches!(
+                handler.try_share(&test_site, &request, "app.test"),
+                ShareOutcome::Denied
+            ));
+        }
+        assert!(state.lock().unwrap().share_uses.is_empty());
+    }
+
+    #[test]
+    fn share_max_uses_is_enforced() {
+        let test_site = share_site(vec![crate::config::ShareLink {
+            key: "once".into(),
+            token: "bbbbbbbbbbbbbbbbbbbb".into(),
+            max_uses: 1,
+            ..crate::config::ShareLink::default()
+        }]);
+        let state = share_state(test_site.clone());
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+        let request = share_request("/", "_gs=bbbbbbbbbbbbbbbbbbbb", None);
+        assert!(matches!(
+            handler.try_share(&test_site, &request, "app.test"),
+            ShareOutcome::Handled(_)
+        ));
+        assert!(matches!(
+            handler.try_share(&test_site, &request, "app.test"),
+            ShareOutcome::Denied
+        ));
+        assert_eq!(state.lock().unwrap().share_uses["l1/s1|once"], 1);
+    }
+
+    #[test]
+    fn share_path_prefix_limits_redeem_and_session() {
+        let test_site = share_site(vec![crate::config::ShareLink {
+            key: "docs".into(),
+            token: "dddddddddddddddddddd".into(),
+            path_prefix: "/docs".into(),
+            ..crate::config::ShareLink::default()
+        }]);
+        let state = share_state(test_site.clone());
+        let handler = ProxyHandler::new(Arc::clone(&state), "l1");
+        let outside = share_request("/page", "_gs=dddddddddddddddddddd", None);
+        assert!(matches!(
+            handler.try_share(&test_site, &outside, "app.test"),
+            ShareOutcome::Denied
+        ));
+        let inside = share_request("/docs/a", "_gs=dddddddddddddddddddd", None);
+        let ShareOutcome::Handled(response) = handler.try_share(&test_site, &inside, "app.test")
+        else {
+            panic!("路径匹配时应可兑换");
+        };
+        let value = redeem(&response);
+        let cookie_header = format!("{}={}", share_cookie_name("l1", "s1"), value);
+        for (path, allowed) in [
+            ("/docs/a", true),
+            ("/docs", true),
+            ("/other", false),
+            ("/docsx", false),
+        ] {
+            let request = share_request(path, "", Some(&cookie_header));
+            let outcome = handler.try_share(&test_site, &request, "app.test");
+            assert_eq!(
+                matches!(outcome, ShareOutcome::Allowed),
+                allowed,
+                "path={path}"
+            );
+        }
+    }
+
+    const TEST_TLS_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDDjCCAfagAwIBAgIUFjPRUpJ3WcNxj+sIN25vuwzjAgEwDQYJKoZIhvcNAQEL
+BQAwEzERMA8GA1UEAwwIYXBwLnRlc3QwHhcNMjYxMjIxMDc0NDA5WhcNMzYxMjE4
+MDc0NDA5WjATMREwDwYDVQQDDAhhcHAudGVzdDCCASIwDQYJKoZIhvcNAQEBBQAD
+ggEPADCCAQoCggEBAK0X/40wUjxw/QXIT0aoCTYYhVKgUCt6Q71zZkIrWT7L5dvR
+KqvRNtqlS+53U2qSQIc/kQEc8WRRLdbbiMXNH8Ye+sEtiKiikEOBNTiNtwB8YaWC
+nZhbDjFC6NC0OZu6coOWkv4tsjYG4O02C0W2L7mQCUeoXZ2wQPX+LgsCdRwi39J+
+p6yfzJ4YvCPbBcdAAB6VnLChtXvQO/B/u68z5Mj1psrf8nEtO6C9a0BdFCSf7JDx
++3UUqbzJHZuA6fGhi+SdVpZhP2iV2QeX/jCY/LMH2ZHw/OGVVBIjUiI3NvBvtn/W
+1I5Gj4KrpY71tqaxYnflGmAEFzExptvlPIBzovMCAwEAAaNaMFgwHQYDVR0OBBYE
+FMBDlaA//MYSL8aHWjASwn2Mwy5bMA8GA1UdEwEB/wQFMAMBAf8wJgYDVR0RBB8w
+HYIIYXBwLnRlc3SCCyoud2lsZC50ZXN0hwR/AAABMA0GCSqGSIb3DQEBCwUAA4IB
+AQApwtrHZgZJWvbZ6UDZTvliTS/J/3pl7lMMzwdFu+CQhoN6mfNb1XODtBCrhqx9
+4iNFcMmtg3KB8WvQs8SqrhXhEyq2AdMKZ1fjXdeDdGe2AqrZYSsqENwXJl3kQTRf
+vrLPzAO/Gbk7XMRyHKkgda7SERDjGE/gGh5xOSAgu/o4DL0+BbcqSRjXI3NWhlL8
+lJp8Zn+4aPaERp+oOTm/dVHvGf/ONuPMDcn+2gtEwQYkDUcEN3FqyRucEdL1FHcx
+z17sR6Wnpi+2UeiZi4kBEkRvJFv43R0/nfLlMD6oA4zsfh+QcrlD5aXWcvgIaOZi
+PZbWowRvP5awonbEmG891+iX
+-----END CERTIFICATE-----
+"#;
+
+    const TEST_TLS_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtF/+NMFI8cP0F
+yE9GqAk2GIVSoFArekO9c2ZCK1k+y+Xb0Sqr0TbapUvud1NqkkCHP5EBHPFkUS3W
+24jFzR/GHvrBLYioopBDgTU4jbcAfGGlgp2YWw4xQujQtDmbunKDlpL+LbI2BuDt
+NgtFti+5kAlHqF2dsED1/i4LAnUcIt/Sfqesn8yeGLwj2wXHQAAelZywobV70Dvw
+f7uvM+TI9abK3/JxLTugvWtAXRQkn+yQ8ft1FKm8yR2bgOnxoYvknVaWYT9oldkH
+l/4wmPyzB9mR8PzhlVQSI1IiNzbwb7Z/1tSORo+Cq6WO9bamsWJ35RpgBBcxMabb
+5TyAc6LzAgMBAAECggEACPRxYZ4K2xqjVG3BADBITbamCxjFHQK1x3LVav3wH4oP
+6bfgA8SOmHAtxfgBZkWLthOJTmvvZxe2DeQMpuMOTkMjCORwqfzDBuMD3Fmkio9k
+w9nGim/Hg6/o+IciZdaW/wzGrQSzMA1aDJubqK8ct/ZmLIFe2n4YVkGgoyws39gu
+Jy3zVlbAQE4dgHTqVr2cctnta6nNUNNIt0HvAsxJ8dA/V2eTuJ5cPf7raEsTsq1Q
+hblqKx/ZUJ3MiN6uodoL3pGHmru8Bwdh4Ulw6n3RBqx/EVkkpigsyyYqohwiqfy/
+XNwU2kS94SFvoOpaKpdQSDhpb7uc4NosldnAiwS3VQKBgQDn31YG43p3e482j113
+81Gq10lpLNV+YBa8CUd1SFYDMc0opXjuM3ScR7x2K0+L1s8efVnPY2HOK3HF0A1r
+7ef1fsiXQbZc75Dh68uHjdCOxcoRQFzEMXst/l8qEzlMSKOscJCnmxWP0n2B7JXd
+Z68gakWRvOD2biBd/Ab3cLsT7wKBgQC/GueA8EA0oDAQFrSJgyTyXqNZ8KjEaA1+
+9Myo9Mss5ijldp1B6frZ1lR5KY29oQ8ej+FrkOK7hLkl/INZILSWY5x7qIcwVhro
+CFT2F/MDUHQNauUgFp0UC3a0ZtJeBJl2U2vzKYKbzfsdrjrrospRfc8guzg5JxuY
+h83Hqi9NPQKBgQDHGJTUi2TvzU+WSJm4UlwwdnUZcx7KSZWb1dfe08LPMWb43MSu
+u84IFuyzBtNhvovPoVCJa8tibRlfAhtULk57FGcGwazlterQolf7yABpZ1nvYDWH
+XPlo778k8KbFYqXvfiQnVlm4ScPs2ImCN/I+wiGEVwtPbhYqvSn6M3jfTwKBgQCQ
+RLxOD5E46VE/ZBSo1zNWMXG6HT8a/r5pgF7ckeisHZj0GYaAUyYHu5EL4v3ZETR7
+yvzPGpLAI2MutSFncJREEDD6/XAJYodvcZLKMaxIbT0fP/p3LfspPbpAWHspdOlx
+dWrCKC0sd+TCNFzQtJVtzb9HI28/XjGsBaGowOZytQKBgC//htAtwYIWb61k8hAz
+tsd4NAwQo1n+18Yl7zldoynBNZwIfMnYwMm9vkca+v4tv3KmaSaUGdAI9ywNJEOj
+UDISe4qfzFUxk7BmzeQv3Qy8qiBZch2UzczWC9WGY3ok4n01rZGB4KS10gqxZmKs
+vt/XpSyON0fVwbaFghpd1qo5
+-----END PRIVATE KEY-----
+"#;
+
+    fn synthetic_client_hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut sni = vec![0u8];
+        sni.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        sni.extend_from_slice(name);
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&0u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni);
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+        let mut handshake = vec![0x01];
+        handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn parses_tls_client_hello_server_name() {
+        let hello = synthetic_client_hello("app.test");
+        assert_eq!(
+            client_hello_server_name(&hello).as_deref(),
+            Some("app.test")
+        );
+        assert_eq!(client_hello_server_name(&hello[..6]).as_deref(), None);
+    }
+
+    #[test]
+    fn tls_listener_serves_request_with_matching_sni() {
+        let cert = gately_ssl::Cert {
+            key: "tls".into(),
+            enable: true,
+            acme: gately_ssl::AcmeConfig {
+                domains: vec!["app.test".into(), "*.wild.test".into(), "127.0.0.1".into()],
+                ..gately_ssl::AcmeConfig::default()
+            },
+            cert_pem: TEST_TLS_CERT.into(),
+            key_pem: TEST_TLS_KEY.into(),
+            ..gately_ssl::Cert::default()
+        };
+        gately_ssl::publish_tls_certs(&[cert]);
+        let listener = Listener {
+            key: "tls".into(),
+            name: "tls".into(),
+            enable: true,
+            network: "tcp".into(),
+            listen_ip: "127.0.0.1".into(),
+            port: 0,
+            tls: true,
+            min_tls: "1.2".into(),
+            ..Listener::default()
+        };
+        let handler =
+            Arc::new(|_request: &Request| Response::text(200, "tls-ok")) as Arc<dyn HttpHandler>;
+        let mut runner = ListenerRunner::bind(&listener, handler).unwrap().unwrap();
+        let addr = runner.local_addr().unwrap();
+        let connector = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        let mut tls = connector.connect("app.test", tcp).unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response).unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected response: {text}"
+        );
+        assert!(text.contains("tls-ok"));
+        runner.stop();
     }
 }

@@ -312,6 +312,110 @@ pub fn decide_compression(input: CompressionInput<'_>) -> CompressionDecision {
     }
 }
 
+/// 用真实编码器压缩响应正文；`Gzip` 输出标准 gzip 流，`Br` 输出标准 Brotli 流。
+pub fn compress_body(encoding: CompressionEncoding, data: &[u8]) -> Result<Vec<u8>, String> {
+    match encoding {
+        CompressionEncoding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder
+                .write_all(data)
+                .map_err(|error| format!("gzip 压缩失败: {error}"))?;
+            encoder
+                .finish()
+                .map_err(|error| format!("gzip 压缩失败: {error}"))
+        }
+        CompressionEncoding::Br => {
+            let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 4, 22);
+            encoder
+                .write_all(data)
+                .map_err(|error| format!("br 压缩失败: {error}"))?;
+            Ok(encoder.into_inner())
+        }
+    }
+}
+
+/// 解压静态 gzip-only 资源或上游返回的 gzip 正文。
+pub fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| format!("gzip 解压失败: {error}"))?;
+    Ok(out)
+}
+
+/// 解压 Brotli 正文，供代理侧读取已被压缩的上游响应。
+pub fn decompress_br(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = brotli::Decompressor::new(data, 4096);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|error| format!("br 解压失败: {error}"))?;
+    Ok(out)
+}
+
+/// 按压缩决策改写响应头并压缩正文；`compress == false` 时原样返回头与正文。
+///
+/// 压缩时会写入 `Content-Encoding`，按需追加 `Vary: Accept-Encoding`、
+/// 去掉 `Content-Length`，并把强 ETag 改成弱 ETag。
+pub type HeaderPairs = Vec<(String, String)>;
+
+pub fn compress_response(
+    encoding: CompressionEncoding,
+    decision: CompressionDecision,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Result<(HeaderPairs, Vec<u8>), String> {
+    if !decision.compress {
+        return Ok((headers.to_vec(), body.to_vec()));
+    }
+
+    let mut out_headers = headers.to_vec();
+    if decision.strip_content_length {
+        out_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
+    }
+    out_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-encoding"));
+    out_headers.push(("Content-Encoding".to_owned(), encoding.as_str().to_owned()));
+
+    if decision.vary_accept_encoding {
+        let has_vary_accept_encoding = out_headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+            .any(|(_, value)| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+            });
+        if !has_vary_accept_encoding {
+            if let Some((_, value)) = out_headers
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case("vary"))
+            {
+                value.push_str(", Accept-Encoding");
+            } else {
+                out_headers.push(("Vary".to_owned(), "Accept-Encoding".to_owned()));
+            }
+        }
+    }
+
+    if decision.make_etag_weak {
+        for (_, value) in out_headers
+            .iter_mut()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        {
+            if value.starts_with("W/") || value.len() < 2 {
+                continue;
+            }
+            if value.starts_with('"') && value.ends_with('"') {
+                *value = format!("W/{value}");
+            }
+        }
+    }
+
+    Ok((out_headers, compress_body(encoding, body)?))
+}
+
 /// 构造一条 WebSocket 文本响应；传输层随后完成握手与帧编码。
 pub fn websocket_response(body: impl Into<Vec<u8>>) -> Response {
     Response {
@@ -743,6 +847,122 @@ pub fn match_path(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
     Some(params)
 }
 
+/// HTTP 连接背后的字节流。实现方只需提供读写与可选的地址/超时/关闭能力，
+/// 上层即可同时承载明文 TCP 与 TLS 握手后的连接。
+pub trait RawStream: Read + Write + Send {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "peer address unavailable",
+        ))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "local address unavailable",
+        ))
+    }
+
+    fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl RawStream for TcpStream {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        TcpStream::peer_addr(self)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        TcpStream::local_addr(self)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Both)
+    }
+}
+
+/// 可克隆的连接句柄：读写共享同一个底层流，WebSocket 与流式中继都能安全复用。
+#[derive(Clone)]
+pub struct StreamHandle {
+    inner: Arc<Mutex<Box<dyn RawStream>>>,
+}
+
+impl StreamHandle {
+    pub fn new(stream: impl RawStream + 'static) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(stream))),
+        }
+    }
+
+    pub fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut stream = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        stream.read(buffer)
+    }
+
+    pub fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut stream = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        stream.write_all(bytes)
+    }
+
+    pub fn flush(&self) -> io::Result<()> {
+        let mut stream = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        stream.flush()
+    }
+
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .peer_addr()
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .local_addr()
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_read_timeout(timeout)
+    }
+
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_write_timeout(timeout)
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .shutdown()
+    }
+}
+
 pub trait Handler: Send + Sync {
     fn handle(&self, request: &Request) -> Response;
 
@@ -752,7 +972,7 @@ pub trait Handler: Send + Sync {
     }
 
     /// 流式响应（SSE / chunked）可由处理器直接接管连接；返回 `None` 时走一次性响应路径。
-    fn handle_stream(&self, _request: &Request, _stream: &mut TcpStream) -> Option<io::Result<()>> {
+    fn handle_stream(&self, _request: &Request, _stream: &StreamHandle) -> Option<io::Result<()>> {
         None
     }
 }
@@ -767,14 +987,14 @@ where
 }
 
 struct SocketSink {
-    stream: Mutex<TcpStream>,
+    stream: StreamHandle,
     closed: AtomicBool,
 }
 
 impl SocketSink {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: StreamHandle) -> Self {
         Self {
-            stream: Mutex::new(stream),
+            stream,
             closed: AtomicBool::new(false),
         }
     }
@@ -786,12 +1006,8 @@ impl WebSocketSink for SocketSink {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "websocket closed"));
         }
         let bytes = encode_websocket_frame(frame.clone());
-        let mut stream = self
-            .stream
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        stream.write_all(&bytes)?;
-        stream.flush()?;
+        self.stream.write_all(&bytes)?;
+        self.stream.flush()?;
         if matches!(frame, WebSocketFrame::Close { .. }) {
             self.closed.store(true, Ordering::Release);
         }
@@ -847,7 +1063,7 @@ impl Server {
                 Ok((stream, _)) => {
                     let handler = Arc::clone(&self.handler);
                     thread::spawn(move || {
-                        let _ = serve_connection(stream, handler);
+                        let _ = serve_stream(stream, handler);
                     });
                 }
                 Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_RETRY),
@@ -875,7 +1091,64 @@ fn resolve_listen(listen: &str) -> io::Result<SocketAddr> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("invalid listen: {listen}")))
 }
 
-fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Result<()> {
+/// 在真实连接路径上按请求 `Accept-Encoding` 对响应做透明压缩。
+///
+/// WebSocket 升级、SSE、HEAD、204/304/101、已有 `Content-Encoding`/`Content-Range`
+/// 以及小于 256 字节的响应都不会被压缩（由 `negotiate_request_compression` 与
+/// `decide_compression` 共同把关）。压缩失败时回退到原始响应。
+fn compress_response_for_request(request: &Request, response: &Response) -> Response {
+    let Some(encoding) = negotiate_request_compression(request) else {
+        return response.clone();
+    };
+    let content_type = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    // 响应头缺少 content-length 时按实际正文长度判断阈值，保证小于 256 字节不压缩。
+    let content_length = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .or(Some(response.body.len()));
+    let has_content_encoding = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-encoding"));
+    let has_content_range = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-range"));
+    let decision = decide_compression(CompressionInput {
+        status: response.status,
+        method: &request.method,
+        content_type,
+        content_length,
+        has_content_encoding,
+        has_content_range,
+    });
+    match compress_response(encoding, decision, &response.headers, &response.body) {
+        Ok((headers, body)) => Response {
+            status: response.status,
+            headers,
+            body,
+        },
+        Err(_) => response.clone(),
+    }
+}
+
+/// 供外部 TLS 桥接层调用：把已解密的连接交给标准 HTTP/1.1 请求处理器。
+pub fn serve_stream(stream: impl RawStream + 'static, handler: Arc<dyn Handler>) -> io::Result<()> {
+    serve_connection(StreamHandle::new(stream), handler)
+}
+
+pub fn serve_tcp_stream(stream: TcpStream, handler: Arc<dyn Handler>) -> io::Result<()> {
+    serve_stream(stream, handler)
+}
+
+fn serve_connection(stream: StreamHandle, handler: Arc<dyn Handler>) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = Vec::new();
@@ -943,10 +1216,9 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
         if let (Some(key), Some(connection)) = (websocket_key.clone(), handler.websocket(&request))
         {
             let pending = input.get(consumed..).unwrap_or_default().to_vec();
-            let writer = stream.try_clone()?;
             stream.write_all(&websocket_handshake(&key))?;
             stream.flush()?;
-            let sink = Arc::new(SocketSink::new(writer));
+            let sink = Arc::new(SocketSink::new(stream.clone()));
             let trait_sink: Arc<dyn WebSocketSink> = sink.clone();
             let initial = connection.start(trait_sink);
             let closed = write_frames(&sink, initial)?;
@@ -957,7 +1229,7 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
             return Ok(());
         }
         if websocket_key.is_none() {
-            if let Some(result) = handler.handle_stream(&request, &mut stream) {
+            if let Some(result) = handler.handle_stream(&request, &stream) {
                 result?;
                 return Ok(());
             }
@@ -974,7 +1246,8 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
                 None => encode_response(&Response::text(400, "400 Bad Request"), &method),
             }
         } else {
-            encode_response(&response, &method)
+            let compressed = compress_response_for_request(&request, &response);
+            encode_response(&compressed, &method)
         };
         stream.write_all(&encoded)?;
         stream.flush()?;
@@ -991,7 +1264,7 @@ fn serve_connection(mut stream: TcpStream, handler: Arc<dyn Handler>) -> io::Res
                         .any(|part| part.trim().eq_ignore_ascii_case("keep-alive"))
             });
         if !keep_alive {
-            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.shutdown();
             return Ok(());
         }
         if consumed >= input.len() {
@@ -1032,7 +1305,7 @@ fn write_frames(sink: &SocketSink, frames: Vec<WebSocketFrame>) -> io::Result<bo
 }
 
 fn serve_websocket(
-    mut stream: TcpStream,
+    stream: StreamHandle,
     sink: Arc<SocketSink>,
     connection: Arc<dyn WebSocketConnection>,
     mut pending: Vec<u8>,
@@ -1067,7 +1340,7 @@ fn serve_websocket(
                     let mut outgoing = connection.on_close();
                     outgoing.push(WebSocketFrame::Close { code, reason });
                     write_frames(&sink, outgoing)?;
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    let _ = stream.shutdown();
                     return Ok(());
                 }
                 ParsedWebSocketFrame::Data {
@@ -1127,7 +1400,7 @@ fn serve_websocket(
         });
     }
     write_frames(&sink, outgoing)?;
-    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = stream.shutdown();
     Ok(())
 }
 
@@ -1413,6 +1686,127 @@ mod tests {
     }
 
     #[test]
+    fn compress_body_gzip_and_br_roundtrip() {
+        let body = b"gately http compression roundtrip ".repeat(16);
+        let gzip = compress_body(CompressionEncoding::Gzip, &body).unwrap();
+        assert_eq!(&gzip[..2], &[0x1f, 0x8b]);
+        assert_eq!(decompress_gzip(&gzip).unwrap(), body);
+
+        let br = compress_body(CompressionEncoding::Br, &body).unwrap();
+        assert_eq!(decompress_br(&br).unwrap(), body);
+    }
+
+    #[test]
+    fn compress_body_handles_empty_and_large_payloads() {
+        for encoding in [CompressionEncoding::Br, CompressionEncoding::Gzip] {
+            let compressed = compress_body(encoding, &[]).unwrap();
+            let expanded = match encoding {
+                CompressionEncoding::Gzip => decompress_gzip(&compressed).unwrap(),
+                CompressionEncoding::Br => decompress_br(&compressed).unwrap(),
+            };
+            assert!(expanded.is_empty());
+        }
+
+        let large: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+        let gzip = compress_body(CompressionEncoding::Gzip, &large).unwrap();
+        assert_eq!(decompress_gzip(&gzip).unwrap(), large);
+        let br = compress_body(CompressionEncoding::Br, &large).unwrap();
+        assert_eq!(decompress_br(&br).unwrap(), large);
+    }
+
+    #[test]
+    fn compress_response_keeps_original_when_decision_false() {
+        let headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), "10".into()),
+            ("ETag".into(), "\"v1\"".into()),
+            ("Vary".into(), "Origin".into()),
+        ];
+        let body = b"0123456789".to_vec();
+        let decision = CompressionDecision {
+            compress: false,
+            vary_accept_encoding: true,
+            strip_content_length: true,
+            make_etag_weak: true,
+        };
+        let (out_headers, out_body) =
+            compress_response(CompressionEncoding::Br, decision, &headers, &body).unwrap();
+        assert_eq!(out_headers, headers);
+        assert_eq!(out_body, body);
+    }
+
+    #[test]
+    fn compress_response_updates_headers_for_both_encodings() {
+        let original = vec![b'a'; 512];
+        let base_headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), "512".into()),
+            ("ETag".into(), "\"v1\"".into()),
+            ("Vary".into(), "Origin".into()),
+        ];
+        let decision = CompressionDecision {
+            compress: true,
+            vary_accept_encoding: true,
+            strip_content_length: true,
+            make_etag_weak: true,
+        };
+
+        for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Br] {
+            let (headers, body) =
+                compress_response(encoding, decision, &base_headers, &original).unwrap();
+            assert_eq!(
+                header_value(&headers, "content-encoding"),
+                Some(encoding.as_str())
+            );
+            assert!(header_value(&headers, "content-length").is_none());
+            assert_eq!(header_value(&headers, "etag"), Some("W/\"v1\""));
+            assert!(header_value(&headers, "vary").is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+            }));
+            assert!(header_value(&headers, "vary").is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            }));
+            let expanded = match encoding {
+                CompressionEncoding::Gzip => decompress_gzip(&body).unwrap(),
+                CompressionEncoding::Br => decompress_br(&body).unwrap(),
+            };
+            assert_eq!(expanded, original);
+        }
+    }
+
+    #[test]
+    fn compress_response_keeps_weak_etag_and_existing_vary() {
+        let headers = vec![
+            ("ETag".into(), "W/\"v1\"".into()),
+            ("Vary".into(), "Origin, Accept-Encoding".into()),
+        ];
+        let decision = CompressionDecision {
+            compress: true,
+            vary_accept_encoding: true,
+            strip_content_length: true,
+            make_etag_weak: true,
+        };
+        let (out_headers, _) =
+            compress_response(CompressionEncoding::Gzip, decision, &headers, b"x").unwrap();
+        assert_eq!(header_value(&out_headers, "etag"), Some("W/\"v1\""));
+        assert_eq!(
+            header_value(&out_headers, "vary"),
+            Some("Origin, Accept-Encoding")
+        );
+        assert_eq!(
+            out_headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn parses_response_with_and_without_length() {
         let with_length =
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
@@ -1524,6 +1918,98 @@ mod tests {
         assert!(got.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(got.contains("content-length: 10\r\n"));
         assert!(got.ends_with("GET /hello"));
+    }
+
+    /// 通过真实 serve_connection 完成一次请求，返回原始响应字节流。
+    fn roundtrip(body: &str, request_head: &[u8]) -> Vec<u8> {
+        let owned = body.to_owned();
+        let runtime = Runtime::new();
+        let server = Server::bind_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(move |_request: &Request| Response::text(200, owned.clone())),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let running = Arc::clone(&runtime);
+        let thread = thread::spawn(move || server.run(&running).unwrap());
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request_head).unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).unwrap();
+        runtime.cancel();
+        thread.join().unwrap();
+        got
+    }
+
+    fn split_response(raw: &[u8]) -> (String, Vec<u8>) {
+        let split = raw.windows(4).position(|part| part == b"\r\n\r\n").unwrap() + 4;
+        (
+            String::from_utf8_lossy(&raw[..split]).into_owned(),
+            raw[split..].to_vec(),
+        )
+    }
+
+    #[test]
+    fn server_compresses_gzip_and_br_responses() {
+        let body = "gately compression payload ".repeat(40);
+        for (offer, expected) in [("gzip", "gzip"), ("br", "br")] {
+            let request = format!(
+                "GET /api/data HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {offer}\r\n\r\n"
+            );
+            let raw = roundtrip(&body, request.as_bytes());
+            let (head, compressed) = split_response(&raw);
+            let lower = head.to_ascii_lowercase();
+            assert!(
+                lower.contains(&format!("content-encoding: {expected}\r\n")),
+                "missing content-encoding for {expected}: {head}"
+            );
+            assert!(
+                lower.contains("vary: accept-encoding"),
+                "missing vary for {expected}: {head}"
+            );
+            let decoded = if expected == "gzip" {
+                decompress_gzip(&compressed).unwrap()
+            } else {
+                decompress_br(&compressed).unwrap()
+            };
+            assert_eq!(decoded, body.as_bytes());
+        }
+    }
+
+    #[test]
+    fn server_skips_compression_without_accept_encoding_or_q_zero() {
+        let body = "gately compression payload ".repeat(40);
+        for header in [None, Some("gzip;q=0, br;q=0")] {
+            let accept = header
+                .map(|value| format!("Accept-Encoding: {value}\r\n"))
+                .unwrap_or_default();
+            let request = format!("GET /api/data HTTP/1.1\r\nHost: localhost\r\n{accept}\r\n");
+            let raw = roundtrip(&body, request.as_bytes());
+            let (head, got_body) = split_response(&raw);
+            assert!(
+                !head.to_ascii_lowercase().contains("content-encoding:"),
+                "unexpected compression: {head}"
+            );
+            assert_eq!(got_body, body.as_bytes());
+        }
+    }
+
+    #[test]
+    fn server_skips_compression_for_head() {
+        let body = "gately compression payload ".repeat(40);
+        let request =
+            b"HEAD /api/data HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n";
+        let raw = roundtrip(&body, request);
+        let (head, got_body) = split_response(&raw);
+        assert!(
+            !head.to_ascii_lowercase().contains("content-encoding:"),
+            "HEAD response was compressed: {head}"
+        );
+        assert!(
+            got_body.is_empty(),
+            "HEAD response wrote a body: {got_body:?}"
+        );
     }
 
     #[test]

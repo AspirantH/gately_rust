@@ -4,9 +4,68 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Component;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::runtime::CustomPageReport;
+
+/// 对应 Go `internal/fsperm/protect.go` 的保存期目录校验。
+/// 用 `#[path]` 指向同级文件，避免改动禁止触碰的 `lib.rs`。
+#[path = "fsperm.rs"]
+pub(crate) mod fsperm;
+
+static RANDOM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 对应 Go `randomToken`：16 字节随机数的十六进制编码，共 32 个字符。
+/// 随机数源不可用时退回时间加序号，保证不会生成可预测的重复短 key。
+pub fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = RANDOM_SEQ.fetch_add(1, Ordering::Relaxed);
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+    hex::encode(bytes)
+}
+
+/// 对应 Go `fsperm.MkdirAll` + `WriteFile` + `os.Rename` 的受保护目录写入。
+/// 先确认目标位于已登记的配置目录内，再以 0700/0600 权限原子替换，避免把错误页写成缓存。
+pub fn write_protected_cache(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("缓存路径无效: {}", path.display()))?;
+    if fsperm::inside(parent).is_none() {
+        return Err(format!(
+            "缓存目录 {} 不在受保护的配置目录内",
+            parent.display()
+        ));
+    }
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, data).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error.to_string())
+        }
+    }
+}
 
 /// 与 Go `crud.SecretMask` 一致。
 pub const SECRET_MASK: &str = "********";
@@ -967,7 +1026,7 @@ impl Site {
         }
     }
 
-    /// Go `Site.validateProxyExtras`（正则有效性因不新增 crate 暂不校验）。
+    /// Go `Site.validateProxyExtras`。
     fn validate_proxy_extras(&mut self) -> Result<(), String> {
         self.fill_proxy_defaults();
         if !matches!(
@@ -1023,7 +1082,7 @@ impl Site {
         }
         for rewrite in &mut self.rewrites {
             rewrite.pattern = rewrite.pattern.trim().to_owned();
-            if rewrite.pattern.is_empty() {
+            if rewrite.pattern.is_empty() || regex::Regex::new(&rewrite.pattern).is_err() {
                 return Err(format!(
                     "重写规则 {:?} 不是有效的正则表达式",
                     rewrite.pattern
@@ -1407,6 +1466,29 @@ impl Site {
         if !self.share_links.is_empty() && !has_auth {
             return Err("分享链接用于绕过认证，请先启用基本认证、网页认证或转发认证".into());
         }
+        let mut keys: HashSet<String> = HashSet::new();
+        let mut tokens: HashSet<String> = HashSet::new();
+        for link in &mut self.share_links {
+            link.name = link.name.trim().to_owned();
+            if link.key.is_empty() || keys.contains(&link.key) {
+                link.key = random_token()[..8].to_owned();
+            }
+            keys.insert(link.key.clone());
+            if link.token.chars().count() < 16 {
+                link.token = random_token();
+            }
+            if tokens.contains(&link.token) {
+                return Err(format!("分享链接 {} 的令牌重复", link.name));
+            }
+            tokens.insert(link.token.clone());
+            if link.max_uses < 0 {
+                return Err("可用次数不能为负数".into());
+            }
+            link.path_prefix = link.path_prefix.trim().to_owned();
+            if !link.path_prefix.is_empty() && !link.path_prefix.starts_with('/') {
+                return Err(format!("分享链接路径 {:?} 需以 / 开头", link.path_prefix));
+            }
+        }
         Ok(())
     }
 
@@ -1480,7 +1562,16 @@ impl Site {
                     return Err("请选择导航面板".into());
                 }
             }
-            TYPE_STATIC => {}
+            TYPE_STATIC => {
+                if !std::path::Path::new(&self.root).is_absolute() {
+                    return Err("静态文件目录需为绝对路径".into());
+                }
+                fsperm::check_exposable(&self.root)?;
+                self.not_found_page = self.not_found_page.trim().to_owned();
+                if self.not_found_page.contains("..") {
+                    return Err("404 页面需为站点目录内的相对路径".into());
+                }
+            }
             TYPE_CLOSE => return Ok(()),
             other => return Err(format!("未知的站点类型 {other:?}")),
         }
@@ -1986,16 +2077,19 @@ impl IPList {
     pub fn validate(&mut self) -> Result<(), String> {
         self.name = self.name.trim().to_owned();
         if self.name.is_empty() {
-            return Err("列表名称不能为空".into());
+            return Err("名称不能为空".into());
         }
-        if !self.url.is_empty()
-            && !self.url.starts_with("http://")
-            && !self.url.starts_with("https://")
-        {
-            return Err("列表地址必须是 http/https URL".into());
+        self.url = self.url.trim().to_owned();
+        if !self.url.starts_with("http://") && !self.url.starts_with("https://") {
+            return Err("下载地址需以 http(s):// 开头".into());
         }
-        if !(0..=8760).contains(&self.refresh_hours) {
-            return Err("刷新间隔无效".into());
+        self.proxy = normalize_proxy(&self.proxy);
+        validate_proxy(&self.proxy)?;
+        if self.refresh_hours == 0 {
+            self.refresh_hours = 24;
+        }
+        if !(1..=720).contains(&self.refresh_hours) {
+            return Err("刷新间隔应为 1~720 小时".into());
         }
         Ok(())
     }
@@ -2896,6 +2990,39 @@ mod tests {
     }
 
     #[test]
+    fn site_static_root_checks_fsperm_on_save() {
+        let base = std::env::temp_dir().join(format!(
+            "gately-static-fsperm-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let conf = base.join("conf");
+        fsperm::protect(&conf.to_string_lossy());
+        let outside = base.join("site");
+
+        let mut site = Site {
+            type_: TYPE_STATIC.into(),
+            root: "relative/site".into(),
+            ..Site::default()
+        };
+        assert_eq!(site.validate().unwrap_err(), "静态文件目录需为绝对路径");
+
+        site.root = conf.join("public").to_string_lossy().into_owned();
+        assert!(site.validate().unwrap_err().contains("配置目录"));
+
+        site.root = outside.to_string_lossy().into_owned();
+        site.not_found_page = "../secret.html".into();
+        assert_eq!(
+            site.validate().unwrap_err(),
+            "404 页面需为站点目录内的相对路径"
+        );
+
+        site.not_found_page = " 404.html ".into();
+        site.validate().unwrap();
+        assert_eq!(site.not_found_page, "404.html");
+    }
+
+    #[test]
     fn site_auth_requires_users_and_validates_oauth_entries() {
         let mut site = auth_site();
         site.basic_auth = true;
@@ -3752,6 +3879,39 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_regex_validation_matches_go() {
+        use regex::Regex;
+
+        let mut invalid = auth_site();
+        invalid.rewrites.push(Rewrite {
+            pattern: "([a-z".into(),
+            to: "/new".into(),
+            ..Rewrite::default()
+        });
+        assert_eq!(
+            invalid.validate().unwrap_err(),
+            "重写规则 \"([a-z\" 不是有效的正则表达式"
+        );
+
+        for pattern in [
+            "^/api/(.*)$",
+            "/old",
+            r"^/(?:a|b)\d+$",
+            r"^(?<name>[a-z]+)/?$",
+            "^/x{1,3}$",
+        ] {
+            assert!(Regex::new(pattern).is_ok(), "{pattern}");
+            let mut site = auth_site();
+            site.rewrites.push(Rewrite {
+                pattern: pattern.into(),
+                to: "/new".into(),
+                ..Rewrite::default()
+            });
+            site.validate().unwrap_or_else(|e| panic!("{pattern}: {e}"));
+        }
+    }
+
+    #[test]
     fn site_files_robots_validation_matches_go() {
         let mut site = auth_site();
         site.robots = " custom ".into();
@@ -4015,6 +4175,85 @@ mod tests {
             share.validate().unwrap_err(),
             "分享链接用于绕过认证，请先启用基本认证、网页认证或转发认证"
         );
+    }
+
+    #[test]
+    fn iplist_validate_defaults_and_proxy_match_go() {
+        let mut list = IPList {
+            name: " trusted ".into(),
+            url: " https://example.com/list.txt ".into(),
+            proxy: " Direct ".into(),
+            ..IPList::default()
+        };
+        list.validate().unwrap();
+        assert_eq!(list.name, "trusted");
+        assert_eq!(list.url, "https://example.com/list.txt");
+        assert_eq!(list.proxy, "direct");
+        assert_eq!(list.refresh_hours, 24);
+
+        let mut bad = IPList {
+            name: "x".into(),
+            url: "ftp://example.com".into(),
+            ..IPList::default()
+        };
+        assert_eq!(bad.validate().unwrap_err(), "下载地址需以 http(s):// 开头");
+
+        let mut bad_hours = IPList {
+            name: "x".into(),
+            url: "https://example.com".into(),
+            refresh_hours: 721,
+            ..IPList::default()
+        };
+        assert_eq!(bad_hours.validate().unwrap_err(), "刷新间隔应为 1~720 小时");
+    }
+
+    #[test]
+    fn share_links_generate_keys_and_tokens_and_validate_like_go() {
+        let mut site = auth_site();
+        site.basic_auth = true;
+        site.users = vec!["alice:secret".into()];
+        site.share_links = vec![
+            ShareLink {
+                name: " a ".into(),
+                ..ShareLink::default()
+            },
+            ShareLink {
+                name: "b".into(),
+                key: "a".into(),
+                token: "aaaaaaaaaaaaaaaaaaaa".into(),
+                ..ShareLink::default()
+            },
+        ];
+        site.validate().unwrap();
+        assert_eq!(site.share_links[0].name, "a");
+        assert_eq!(site.share_links[0].key.len(), 8);
+        assert_eq!(site.share_links[0].token.len(), 32);
+        assert_ne!(site.share_links[0].key, site.share_links[1].key);
+        assert_eq!(site.share_links[1].key, "a");
+        assert_eq!(site.share_links[1].token.len(), 20);
+
+        let mut duplicate_token = site.clone();
+        duplicate_token.share_links[1].token = duplicate_token.share_links[0].token.clone();
+        assert_eq!(
+            duplicate_token.validate().unwrap_err(),
+            "分享链接 b 的令牌重复"
+        );
+
+        let mut negative = site.clone();
+        negative.share_links[0].max_uses = -1;
+        assert_eq!(negative.validate().unwrap_err(), "可用次数不能为负数");
+
+        let mut bad_path = site.clone();
+        bad_path.share_links[0].path_prefix = "docs".into();
+        assert_eq!(
+            bad_path.validate().unwrap_err(),
+            "分享链接路径 \"docs\" 需以 / 开头"
+        );
+
+        let mut trimmed_path = site.clone();
+        trimmed_path.share_links[0].path_prefix = " /docs/ ".into();
+        trimmed_path.validate().unwrap();
+        assert_eq!(trimmed_path.share_links[0].path_prefix, "/docs/");
     }
 
     #[test]

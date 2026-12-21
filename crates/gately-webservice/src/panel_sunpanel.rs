@@ -1,18 +1,22 @@
 //! Sun-Panel 导出文件到导航面板链接的转换。
 //!
-//! 仅处理 1.x/2.x 的 JSON 导出；2.x 的 zip 导出需要解包与图片嗅探，受无第三方依赖约束暂不支持。
-//! 转换只产生响应数据，不写入面板配置，与 Go 侧 `handlePanelSunPanel` 的行为一致。
+//! 支持 1.x 的 JSON 导出与 2.x 的 zip 导出（含内联图片），对应 Go
+//! `internal/modules/webservice/panel_sunpanel.go`。转换只产生响应数据，不写入面板配置。
 
 use crate::config::PanelLink;
 use gately_module::{Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
 const MAX_SUNPANEL_UPLOAD: usize = 16 << 20;
 const MAX_SUNPANEL_JSON: usize = 4 << 20;
+const MAX_SUNPANEL_ZIP_ENTRIES: usize = 4096;
+/// 与 Go `sunPanelImageMax` 一致：base64 与 data URL 前缀后不超过图标上限。
+const SUNPANEL_IMAGE_MAX: usize = (MAX_PANEL_ICON_LEN - 64) / 4 * 3;
 const MAX_PANEL_LINKS: usize = 500;
 const MAX_PANEL_NAME_LEN: usize = 64;
 const MAX_PANEL_TEXT_LEN: usize = 200;
@@ -37,6 +41,7 @@ const NOTE_BAD_ALT: &str = "badAlt";
 const NOTE_TOO_MANY_ALTS: &str = "tooManyAlts";
 const NOTE_CREDENTIALS: &str = "credentials";
 const NOTE_ICON_MISSING: &str = "iconMissing";
+const NOTE_ICON_TOO_LARGE: &str = "iconTooLarge";
 const NOTE_ICON_BAD: &str = "iconBad";
 const NOTE_ICONS_TOTAL: &str = "iconsTotal";
 const NOTE_TRUNCATED: &str = "truncated";
@@ -205,12 +210,157 @@ struct Card {
     sort: i64,
 }
 
+/// ZIP 中央目录中的一项；偏移均相对上传文件开头。
+#[derive(Debug, Clone)]
+struct ZipEntry {
+    name: String,
+    method: u16,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    data_offset: usize,
+}
+
+impl ZipEntry {
+    fn base_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
+    fn is_dir(&self) -> bool {
+        self.name.ends_with('/')
+    }
+}
+
+/// 手工解析的 ZIP：只依赖 central directory 与 local header，不信任头部记录的大小。
+#[derive(Debug)]
+struct ZipArchive {
+    data: Vec<u8>,
+    entries: Vec<ZipEntry>,
+}
+
+impl ZipArchive {
+    fn parse(data: &[u8]) -> Result<Self, String> {
+        let broken = || "zip 文件已损坏，无法读取".to_owned();
+        let eocd = find_eocd(data).ok_or_else(broken)?;
+        let count = read_u16(data, eocd + 10) as usize;
+        let cd_size = read_u32(data, eocd + 12) as usize;
+        let cd_offset = read_u32(data, eocd + 16) as usize;
+        if cd_offset
+            .checked_add(cd_size)
+            .is_none_or(|end| end > data.len())
+        {
+            return Err(broken());
+        }
+        let mut cursor = cd_offset;
+        let mut entries = Vec::with_capacity(count.min(MAX_SUNPANEL_ZIP_ENTRIES + 1));
+        for _ in 0..count {
+            if data.get(cursor..cursor + 4) != Some(b"PK\x01\x02") {
+                return Err(broken());
+            }
+            let method = read_u16(data, cursor + 10);
+            let compressed_size = read_u32(data, cursor + 20) as usize;
+            let uncompressed_size = read_u32(data, cursor + 24) as usize;
+            let name_len = read_u16(data, cursor + 28) as usize;
+            let extra_len = read_u16(data, cursor + 30) as usize;
+            let comment_len = read_u16(data, cursor + 32) as usize;
+            let local_offset = read_u32(data, cursor + 42) as usize;
+            let name_start = cursor + 46;
+            let name_end = name_start.saturating_add(name_len);
+            if name_end > data.len() {
+                return Err(broken());
+            }
+            let name = String::from_utf8_lossy(&data[name_start..name_end]).into_owned();
+            cursor = name_end
+                .saturating_add(extra_len)
+                .saturating_add(comment_len);
+            if cursor > data.len()
+                || data.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04")
+            {
+                return Err(broken());
+            }
+            let local_name_len = read_u16(data, local_offset + 26) as usize;
+            let local_extra_len = read_u16(data, local_offset + 28) as usize;
+            let data_offset = local_offset
+                .saturating_add(30)
+                .saturating_add(local_name_len)
+                .saturating_add(local_extra_len);
+            if data_offset
+                .checked_add(compressed_size)
+                .is_none_or(|end| end > data.len())
+            {
+                return Err(broken());
+            }
+            entries.push(ZipEntry {
+                name,
+                method,
+                compressed_size,
+                uncompressed_size,
+                data_offset,
+            });
+        }
+        Ok(Self {
+            data: data.to_vec(),
+            entries,
+        })
+    }
+
+    /// 解压一项；超过 limit 时报错，deflate 流也按 limit+1 限流防止压缩炸弹。
+    fn read(&self, entry: &ZipEntry, limit: usize) -> Result<Vec<u8>, String> {
+        let name = entry.base_name();
+        if entry.uncompressed_size > limit {
+            return Err(format!("{name} 过大"));
+        }
+        let compressed = &self.data[entry.data_offset..entry.data_offset + entry.compressed_size];
+        let mut out = Vec::with_capacity(entry.uncompressed_size.min(limit));
+        match entry.method {
+            0 => out.extend_from_slice(compressed),
+            8 => {
+                let decoder = flate2::read::DeflateDecoder::new(compressed);
+                let mut limited = decoder.take((limit + 1) as u64);
+                limited
+                    .read_to_end(&mut out)
+                    .map_err(|_| format!("无法读取 {name}"))?;
+            }
+            _ => return Err(format!("无法读取 {name}")),
+        }
+        if out.len() > limit {
+            return Err(format!("{name} 过大"));
+        }
+        Ok(out)
+    }
+}
+
+fn find_eocd(data: &[u8]) -> Option<usize> {
+    if data.len() < 22 {
+        return None;
+    }
+    let start = data.len().saturating_sub(22 + 65535);
+    (start..=data.len() - 22).rev().find(|&index| {
+        &data[index..index + 4] == b"PK\x05\x06"
+            && index + 22 + read_u16(data, index + 20) as usize == data.len()
+    })
+}
+
+fn read_u16(data: &[u8], offset: usize) -> u16 {
+    let bytes = data.get(offset..offset + 2).unwrap_or(&[0, 0]);
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+fn read_u32(data: &[u8], offset: usize) -> u32 {
+    let bytes = data.get(offset..offset + 4).unwrap_or(&[0, 0, 0, 0]);
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
 #[derive(Debug)]
 struct Converter {
     res: SunPanelImportResult,
     base_url: Option<String>,
     link_seen: usize,
     inline_total: usize,
+    /// 2.x 导出的 zip 与图片目录（按文件名索引）。
+    zip: Option<ZipArchive>,
+    images: HashMap<String, usize>,
+    images_dir: String,
+    cache: HashMap<String, String>,
 }
 
 impl Converter {
@@ -225,12 +375,16 @@ impl Converter {
             base_url,
             link_seen: 0,
             inline_total: 0,
+            zip: None,
+            images: HashMap::new(),
+            images_dir: String::new(),
+            cache: HashMap::new(),
         })
     }
 
     fn read(&mut self, data: &[u8]) -> Result<Vec<Group>, String> {
         if data.starts_with(b"PK\x03\x04") {
-            return Err("当前仅支持 Sun-Panel JSON 导出，不支持 zip 文件".into());
+            return self.read_zip(data);
         }
         if data.len() > MAX_SUNPANEL_JSON {
             return Err(format!("配置文件不能超过 {} MB", MAX_SUNPANEL_JSON >> 20));
@@ -251,6 +405,45 @@ impl Converter {
             return Err(UNRECOGNIZED.to_owned());
         }
         self.read_v1(data)
+    }
+
+    /// 解析 2.x 导出的 zip：读取 config.json（或分享包 share.config.json），登记图片目录中的文件。
+    fn read_zip(&mut self, data: &[u8]) -> Result<Vec<Group>, String> {
+        let zip = ZipArchive::parse(data)?;
+        if zip.entries.len() > MAX_SUNPANEL_ZIP_ENTRIES {
+            return Err(format!(
+                "zip 中的文件过多（超过 {MAX_SUNPANEL_ZIP_ENTRIES} 个）"
+            ));
+        }
+        let config = zip
+            .entries
+            .iter()
+            .position(|entry| entry.name == "config.json")
+            .or_else(|| {
+                zip.entries
+                    .iter()
+                    .position(|entry| entry.name == "share.config.json")
+            })
+            .ok_or_else(|| "zip 中没有 config.json，请上传 Sun-Panel“导出”得到的文件".to_owned())?;
+        let raw = zip.read(&zip.entries[config], MAX_SUNPANEL_JSON)?;
+        let groups = self.read_v2(&raw)?;
+        let dir = self.images_dir.trim_matches('/');
+        if !dir.is_empty() {
+            for (index, entry) in zip.entries.iter().enumerate() {
+                if entry.is_dir() {
+                    continue;
+                }
+                let parent = entry.name.rsplit_once('/').map_or("", |(parent, _)| parent);
+                if parent != dir {
+                    continue;
+                }
+                self.images
+                    .entry(entry.base_name().to_owned())
+                    .or_insert(index);
+            }
+        }
+        self.zip = Some(zip);
+        Ok(groups)
     }
 
     fn read_v1(&mut self, data: &[u8]) -> Result<Vec<Group>, String> {
@@ -312,6 +505,7 @@ impl Converter {
         }
         self.res.format = "v2".into();
         self.res.app_version = truncate_runes(&v.app_version, 32);
+        self.images_dir = v.func_config.icon_images_path;
         let mut groups = Vec::with_capacity(v.icons.len());
         for group in v.icons {
             let mut converted = Group {
@@ -570,8 +764,23 @@ impl Converter {
             self.fallback(link, NOTE_ICON_BAD, group, label, &truncate_runes(src, 200));
             return;
         }
-        if let Some(base) = self.base_url.clone() {
-            let full = format!("{base}{}", path_clean(src));
+        let base = src.rsplit('/').next().unwrap_or(src);
+        if let Some(index) = self.images.get(base).copied() {
+            match self.inline_entry(index) {
+                Ok(icon) => {
+                    link.icon = icon;
+                    self.res.icons.inline += 1;
+                    return;
+                }
+                Err(kind) if self.base_url.is_none() => {
+                    self.fallback(link, &kind, group, label, base);
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(base_url) = self.base_url.clone() {
+            let full = format!("{base_url}{}", path_clean(src));
             if validate_http_icon(&full) {
                 link.icon = full;
                 self.res.icons.remote += 1;
@@ -585,6 +794,47 @@ impl Converter {
             label,
             &truncate_runes(src, 200),
         );
+    }
+
+    /// 读取 zip 中的图片并转为 data URL；同一张图片被多张卡片引用时复用缓存但各计一次总量。
+    fn inline_entry(&mut self, index: usize) -> Result<String, String> {
+        let entry = {
+            let Some(zip) = self.zip.as_ref() else {
+                return Err(NOTE_ICON_BAD.to_owned());
+            };
+            zip.entries[index].clone()
+        };
+        if let Some(icon) = self.cache.get(&entry.name) {
+            if icon.is_empty() {
+                return Err(NOTE_ICON_BAD.to_owned());
+            }
+            if self.inline_total + icon.len() > MAX_PANEL_ICONS_TOTAL {
+                return Err(NOTE_ICONS_TOTAL.to_owned());
+            }
+            self.inline_total += icon.len();
+            return Ok(icon.clone());
+        }
+        if entry.uncompressed_size > SUNPANEL_IMAGE_MAX {
+            return Err(NOTE_ICON_TOO_LARGE.to_owned());
+        }
+        let bytes = {
+            let Some(zip) = self.zip.as_ref() else {
+                return Err(NOTE_ICON_BAD.to_owned());
+            };
+            zip.read(&entry, SUNPANEL_IMAGE_MAX)
+                .map_err(|_| NOTE_ICON_TOO_LARGE.to_owned())?
+        };
+        let Some(mime) = sniff_icon_mime(&entry.name, &bytes) else {
+            self.cache.insert(entry.name, String::new());
+            return Err(NOTE_ICON_BAD.to_owned());
+        };
+        let icon = format!("data:{mime};base64,{}", base64_standard(&bytes));
+        if self.inline_total + icon.len() > MAX_PANEL_ICONS_TOTAL {
+            return Err(NOTE_ICONS_TOTAL.to_owned());
+        }
+        self.cache.insert(entry.name, icon.clone());
+        self.inline_total += icon.len();
+        Ok(icon)
     }
 
     fn fallback(
@@ -670,6 +920,60 @@ fn version_text(value: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// 按内容嗅探图片 MIME（不信任扩展名）；SVG 无法按魔数识别，要求 .svg 且含 <svg 标签。
+fn sniff_icon_mime(name: &str, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 4
+        && (&bytes[..4] == b"\x00\x00\x01\x00" || &bytes[..4] == b"\x00\x00\x02\x00")
+    {
+        return Some("image/x-icon");
+    }
+    let is_svg = name
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        && std::str::from_utf8(bytes).is_ok()
+        && String::from_utf8_lossy(bytes)
+            .to_ascii_lowercase()
+            .contains("<svg");
+    is_svg.then_some("image/svg+xml")
+}
+
+fn base64_standard(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let value = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((value >> 18) & 63) as usize] as char);
+        out.push(TABLE[((value >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((value >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(value & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn truncate_runes(value: &str, limit: usize) -> String {
@@ -1394,6 +1698,77 @@ mod tests {
         body
     }
 
+    /// 自生成最小 ZIP，覆盖 stored 与 deflate 两种压缩方式。
+    fn build_zip(entries: &[(&str, Vec<u8>, bool)]) -> Vec<u8> {
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data, deflate) in entries {
+            let offset = out.len() as u32;
+            let compressed = if *deflate {
+                let mut encoder = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(data).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                data.clone()
+            };
+            let method = if *deflate { 8u16 } else { 0u16 };
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&compressed);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn v2_config(images_path: &str, icon_src: &str) -> Vec<u8> {
+        format!(
+            r#"{{"name":"Sun-Panel-Config","version":"2.0.2","appVersion":"2.0.2","funcConfig":{{"iconImagesPath":"{images_path}"}},"icons":[{{"title":"APP","sort":0,"items":[{{"title":"Picture","sort":1,"description":"图片","cardData":{{"icon":{{"type":2,"src":"{icon_src}","text":""}},"openMethod":1,"url":"https://nas.example.com"}}}}]}}]}}"#
+        )
+        .into_bytes()
+    }
+
     #[test]
     fn v13_real_export_matches_go_semantics() {
         let result = convert_sun_panel(FIXTURE.as_bytes(), "").unwrap();
@@ -1493,6 +1868,78 @@ mod tests {
         assert_eq!(link.alts.len(), 1);
         assert_eq!(link.alts[0]["name"], "IPv6");
         assert_eq!(link.alts[0]["url"], "https://[2001:db8::5]:9443");
+    }
+
+    #[test]
+    fn v2_zip_inlines_deflate_and_stored_images() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+        let config = v2_config("/uploads/2026/11/17", "/uploads/2026/11/17/logo.png");
+        let zip = build_zip(&[
+            ("config.json", config, true),
+            ("uploads/2026/11/17/logo.png", png.to_vec(), true),
+            (
+                "uploads/2026/11/17/other.gif",
+                b"GIF89a\x01\x00\x01\x00".to_vec(),
+                false,
+            ),
+        ]);
+        let result = convert_sun_panel(&zip, "").unwrap();
+        assert_eq!(result.format, "v2");
+        assert_eq!(result.total, 1);
+        assert_eq!(result.icons.inline, 1);
+        let link = find_link(&result, "Picture");
+        let prefix = "data:image/png;base64,";
+        assert!(link.icon.starts_with(prefix), "{}", link.icon);
+        let payload = link.icon.strip_prefix(prefix).unwrap();
+        let decoded = base64url_decode_standard(payload);
+        assert_eq!(decoded, png);
+    }
+
+    #[test]
+    fn v2_zip_share_config_and_bad_image_fallback() {
+        let config = v2_config("/images", "/images/icon.png");
+        let zip = build_zip(&[
+            ("share.config.json", config.clone(), false),
+            ("images/icon.png", b"not an image".to_vec(), true),
+        ]);
+        let result = convert_sun_panel(&zip, "").unwrap();
+        assert_eq!(result.format, "v2");
+        let link = find_link(&result, "Picture");
+        assert_eq!(link.icon, "");
+        assert_eq!(result.icons.fallback, 1);
+        assert!(result
+            .notes
+            .iter()
+            .any(|note| note.kind == NOTE_ICON_BAD && note.value == "icon.png"));
+
+        let zip = build_zip(&[("share.config.json", config, false)]);
+        let result = convert_sun_panel(&zip, "http://192.168.1.10:3002").unwrap();
+        assert_eq!(
+            find_link(&result, "Picture").icon,
+            "http://192.168.1.10:3002/images/icon.png"
+        );
+        assert_eq!(result.icons.remote, 1);
+    }
+
+    #[test]
+    fn v2_zip_errors_match_go() {
+        assert_eq!(
+            convert_sun_panel(b"PK\x03\x04broken", "").unwrap_err(),
+            "zip 文件已损坏，无法读取"
+        );
+        let zip = build_zip(&[("notes.txt", b"hello".to_vec(), false)]);
+        assert_eq!(
+            convert_sun_panel(&zip, "").unwrap_err(),
+            "zip 中没有 config.json，请上传 Sun-Panel“导出”得到的文件"
+        );
+    }
+
+    fn base64url_decode_standard(payload: &str) -> Vec<u8> {
+        let url_safe = payload
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_");
+        gately_core::crypto::base64url_decode(&url_safe).unwrap()
     }
 
     #[test]

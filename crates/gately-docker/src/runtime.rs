@@ -109,6 +109,7 @@ struct State {
     collect_cancel: Arc<AtomicBool>,
     collect_started: bool,
     client: Option<Client>,
+    event_watcher: Option<EventWatcher>,
     initialized: bool,
     started: bool,
     stopped: bool,
@@ -3571,27 +3572,42 @@ impl ModuleTrait for Module {
         if runtime.is_cancelled() {
             return Err(ModuleError("runtime cancelled".into()));
         }
-        let cancel = {
+        let host = {
             let mut state = Self::lock(&self.state);
             state.started = true;
             state.stopped = false;
-            if state.collect_started {
-                return Ok(());
-            }
-            state.collect_started = true;
-            state.collect_cancel.store(false, Ordering::SeqCst);
-            Arc::clone(&state.collect_cancel)
+            normalize_docker_host(&state.settings.host).unwrap_or_else(|_| DEFAULT_HOST.to_string())
         };
-        let state = Arc::clone(&self.state);
-        thread::spawn(move || collect_self_upgrades(&state, &cancel));
+        {
+            let mut state = Self::lock(&self.state);
+            if !state.collect_started {
+                state.collect_started = true;
+                state.collect_cancel.store(false, Ordering::SeqCst);
+                let cancel = Arc::clone(&state.collect_cancel);
+                let state = Arc::clone(&self.state);
+                thread::spawn(move || collect_self_upgrades(&state, &cancel));
+            }
+        }
+        // 事件订阅在后台线程中进行：无配置或 Engine 不可达时不影响模块启动。
+        let needs_watcher = Self::lock(&self.state).event_watcher.is_none();
+        if needs_watcher {
+            let watcher = EventWatcher::start(&host);
+            Self::lock(&self.state).event_watcher = Some(watcher);
+        }
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), ModuleError> {
-        let mut state = Self::lock(&self.state);
-        state.started = false;
-        state.stopped = true;
-        state.collect_cancel.store(true, Ordering::SeqCst);
+        let watcher = {
+            let mut state = Self::lock(&self.state);
+            state.started = false;
+            state.stopped = true;
+            state.collect_cancel.store(true, Ordering::SeqCst);
+            state.event_watcher.take()
+        };
+        if let Some(mut watcher) = watcher {
+            watcher.stop();
+        }
         Ok(())
     }
 
@@ -3809,6 +3825,19 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("task {id} did not finish");
+    }
+
+    #[test]
+    fn module_start_stop_wires_event_watcher_without_blocking() {
+        let dir = temp_dir("watcher-lifecycle");
+        let mut module = module(&dir);
+        let runtime = Runtime::new();
+        // 缺省 unix socket 在 Windows 上不可达，但启动不能被阻塞或失败。
+        module.start(&runtime).expect("start");
+        assert!(Module::lock(&module.state).event_watcher.is_some());
+        module.stop().expect("stop");
+        assert!(Module::lock(&module.state).event_watcher.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

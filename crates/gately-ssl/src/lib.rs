@@ -20,14 +20,102 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ID: &str = "ssl";
 const TITLE: &str = "SSL 证书";
 const MAX_GROUP_LEN: usize = 64;
 const MAX_BATCH: usize = 500;
+
+#[derive(Debug, Clone)]
+struct PublishedCert {
+    domains: Vec<String>,
+    cert_pem: String,
+    key_pem: String,
+}
+
+static TLS_CERTS: OnceLock<Mutex<Vec<PublishedCert>>> = OnceLock::new();
+
+fn tls_registry() -> &'static Mutex<Vec<PublishedCert>> {
+    TLS_CERTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 供 webservice TLS 监听器读取当前可用证书；由 SSL 模块初始化与保存时发布。
+pub fn publish_tls_certs(certs: &[Cert]) {
+    let published: Vec<PublishedCert> = certs
+        .iter()
+        .filter(|cert| cert.enable && !cert.cert_pem.is_empty() && !cert.key_pem.is_empty())
+        .map(|cert| PublishedCert {
+            domains: cert
+                .acme
+                .domains
+                .iter()
+                .map(|domain| domain.trim().to_ascii_lowercase())
+                .filter(|domain| !domain.is_empty())
+                .collect(),
+            cert_pem: cert.cert_pem.clone(),
+            key_pem: cert.key_pem.clone(),
+        })
+        .collect();
+    let mut registry = tls_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *registry = published;
+}
+
+fn matches_domain(name: &str, domain: &str) -> bool {
+    if let Some(suffix) = domain.strip_prefix("*.") {
+        match name.strip_suffix(suffix) {
+            Some(prefix) => !prefix.is_empty() && !prefix.contains('.'),
+            None => false,
+        }
+    } else {
+        name == domain
+    }
+}
+
+/// 按 SNI 选择证书：先精确域名，再单标签 `*.example.com` 通配；不匹配则不提供证书。
+/// 与 Go `GetCertificate` 一致，默认站点不会成为证书兜底。
+pub fn tls_identity_for(server_name: &str) -> Option<(String, String)> {
+    let name = server_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let registry = tls_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let cert = registry
+        .iter()
+        .find(|cert| cert.domains.iter().any(|domain| domain == &name))
+        .or_else(|| {
+            registry.iter().find(|cert| {
+                cert.domains
+                    .iter()
+                    .any(|domain| matches_domain(&name, domain))
+            })
+        })?;
+    Some((cert.cert_pem.clone(), cert.key_pem.clone()))
+}
+
+/// 客户端不带 SNI 时按本地监听 IP 匹配证书，找不到再退到第一张 IP 证书。
+pub fn tls_identity_for_no_sni(local_ip: IpAddr) -> Option<(String, String)> {
+    let registry = tls_registry()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let is_ip = |domain: &String| domain.parse::<IpAddr>().is_ok();
+    let local = local_ip.to_string();
+    let cert = registry
+        .iter()
+        .find(|cert| cert.domains.iter().any(|domain| domain == &local))
+        .or_else(|| registry.iter().find(|cert| cert.domains.iter().any(is_ip)))?;
+    Some((cert.cert_pem.clone(), cert.key_pem.clone()))
+}
 
 #[derive(Default)]
 struct State {
@@ -74,6 +162,7 @@ impl Module {
         let Some(store) = &state.store else {
             return Ok(());
         };
+        publish_tls_certs(&state.cfg.certs);
         let mut bytes = serde_json::to_vec_pretty(&state.cfg).map_err(|error| error.to_string())?;
         bytes.push(b'\n');
         store.save_raw(ID, &bytes).map_err(|error| error.0)
@@ -550,6 +639,7 @@ impl ModuleTrait for Module {
         state.store = Some(store);
         state.logs = Some(Arc::clone(&env.logs));
         state.cfg = cfg;
+        publish_tls_certs(&state.cfg.certs);
         Ok(())
     }
 

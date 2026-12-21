@@ -58,11 +58,13 @@ use gately_module::{
 };
 use runtime::rate_metrics::{self, Rate, RatePoint, RATE_SERIES_SECONDS};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -72,6 +74,179 @@ use visitors_store::{VisitorQuery, VisitorStore};
 const ID: &str = "webservice";
 const TITLE: &str = "Web 服务";
 const LOCAL_SCOPE: &str = "webservice";
+
+/// 对应 Go `authenticator.cookieName`：站点会话 Cookie 按 listener/site scope 隔离。
+pub(crate) fn site_cookie_name(scope: &str) -> String {
+    let digest = gately_core::crypto::sha256_hex(scope.as_bytes());
+    format!("gately_site_{}", &digest[..12])
+}
+
+fn site_host_only(host: &str) -> String {
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        inner.split_once(']').map_or(inner, |(value, _)| value)
+    } else {
+        host.split_once(':').map_or(host, |(value, _)| value)
+    };
+    host.trim().to_ascii_lowercase()
+}
+
+fn hmac_hex_prefix(secret: &str, payload: &str) -> String {
+    let mac = gately_core::crypto::hmac_sha256(secret.as_bytes(), payload.as_bytes());
+    mac.iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 校验站点用户条目中的口令；明文条目走常量时间比较，bcrypt 条目复用 `gately-auth` 的校验实现。
+pub(crate) fn verify_basic_password(password: &str, entry: &str) -> bool {
+    if !entry.starts_with("$2") {
+        return gately_core::crypto::constant_time_eq(password.as_bytes(), entry.as_bytes());
+    }
+    if !gately_auth::is_valid_bcrypt_hash(entry) {
+        return false;
+    }
+    // `gately-auth` 只暴露账号级校验入口：用一次性本地账号装载该哈希再验证，避免在此重复实现 bcrypt。
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "gately-verify-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let Ok(store) = Store::open(&dir) else {
+        return false;
+    };
+    let account = gately_auth::Account {
+        username: "verify".to_owned(),
+        password_hash: entry.to_owned(),
+        ..gately_auth::Account::default()
+    };
+    let Ok(bytes) = serde_json::to_vec(&account) else {
+        let _ = fs::remove_dir_all(&dir);
+        return false;
+    };
+    if store
+        .save_raw(gately_auth::ACCOUNT_STORE_NAME, &bytes)
+        .is_err()
+    {
+        let _ = fs::remove_dir_all(&dir);
+        return false;
+    }
+    let ok = gately_auth::AccountManager::open(store)
+        .ok()
+        .and_then(|mut manager| manager.login("127.0.0.1", "verify", password).ok())
+        .is_some();
+    let _ = fs::remove_dir_all(&dir);
+    ok
+}
+
+/// 对应 Go `siteSession`：网页认证签名 Cookie 的载荷。
+#[derive(Debug, Deserialize)]
+struct SiteSessionBlob {
+    #[serde(default, rename = "u")]
+    user: String,
+    #[serde(default, rename = "h")]
+    host: String,
+    #[serde(default, rename = "s")]
+    scope: String,
+    #[serde(default, rename = "c")]
+    cred: String,
+    #[serde(default, rename = "a")]
+    aliases: Vec<String>,
+    #[serde(default, rename = "sh")]
+    shared: bool,
+}
+
+/// 校验站点网页认证 Cookie，对应 Go `thirdauth.Verify(secret, "session", ...)` 与 `cookieSession`。
+pub(crate) fn verify_site_session(
+    secret: &str,
+    value: &str,
+    scope: &str,
+    host: &str,
+    users: &[String],
+    shared_users: &[crate::AuthUser],
+    oauth_users: &[String],
+) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    let Some((payload, signature)) = value.split_once('.') else {
+        return false;
+    };
+    let expected = gately_core::crypto::hmac_sha256(secret.as_bytes(), payload.as_bytes());
+    let expected: String = expected.iter().map(|byte| format!("{byte:02x}")).collect();
+    if !gately_core::crypto::constant_time_eq(signature.as_bytes(), expected.as_bytes()) {
+        return false;
+    }
+    let Some(raw) = gately_core::crypto::base64url_decode(payload) else {
+        return false;
+    };
+    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    if envelope.get("k").and_then(serde_json::Value::as_str) != Some("session") {
+        return false;
+    }
+    let expires = envelope
+        .get("e")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    if expires <= runtime::now_secs() {
+        return false;
+    }
+    let Ok(session) = serde_json::from_value::<SiteSessionBlob>(
+        envelope
+            .get("v")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+    ) else {
+        return false;
+    };
+    let host = site_host_only(host);
+    if session.shared {
+        let Some(user) = shared_users.iter().find(|user| user.name == session.user) else {
+            return false;
+        };
+        let cred = hmac_hex_prefix(
+            secret,
+            &format!(
+                "shared|{}|{}|{}",
+                user.name, user.password, user.totp_secret
+            ),
+        );
+        return gately_core::crypto::constant_time_eq(cred.as_bytes(), session.cred.as_bytes())
+            && (session.scope == "sso" || (session.scope == scope && session.host == host));
+    }
+    if session.host != host || session.scope != scope {
+        return false;
+    }
+    for entry in users {
+        let Some((name, _)) = entry.split_once(':') else {
+            continue;
+        };
+        if name == session.user {
+            let cred = hmac_hex_prefix(secret, &format!("cred|{entry}"));
+            return gately_core::crypto::constant_time_eq(cred.as_bytes(), session.cred.as_bytes());
+        }
+    }
+    // 第三方登录身份：会话不带凭据指纹，按配置中的允许列表即时复核。
+    if session.cred.is_empty() {
+        if let Some((provider, _)) = session.user.split_once(':') {
+            let identities = std::iter::once(session.user.clone()).chain(
+                session
+                    .aliases
+                    .iter()
+                    .map(|alias| format!("{provider}:{alias}")),
+            );
+            return oauth_users.iter().any(|entry| {
+                entry == provider
+                    || entry.strip_suffix(":*") == Some(provider)
+                    || identities.clone().any(|identity| entry == &identity)
+            });
+        }
+    }
+    false
+}
 
 #[derive(Clone, Default)]
 struct CacheEntry {
@@ -133,6 +308,15 @@ fn wildcard_match(pattern: &[u8], value: &[u8]) -> bool {
     pi == pattern.len()
 }
 
+/// IP 列表的进程内运行状态，对应 Go `ipListState`，不持久化。
+#[derive(Debug, Clone, Default)]
+struct IpListRuntimeState {
+    refreshing: bool,
+    last_error: String,
+    /// 失败后的最早重试时间（Unix 秒），0 表示无退避。
+    next_retry: i64,
+}
+
 struct State {
     store: Option<Store>,
     logs: Option<Arc<LogBuffer>>,
@@ -149,6 +333,10 @@ struct State {
     visitors: Arc<VisitorStore>,
     bans: Vec<Value>,
     geoip: Value,
+    /// IP 列表订阅刷新的运行状态，键为列表 key。
+    iplist_states: HashMap<String, IpListRuntimeState>,
+    /// 分享链接已兑换次数，键为 `listener/site|linkKey`，重启后清零。
+    share_uses: HashMap<String, i64>,
     started: bool,
 }
 
@@ -168,6 +356,8 @@ impl Default for State {
             visitors: Arc::new(VisitorStore::default()),
             bans: Vec::new(),
             geoip: json!({"loaded": false}),
+            iplist_states: HashMap::new(),
+            share_uses: HashMap::new(),
             started: false,
         }
     }
@@ -182,6 +372,9 @@ pub struct Module {
     key_counter: Arc<AtomicU64>,
     replay_stop: Arc<AtomicBool>,
     replay_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// IP 列表定时刷新线程；与 State 分开持有，避免 handler 引用 State 造成环。
+    iplist_stop: Arc<AtomicBool>,
+    iplist_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// WAF 实例存在性查询；未装配 WAF 模块时为 `None`，与 Go 的可选断言一致。
     waf_instances: Option<Arc<dyn HasInstance>>,
 }
@@ -194,6 +387,8 @@ impl Default for Module {
             key_counter: Arc::new(AtomicU64::new(0)),
             replay_stop: Arc::new(AtomicBool::new(false)),
             replay_thread: Arc::new(Mutex::new(None)),
+            iplist_stop: Arc::new(AtomicBool::new(false)),
+            iplist_thread: Arc::new(Mutex::new(None)),
             waf_instances: None,
         }
     }
@@ -739,18 +934,6 @@ impl Module {
         }
         let mut outcomes = Vec::new();
         for listener in listeners.iter().filter(|item| item.enable) {
-            if listener.tls {
-                if runners.remove(&listener.key).is_some() {
-                    outcomes.push((
-                        listener.key.clone(),
-                        Some(format!(
-                            "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
-                            listener_log_label(listener, &listeners)
-                        )),
-                    ));
-                }
-                continue;
-            }
             let needs_bind = runners
                 .get(&listener.key)
                 .is_none_or(|runner| !runner.same_socket(listener));
@@ -1950,6 +2133,229 @@ impl Module {
             .unwrap_or_else(|error| error.into_inner()) = Some(handle);
     }
 
+    fn stop_iplist_refresher(&self) {
+        self.iplist_stop.store(true, Ordering::Relaxed);
+        let handle = self
+            .iplist_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// 10 分钟轮询到期的订阅列表；模块启动后立即跑一轮，失败列表在退避期内跳过。
+    fn sync_iplist_refresher(&self) {
+        self.stop_iplist_refresher();
+        let enabled = {
+            let state = Self::lock(&self.state);
+            state.started && state.cfg.settings.enable
+        };
+        if !enabled {
+            return;
+        }
+        self.iplist_stop.store(false, Ordering::Relaxed);
+        let module = self.clone();
+        let stop = Arc::clone(&self.iplist_stop);
+        let handle = std::thread::spawn(move || {
+            module.refresh_due_iplists();
+            let mut elapsed_ms = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                elapsed_ms += 500;
+                if elapsed_ms >= 10 * 60 * 1000 {
+                    elapsed_ms = 0;
+                    module.refresh_due_iplists();
+                }
+            }
+        });
+        *self
+            .iplist_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+    }
+
+    fn refresh_due_iplists(&self) {
+        let now = runtime::now_secs();
+        let due: Vec<String> = {
+            let state = Self::lock(&self.state);
+            state
+                .cfg
+                .ip_lists
+                .iter()
+                .filter(|item| {
+                    let runtime_state = state
+                        .iplist_states
+                        .get(&item.key)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !item.enable || runtime_state.refreshing || runtime_state.next_retry > now {
+                        return false;
+                    }
+                    let loaded = iplist::default_registry().get(&item.key).is_some();
+                    if !loaded || item.updated_at.is_empty() {
+                        return true;
+                    }
+                    let updated = runtime::parse_rfc3339_secs(&item.updated_at).unwrap_or(0);
+                    now.saturating_sub(updated) >= item.refresh_hours.max(1) * 3600
+                })
+                .map(|item| item.key.clone())
+                .collect()
+        };
+        for key in due {
+            let _ = self.refresh_iplist(&key, false);
+        }
+    }
+
+    /// 下载单个列表并把结果写入注册表与缓存文件；成功后 ACL 立即生效。
+    fn refresh_iplist(&self, key: &str, force: bool) -> Result<Value, String> {
+        let now = runtime::now_secs();
+        let snapshot = {
+            let mut state = Self::lock(&self.state);
+            let Some(item) = state
+                .cfg
+                .ip_lists
+                .iter()
+                .find(|item| item.key == key)
+                .cloned()
+            else {
+                return Err("IP 列表不存在".into());
+            };
+            let runtime_state = state.iplist_states.entry(key.to_owned()).or_default();
+            if runtime_state.refreshing {
+                return Err("正在刷新，请稍候".into());
+            }
+            if !force && runtime_state.next_retry > now {
+                return Err("失败退避中".into());
+            }
+            runtime_state.refreshing = true;
+            item
+        };
+        let downloaded = Self::download_iplist(&snapshot);
+        let mut state = Self::lock(&self.state);
+        let Some(current) = state
+            .cfg
+            .ip_lists
+            .iter()
+            .find(|item| item.key == key)
+            .cloned()
+        else {
+            return Err("IP 列表已被删除".into());
+        };
+        state
+            .iplist_states
+            .entry(key.to_owned())
+            .or_default()
+            .refreshing = false;
+        let (set, count, text) = match downloaded {
+            Ok(value) => value,
+            Err(error) => {
+                let runtime_state = state.iplist_states.entry(key.to_owned()).or_default();
+                runtime_state.last_error = error.clone();
+                runtime_state.next_retry = now + 3600;
+                Self::log_locked(
+                    &state,
+                    ID,
+                    format!("刷新 IP 列表 {} 失败: {}", snapshot.name, error),
+                );
+                return Err(error);
+            }
+        };
+        if current.url != snapshot.url {
+            return Err("下载期间地址已变化".into());
+        }
+        let cache_path = IpLists::cache_path(&state, key);
+        if let Some(path) = cache_path {
+            if let Err(error) = config::write_protected_cache(&path, text.as_bytes()) {
+                let runtime_state = state.iplist_states.entry(key.to_owned()).or_default();
+                runtime_state.last_error = error.clone();
+                runtime_state.next_retry = now + 3600;
+                return Err(error);
+            }
+        }
+        if current.enable {
+            iplist::default_registry().store(key, Some(Arc::new(set)));
+        } else {
+            iplist::default_registry().store(key, None);
+        }
+        {
+            let runtime_state = state.iplist_states.entry(key.to_owned()).or_default();
+            runtime_state.last_error.clear();
+            runtime_state.next_retry = 0;
+        }
+        if let Some(item) = state.cfg.ip_lists.iter_mut().find(|item| item.key == key) {
+            item.updated_at = runtime::format_rfc3339_secs(now);
+            item.count = count as i64;
+        }
+        if let Err(error) = Self::save_locked(&state) {
+            Self::log_locked(&state, ID, format!("保存 IP 列表状态失败: {error}"));
+        }
+        Self::log_locked(
+            &state,
+            ID,
+            format!("IP 列表 {} 已更新，共 {count} 条", snapshot.name),
+        );
+        let view_item = state
+            .cfg
+            .ip_lists
+            .iter()
+            .find(|item| item.key == key)
+            .cloned()
+            .unwrap_or(current);
+        Ok(IpLists::view(&state, &view_item))
+    }
+
+    fn handle_iplist_refresh(&self, key: &str) -> Response {
+        match self.refresh_iplist(key, true) {
+            Ok(view) => json_response(view),
+            Err(error) if error.contains("不存在") => json_error(404, error),
+            Err(error) if error.contains("正在刷新") => json_error(409, error),
+            Err(error) => json_error(502, error),
+        }
+    }
+
+    /// 对应 Go `downloadIPList`：带超时与大小上限下载、解析成功后返回原文供缓存写入。
+    fn download_iplist(list: &IPList) -> Result<(iplist::Set, usize, String), String> {
+        const MAX_BYTES: u64 = 32 << 20;
+        let proxy = list.proxy.trim();
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(120))
+            .timeout_connect(Duration::from_secs(15));
+        if proxy.eq_ignore_ascii_case("direct") {
+            builder = builder.try_proxy_from_env(false);
+        } else if proxy.is_empty() || proxy.eq_ignore_ascii_case("update") {
+            builder = builder.try_proxy_from_env(true);
+        } else {
+            let normalized = proxy
+                .replacen("socks5h://", "socks5://", 1)
+                .replacen("https://", "http://", 1);
+            let parsed = ureq::Proxy::new(&normalized).map_err(|error| error.to_string())?;
+            builder = builder.proxy(parsed).try_proxy_from_env(false);
+        }
+        let response = builder
+            .build()
+            .get(&list.url)
+            .call()
+            .map_err(|error| format!("{error}"))?;
+        if response.status() != 200 {
+            return Err(format!("下载失败: HTTP {}", response.status()));
+        }
+        let mut data = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| error.to_string())?;
+        if data.len() as u64 > MAX_BYTES {
+            return Err(format!("列表超过 {} MB 上限", MAX_BYTES >> 20));
+        }
+        let text = String::from_utf8(data).map_err(|error| error.to_string())?;
+        let (set, _) = iplist::parse(&text).map_err(|error| error.0)?;
+        let count = set.len();
+        Ok((set, count, text))
+    }
+
     fn handle_topology(&self, request: &Request) -> Response {
         let focus = topo_clip(
             &query_param_decoded(request, "focus").unwrap_or_default(),
@@ -3147,9 +3553,7 @@ impl Module {
                 return Some(self.crud_enable::<C>(request, key));
             }
             if action == "refresh" && method == "POST" {
-                return Some(json_response(
-                    json!({"key": key, "refreshed": true, "count": 0}),
-                ));
+                return C::refresh(self, key);
             }
         }
         if segments.len() == 3
@@ -3214,6 +3618,8 @@ impl Module {
             .map(|item| C::view(&state, item))
             .unwrap_or(Value::Null);
         C::on_change(&mut state, &key);
+        drop(state);
+        C::after_change(self, &key);
         json_response(view)
     }
 
@@ -3239,6 +3645,8 @@ impl Module {
         }
         let view = C::view(&state, &C::items(&state)[position]);
         C::on_change(&mut state, key);
+        drop(state);
+        C::after_change(self, key);
         json_response(view)
     }
 
@@ -3538,6 +3946,10 @@ trait Collection {
     fn validate(item: &mut Self::Item, state: &State) -> Result<(), String>;
     fn merge(_old: &Self::Item, _updated: &mut Self::Item) {}
     fn view(state: &State, item: &Self::Item) -> Value;
+    fn refresh(_module: &Module, _key: &str) -> Option<Response> {
+        None
+    }
+    fn after_change(_module: &Module, _key: &str) {}
     fn on_change(_state: &mut State, _key: &str) {}
     fn on_remove(_state: &mut State, _key: &str) {}
     fn before_remove(_state: &State, _key: &str) -> Result<(), String> {
@@ -3687,6 +4099,27 @@ impl Collection for IpLists {
     fn view(state: &State, item: &Self::Item) -> Value {
         let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
+            let runtime = state
+                .iplist_states
+                .get(&item.key)
+                .cloned()
+                .unwrap_or_default();
+            object.insert(
+                "loaded".into(),
+                json!(iplist::default_registry().get(&item.key).is_some()),
+            );
+            object.insert("refreshing".into(), json!(runtime.refreshing));
+            if !runtime.last_error.is_empty() {
+                object.insert("lastError".into(), json!(runtime.last_error));
+            } else {
+                object.remove("lastError");
+            }
+            let next_retry = runtime::format_rfc3339_secs(runtime.next_retry);
+            if !next_retry.is_empty() {
+                object.insert("nextRetry".into(), json!(next_retry));
+            } else {
+                object.remove("nextRetry");
+            }
             let used = ip_list_users(state, &item.key);
             if used.is_empty() {
                 object.remove("usedBy");
@@ -3699,8 +4132,61 @@ impl Collection for IpLists {
         }
         value
     }
-    fn on_change(_state: &mut State, _key: &str) {}
-    fn on_remove(_state: &mut State, _key: &str) {}
+    fn refresh(module: &Module, key: &str) -> Option<Response> {
+        Some(module.handle_iplist_refresh(key))
+    }
+    fn after_change(module: &Module, key: &str) {
+        // 与 Go `refreshInBackgroundLocked` 一致：模块运行中且列表尚无下载记录时立即后台下载。
+        let should_refresh = {
+            let state = Module::lock(&module.state);
+            state.started
+                && state
+                    .cfg
+                    .ip_lists
+                    .iter()
+                    .find(|item| item.key == key)
+                    .is_some_and(|item| item.enable && item.updated_at.is_empty())
+        };
+        if !should_refresh {
+            return;
+        }
+        let module = module.clone();
+        let key = key.to_owned();
+        std::thread::spawn(move || {
+            let _ = module.refresh_iplist(&key, false);
+        });
+    }
+    fn on_change(state: &mut State, key: &str) {
+        Self::publish_catalog(state);
+        let Some(item) = state
+            .cfg
+            .ip_lists
+            .iter()
+            .find(|item| item.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        let runtime = state.iplist_states.entry(key.to_owned()).or_default();
+        runtime.next_retry = 0;
+        runtime.last_error.clear();
+        if item.updated_at.is_empty() {
+            iplist::default_registry().store(key, None);
+            if let Some(path) = Self::cache_path(state, key) {
+                let _ = fs::remove_file(path);
+            }
+        } else {
+            Self::load_locked(state, &item);
+        }
+    }
+    fn on_remove(state: &mut State, key: &str) {
+        Self::publish_catalog(state);
+        iplist::default_registry().store(key, None);
+        state.iplist_states.remove(key);
+        if let Some(path) = Self::cache_path(state, key) {
+            let _ = fs::remove_file(path);
+        }
+    }
     fn before_remove(state: &State, key: &str) -> Result<(), String> {
         let used = ip_list_users(state, key);
         if used.is_empty() {
@@ -3710,6 +4196,67 @@ impl Collection for IpLists {
             "IP 列表仍被 {} 引用，请先移除引用",
             used.join("、")
         ))
+    }
+}
+
+impl IpLists {
+    /// key 由系统生成或配置导入，写入缓存目录前必须确认没有路径穿越。
+    fn valid_key(key: &str) -> bool {
+        !key.is_empty()
+            && key.len() <= 128
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    }
+
+    fn publish_catalog(state: &State) {
+        let catalog: Vec<iplist::Info> = state
+            .cfg
+            .ip_lists
+            .iter()
+            .map(|item| iplist::Info {
+                key: item.key.clone(),
+                name: item.name.clone(),
+            })
+            .collect();
+        iplist::default_registry().set_catalog(&catalog);
+    }
+
+    fn cache_path(state: &State, key: &str) -> Option<PathBuf> {
+        if !Self::valid_key(key) {
+            return None;
+        }
+        state
+            .store
+            .as_ref()
+            .map(|store| store.dir().join("iplists").join(format!("{key}.txt")))
+    }
+
+    /// 从缓存文件载入单个列表；停用或缓存缺失时按空列表处理。
+    fn load_locked(state: &State, item: &IPList) {
+        if !item.enable {
+            iplist::default_registry().store(&item.key, None);
+            return;
+        }
+        let Some(path) = Self::cache_path(state, &item.key) else {
+            return;
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            iplist::default_registry().store(&item.key, None);
+            return;
+        };
+        match iplist::parse(&text) {
+            Ok((set, _)) => iplist::default_registry().store(&item.key, Some(Arc::new(set))),
+            Err(_) => iplist::default_registry().store(&item.key, None),
+        }
+    }
+
+    /// 启动时载入所有列表缓存并发布目录。
+    fn load_all_locked(state: &State) {
+        for item in &state.cfg.ip_lists {
+            Self::load_locked(state, item);
+        }
+        Self::publish_catalog(state);
     }
 }
 
@@ -4801,6 +5348,7 @@ impl ModuleTrait for Module {
     }
 
     fn init(&mut self, env: &Env) -> Result<(), ModuleError> {
+        crate::config::fsperm::protect(&env.config_dir.to_string_lossy());
         let store = Store::open(&env.config_dir).map_err(|error| ModuleError(error.0))?;
         let bytes = store
             .load_or_empty(ID)
@@ -4823,6 +5371,7 @@ impl ModuleTrait for Module {
         state.replay = ReplayRing::new(state.cfg.replay.effective().size_mb);
         state.visitors = Arc::new(VisitorStore::new(state.cfg.visitors.clone()));
         Self::publish_locked(&state);
+        IpLists::load_all_locked(&state);
         drop(state);
         let state = Self::lock(&self.state);
         Self::save_locked(&state).map_err(ModuleError)?;
@@ -4847,6 +5396,7 @@ impl ModuleTrait for Module {
         };
         if disabled {
             self.sync_replay_sampler();
+            self.sync_iplist_refresher();
             return Ok(());
         }
         Self::stop_runners(&self.runners);
@@ -4854,18 +5404,6 @@ impl ModuleTrait for Module {
         let enabled = listeners.iter().filter(|item| item.enable).count();
         let mut errors = Vec::new();
         for listener in listeners.iter().filter(|item| item.enable) {
-            // TODO(后续增量): TLS 终止；TLS 监听器不能直接明文暴露。
-            if listener.tls {
-                let message = format!(
-                    "监听器 {} 配置了 TLS，当前仅支持明文监听，已跳过",
-                    listener_log_label(listener, &listeners)
-                );
-                Self::lock(&self.state)
-                    .errors
-                    .insert(listener.key.clone(), message.clone());
-                errors.push(message);
-                continue;
-            }
             let handler = Arc::new(data_plane::ProxyHandler::new(
                 Arc::clone(&self.state),
                 &listener.key,
@@ -4911,6 +5449,7 @@ impl ModuleTrait for Module {
             Self::log_locked(&state, ID, format!("已加载 {enabled} 个监听器的配置与状态"));
         }
         self.sync_replay_sampler();
+        self.sync_iplist_refresher();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -4921,6 +5460,7 @@ impl ModuleTrait for Module {
     fn stop(&mut self) -> Result<(), ModuleError> {
         Self::stop_runners(&self.runners);
         self.stop_replay_sampler();
+        self.stop_iplist_refresher();
         let mut state = Self::lock(&self.state);
         state.started = false;
         state.pools.clear();
@@ -5515,11 +6055,12 @@ mod tests {
 
     #[test]
     fn iplist_crud_and_merge() {
+        let (url, _server) = mock_iplist_server("192.0.2.0/24\n");
         let module = setup();
         let created = json_body(module.handle(&request(
             "POST",
             "/api/webservice/iplists",
-            json!({"name": "trusted", "url": "https://example.com/list.txt", "enable": true}),
+            json!({"name": "trusted", "url": url, "enable": true}),
         )));
         let key = created["key"].as_str().unwrap().to_owned();
         {
@@ -5530,15 +6071,138 @@ mod tests {
         let updated = json_body(module.handle(&request(
             "PUT",
             &format!("/api/webservice/iplists/{key}"),
-            json!({"name": "trusted", "url": "https://example.com/list.txt", "enable": true}),
+            json!({"name": "trusted", "url": url, "enable": true}),
         )));
         assert_eq!(updated["count"], 42);
-        let refreshed = module.handle(&request(
+        let refreshed = json_body(module.handle(&request(
+            "POST",
+            &format!("/api/webservice/iplists/{key}/refresh"),
+            json!({}),
+        )));
+        assert_eq!(refreshed["count"], 1);
+        assert_eq!(refreshed["loaded"], true);
+    }
+
+    fn mock_iplist_server(body: &str) -> (String, JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_owned();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}/list.txt"), handle)
+    }
+
+    #[test]
+    fn iplist_refresh_downloads_caches_and_rebuilds_filter() {
+        let (url, _server) = mock_iplist_server("203.0.113.0/24\n198.51.100.7\n");
+        let module = setup();
+        let created = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/iplists",
+            json!({"name": "blocked", "url": url, "enable": true}),
+        )));
+        let key = created["key"].as_str().unwrap().to_owned();
+        let refreshed = json_body(module.handle(&request(
+            "POST",
+            &format!("/api/webservice/iplists/{key}/refresh"),
+            json!({}),
+        )));
+        assert_eq!(refreshed["count"], 2);
+        assert_eq!(refreshed["loaded"], true);
+        assert_eq!(refreshed["refreshing"], false);
+        assert!(refreshed["lastError"].is_null());
+        assert!(refreshed["nextRetry"].is_null());
+        assert!(!refreshed["updatedAt"].as_str().unwrap().is_empty());
+        {
+            let state = Module::lock(&module.state);
+            let set = iplist::default_registry()
+                .get(&key)
+                .expect("列表应在刷新后立即发布到注册表");
+            assert!(set.contains("203.0.113.9".parse().unwrap()));
+            assert!(set.contains("198.51.100.7".parse().unwrap()));
+            let cache = IpLists::cache_path(&state, &key).expect("cache path");
+            assert_eq!(
+                fs::read_to_string(cache).unwrap(),
+                "203.0.113.0/24\n198.51.100.7\n"
+            );
+        }
+        // 模拟重启：清空注册表后从缓存文件恢复，ACL 无需联网即可重新生效。
+        iplist::default_registry().store(&key, None);
+        {
+            let state = Module::lock(&module.state);
+            let item = state.cfg.ip_lists[0].clone();
+            IpLists::load_locked(&state, &item);
+        }
+        let set = iplist::default_registry()
+            .get(&key)
+            .expect("缓存文件应能恢复列表");
+        assert!(set.contains("203.0.113.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn iplist_refresh_failure_keeps_cache_and_sets_backoff() {
+        let (url, _server) = mock_iplist_server("192.0.2.0/24\n");
+        let module = setup();
+        let created = json_body(module.handle(&request(
+            "POST",
+            "/api/webservice/iplists",
+            json!({"name": "trusted", "url": url, "enable": true}),
+        )));
+        let key = created["key"].as_str().unwrap().to_owned();
+        let ok = module.handle(&request(
             "POST",
             &format!("/api/webservice/iplists/{key}/refresh"),
             json!({}),
         ));
-        assert_eq!(refreshed.unwrap().status, 200);
+        assert_eq!(ok.unwrap().status, 200);
+        {
+            let mut state = Module::lock(&module.state);
+            state.cfg.ip_lists[0].url = "http://127.0.0.1:1/list.txt".into();
+        }
+        let failed = module.handle(&request(
+            "POST",
+            &format!("/api/webservice/iplists/{key}/refresh"),
+            json!({}),
+        ));
+        assert_eq!(failed.unwrap().status, 502);
+        {
+            let state = Module::lock(&module.state);
+            let runtime = &state.iplist_states[&key];
+            assert!(!runtime.refreshing);
+            assert!(!runtime.last_error.is_empty());
+            assert!(runtime.next_retry > runtime::now_secs());
+        }
+        {
+            let view = json_body(module.handle(&Request::new("GET", "/api/webservice/iplists")));
+            let item = view
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["key"] == key)
+                .unwrap();
+            assert!(!item["lastError"].as_str().unwrap().is_empty());
+            assert!(!item["nextRetry"].as_str().unwrap().is_empty());
+            assert_eq!(item["loaded"], true);
+        }
+        // 旧缓存与 ACL 仍然有效。
+        let set = iplist::default_registry()
+            .get(&key)
+            .expect("失败应保留旧列表");
+        assert!(set.contains("192.0.2.1".parse().unwrap()));
     }
 
     #[test]

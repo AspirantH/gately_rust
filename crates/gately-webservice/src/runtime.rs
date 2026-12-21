@@ -2,11 +2,12 @@
 //! 访问控制决策、流量统计、nginx 配置解析。真实监听、TLS 终止与字节转发不在此实现。
 
 use crate::config::{Listener, Location, PathRule, Settings, Site};
+use gately_http::StreamHandle;
 use gately_iplist::{self as iplist, KnockGate, Prefix, Registry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +19,110 @@ pub fn now_ns() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+/// 当前 Unix 秒，供分享链接有效期与 IP 列表退避使用。
+pub fn now_secs() -> i64 {
+    now_ns() / 1_000_000_000
+}
+
+/// 把 Go `time.Time` 序列化出的 RFC3339 字符串转为 Unix 秒。
+/// 支持 `Z` 与 `±HH:MM` 时区以及小数秒；无法解析时返回 `None`。
+pub fn parse_rfc3339_secs(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let part = |start: usize, end: usize| -> Option<i64> {
+        std::str::from_utf8(bytes.get(start..end)?)
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    let (hour, minute, second) = (part(11, 13)?, part(14, 16)?, part(17, 19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut index = 19;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        while bytes.get(index).is_some_and(|value| value.is_ascii_digit()) {
+            index += 1;
+        }
+    }
+    let mut seconds =
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    match bytes.get(index) {
+        Some(b'Z') => {}
+        Some(sign @ (b'+' | b'-')) => {
+            let offset_hour = part(index + 1, index + 3)?;
+            let offset_minute = part(index + 4, index + 6)?;
+            if offset_hour > 23 || offset_minute > 59 {
+                return None;
+            }
+            let offset = offset_hour * 3_600 + offset_minute * 60;
+            if *sign == b'+' {
+                seconds -= offset;
+            } else {
+                seconds += offset;
+            }
+        }
+        _ => return None,
+    }
+    Some(seconds)
+}
+
+/// Howard Hinnant 的 civil date → days since 1970-01-01 算法。
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// 把 Unix 秒格式化为 Go 可识别的 RFC3339 UTC 字符串。
+pub fn format_rfc3339_secs(seconds: i64) -> String {
+    if seconds <= 0 {
+        return String::new();
+    }
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        remainder / 3_600,
+        (remainder % 3_600) / 60,
+        remainder % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// 去掉 Host 中的端口与 IPv6 方括号并转小写。
@@ -960,7 +1065,7 @@ impl Default for ConnMeta {
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHandle {
     killed: Arc<AtomicBool>,
-    streams: Arc<Mutex<Vec<TcpStream>>>,
+    streams: Arc<Mutex<Vec<StreamHandle>>>,
 }
 
 impl ConnectionHandle {
@@ -970,9 +1075,13 @@ impl ConnectionHandle {
 
     pub(crate) fn register(&self, stream: &TcpStream) {
         if let Ok(clone) = stream.try_clone() {
-            if let Ok(mut streams) = self.streams.lock() {
-                streams.push(clone);
-            }
+            self.register_client(&StreamHandle::new(clone));
+        }
+    }
+
+    pub(crate) fn register_client(&self, stream: &StreamHandle) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.push(stream.clone());
         }
     }
 
@@ -982,7 +1091,7 @@ impl ConnectionHandle {
         }
         if let Ok(streams) = self.streams.lock() {
             for stream in streams.iter() {
-                let _ = stream.shutdown(Shutdown::Both);
+                let _ = stream.shutdown();
             }
         }
         true
@@ -3690,6 +3799,22 @@ mod tests {
             sites,
             ..Listener::default()
         }
+    }
+
+    #[test]
+    fn rfc3339_round_trip_and_offsets() {
+        let seconds = 1_800_000_000;
+        let text = format_rfc3339_secs(seconds);
+        assert_eq!(parse_rfc3339_secs(&text), Some(seconds));
+        assert_eq!(
+            parse_rfc3339_secs("2026-01-01T00:00:00Z"),
+            Some(1_767_225_600)
+        );
+        assert_eq!(
+            parse_rfc3339_secs("2026-01-01T08:00:00+08:00"),
+            Some(1_767_225_600)
+        );
+        assert_eq!(parse_rfc3339_secs("not-a-time"), None);
     }
 
     #[test]

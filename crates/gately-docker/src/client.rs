@@ -8,8 +8,9 @@ use crate::{
     DEFAULT_API_VERSION,
 };
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -166,6 +167,74 @@ impl Client {
             on_message(message)?;
         }
         Ok(())
+    }
+
+    /// 消费长时间打开的 Docker 事件流（如 `/events`），逐行回调。
+    ///
+    /// `cancel` 为真时循环立即退出：读取超时与回调之间都会检查停止信号，
+    /// 因此 watcher 可以在重连或停止时及时唤醒，而不阻塞调用线程。
+    pub fn stream_events<F>(
+        &self,
+        path: &str,
+        cancel: &AtomicBool,
+        poll: Duration,
+        mut on_line: F,
+    ) -> Result<(), ApiError>
+    where
+        F: FnMut(&str) -> Result<(), ApiError>,
+    {
+        let endpoint = self.endpoint()?;
+        let full_path = format!("{endpoint}{path}");
+        let target = self.target().map_err(ApiError::from)?;
+        let host_header = match &target {
+            Target::Tcp { host, .. } => host.clone(),
+            #[cfg(unix)]
+            Target::Unix(_) => "docker".to_string(),
+        };
+        let request = format!(
+            "GET {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut socket = connect(&target).map_err(ApiError::from)?;
+        socket.set_timeouts(poll);
+        socket
+            .write_all(request.as_bytes())
+            .and_then(|()| socket.flush())
+            .map_err(|error| ApiError::new(format!("写入 Docker 事件请求失败: {error}")))?;
+
+        let status_line = read_stream_line(&mut socket, cancel)?
+            .ok_or_else(|| ApiError::new("Docker 事件流在建连时关闭"))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u16>().ok())
+            .ok_or_else(|| ApiError::new(format!("无效 Docker 状态行: {status_line}")))?;
+        if !(200..300).contains(&status) {
+            return Err(api_error(status, "无法订阅事件".as_bytes()));
+        }
+        loop {
+            let line = read_stream_line(&mut socket, cancel)?
+                .ok_or_else(|| ApiError::new("Docker 事件流在响应头处关闭"))?;
+            if line.is_empty() {
+                break;
+            }
+        }
+
+        loop {
+            let Some(line) = read_stream_line(&mut socket, cancel)? else {
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                return Err(ApiError::new("事件流已关闭"));
+            };
+            let text = line.trim();
+            if text.is_empty() {
+                continue;
+            }
+            // 无法解析的噪声行直接忽略，保持与 Go `json.Unmarshal` 失败即跳过一致。
+            if serde_json::from_str::<Value>(text).is_ok_and(|value| value.is_object()) {
+                on_line(text)?;
+            }
+        }
     }
 
     fn full_path(&self, path: &str) -> Result<String, ApiError> {
@@ -356,6 +425,43 @@ fn read_line(stream: &mut impl Read) -> Result<String, DockerError> {
         }
     }
     String::from_utf8(bytes).map_err(|error| DockerError::new(error.to_string()))
+}
+
+/// 逐字节读取一行，读取超时时检查停止信号；`Ok(None)` 表示 EOF 或收到停止信号。
+fn read_stream_line(
+    stream: &mut impl Read,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, DockerError> {
+    let mut bytes = Vec::new();
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    bytes.push(byte[0]);
+                }
+                if bytes.len() > MAX_RESPONSE {
+                    return Err(DockerError::new("Docker 事件行过大"));
+                }
+            }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(error) => {
+                return Err(DockerError::new(format!("读取 Docker 事件流失败: {error}")));
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| DockerError::new(error.to_string()))
 }
 
 fn read_response(stream: &mut impl Read) -> Result<RawResponse, DockerError> {

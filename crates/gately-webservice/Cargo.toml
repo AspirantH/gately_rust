@@ -14,5 +14,12 @@ gately-i18n = { path = "../gately-i18n" }
 gately-iplist = { path = "../gately-iplist" }
 gately-logbuf = { path = "../gately-logbuf" }
 gately-module = { path = "../gately-module" }
+gately-ssl = { path = "../gately-ssl" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
+regex = "1"
+ureq = { version = "2", default-features = false, features = ["proxy-from-env"] }
+getrandom = "0.2"
+hex = "0.4"
+native-tls = "0.2"

@@ -2703,16 +2703,6 @@ fn static_response(
     response
 }
 
-fn gzip_required_response() -> Response {
-    let message = "该静态资源仅提供 gzip 压缩版本；当前 Rust 版本未内置 gzip 解压依赖，请客户端支持 gzip（Accept-Encoding: gzip）";
-    static_response(
-        406,
-        json!({"error": message}).to_string().into_bytes(),
-        "application/json; charset=utf-8",
-        None,
-    )
-}
-
 fn serve_static(request: &Request, path: &str) -> Response {
     if !request.method.eq_ignore_ascii_case("GET") {
         return Response::not_found();
@@ -2738,20 +2728,30 @@ fn serve_static(request: &Request, path: &str) -> Response {
         );
     };
 
-    if asset.gzip && !accepts_gzip(request.header("accept-encoding")) {
-        return gzip_required_response();
-    }
-    let mut response = static_response(
-        200,
-        asset.bytes.to_vec(),
-        asset.content_type,
-        cache_control_for(path),
-    );
+    // 客户端接受 gzip 时直接返回预压缩字节；否则用 gately_http 解压后返回原文，
+    // 与 Go 版一致，不再因缺少解压依赖降级为 406。
+    let (body, compressed) = if asset.gzip && accepts_gzip(request.header("accept-encoding")) {
+        (asset.bytes.to_vec(), true)
+    } else if asset.gzip {
+        match gately_http::decompress_gzip(asset.bytes) {
+            Ok(decompressed) => (decompressed, false),
+            // 预压缩资源损坏时回退到原始字节并继续标注 gzip，避免返回空正文。
+            Err(_) => (asset.bytes.to_vec(), true),
+        }
+    } else {
+        (asset.bytes.to_vec(), false)
+    };
+    let mut response = static_response(200, body, asset.content_type, cache_control_for(path));
     if asset.gzip {
-        response.headers.extend([
-            ("content-encoding".to_owned(), "gzip".to_owned()),
-            ("vary".to_owned(), "Accept-Encoding".to_owned()),
-        ]);
+        // 无论返回压缩还是解压后的表示，都保留 Vary 与缓存语义。
+        response
+            .headers
+            .push(("vary".to_owned(), "Accept-Encoding".to_owned()));
+        if compressed {
+            response
+                .headers
+                .push(("content-encoding".to_owned(), "gzip".to_owned()));
+        }
     }
     response
 }
@@ -9223,6 +9223,8 @@ impl AppHandler {
 // ---------- 系统备份、诊断与恢复（批 D） ----------
 
 const BACKUP_MAGIC: &[u8] = b"GATELYBK1";
+const BACKUP_SALT_LEN: usize = 16;
+const BACKUP_NONCE_LEN: usize = 12;
 const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 const MAX_UPLOAD_FILE: usize = 32 * 1024 * 1024;
 const MAX_RESTORE_TOTAL: usize = 128 * 1024 * 1024;
@@ -9447,8 +9449,8 @@ impl AppHandler {
 
     /// `POST /api/system/restore`：解析 multipart 备份、限流校验后逐文件写回配置。
     ///
-    /// 简化：加密备份只识别 magic 并返回固定错误，尚未实现 Go 版的 scrypt/AES-GCM 解密；
-    /// `storagePassword` 字段仅作解析，不重建加密挂载口令的本地密钥。
+    /// 加密备份按 Go 版的 scrypt/AES-GCM 解密后交给明文恢复路径；口令缺失返回 422，
+    /// 口令错误或文件损坏返回 400。`storagePassword` 字段仅作解析，不重建加密挂载口令的本地密钥。
     fn handle_restore(&self, app: &App, request: &Request) -> Response {
         if request.body.len() > MAX_UPLOAD_BODY {
             return json_error(400, "请求体过大");
@@ -11212,17 +11214,52 @@ fn validate_restore_name(name: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
+/// 与 Go `backup.Decrypt` 对齐：scrypt(N=2^15,r=8,p=1) 派生密钥，AES-256-GCM 解密，
+/// magic 同时作为 AAD。口令缺失与解密失败分别映射 422 / 400。
+fn decrypt_backup(data: &[u8], password: &str) -> Result<Vec<u8>, (u16, String)> {
+    use aes_gcm::aead::{Aead, Nonce, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit};
+
+    if password.is_empty() {
+        return Err((422, "备份已加密，需要提供备份口令".to_owned()));
+    }
+    let header = BACKUP_MAGIC.len() + BACKUP_SALT_LEN + BACKUP_NONCE_LEN;
+    if data.len() <= header {
+        return Err((400, "备份口令错误或文件已损坏".to_owned()));
+    }
+    let rest = &data[BACKUP_MAGIC.len()..];
+    let salt = &rest[..BACKUP_SALT_LEN];
+    let nonce = &rest[BACKUP_SALT_LEN..header - BACKUP_MAGIC.len()];
+    let sealed = &rest[header - BACKUP_MAGIC.len()..];
+    let params = scrypt::Params::new(15, 8, 1, 32)
+        .map_err(|error| (400, format!("派生备份密钥失败: {error}")))?;
+    let mut key = [0u8; 32];
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key)
+        .map_err(|error| (400, format!("派生备份密钥失败: {error}")))?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|error| (400, format!("创建备份解密器失败: {error}")))?;
+    cipher
+        .decrypt(
+            Nonce::<Aes256Gcm>::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: BACKUP_MAGIC,
+            },
+        )
+        .map_err(|_| (400, "备份口令错误或文件已损坏".to_owned()))
+}
+
 fn parse_backup_zip(
     data: &[u8],
     password: &str,
 ) -> Result<std::collections::BTreeMap<String, Value>, (u16, String)> {
-    // 加密备份的明确简化：识别 magic 后不尝试 scrypt/AES 解密。
-    if data.starts_with(BACKUP_MAGIC) {
-        if password.is_empty() {
-            return Err((422, "备份已加密，需要提供备份口令".to_owned()));
-        }
-        return Err((400, "备份口令错误或文件已损坏".to_owned()));
-    }
+    let plain;
+    let data = if data.starts_with(BACKUP_MAGIC) {
+        plain = decrypt_backup(data, password)?;
+        plain.as_slice()
+    } else {
+        data
+    };
     let entries = zip_read_entries(data).map_err(|error| (400, error))?;
     if entries.len() > MAX_RESTORE_FILES {
         return Err((400, "备份文件数量过多".to_owned()));
@@ -11406,10 +11443,11 @@ mod tests {
     }
 
     #[test]
-    fn static_gzip_asset_is_returned_only_when_accepted() {
+    fn static_gzip_asset_handles_accepted_and_unaccepted_clients() {
         let handler =
             AppHandler::new(App::new(Options::new(temp_config_dir("static-gzip"))).unwrap());
 
+        // 客户端接受 gzip：返回预压缩字节与 gzip 头。
         let mut accepted = Request::new("GET", "/assets/index-RGHrriew.js");
         accepted
             .headers
@@ -11426,13 +11464,22 @@ mod tests {
             response_header(&response, "cache-control"),
             Some("public, max-age=31536000, immutable")
         );
+        let decompressed = gately_http::decompress_gzip(&response.body).unwrap();
 
+        // 客户端不接受 gzip：解压后返回原文，保留 vary 与缓存语义，状态码仍为 200。
         let rejected = handler.handle(&Request::new("GET", "/assets/index-RGHrriew.js"));
-        assert_eq!(rejected.status, 406);
-        assert!(json_body(&rejected)["error"]
-            .as_str()
-            .unwrap()
-            .contains("gzip"));
+        assert_eq!(rejected.status, 200);
+        assert_eq!(response_header(&rejected, "content-encoding"), None);
+        assert_eq!(response_header(&rejected, "vary"), Some("Accept-Encoding"));
+        assert_eq!(
+            response_header(&rejected, "cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(
+            response_header(&rejected, "content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(rejected.body, decompressed);
     }
 
     #[test]
@@ -16541,8 +16588,8 @@ mod tests {
     }
 
     #[test]
-    fn backup_password_degradation_stays_restorable_and_skips_mail() {
-        let dir = temp_config_dir("backup-degrade");
+    fn backup_password_encryption_round_trips_and_sends_only_ciphertext() {
+        let dir = temp_config_dir("backup-encrypted");
         let account = json!({"sessionSecret": "old-session-secret", "user": "admin"});
         fs::write(
             dir.join("account.json"),
@@ -16561,24 +16608,27 @@ mod tests {
             channel: "smtp".into(),
             ..gately_backup::Target::default()
         };
-        struct NoMail;
-        impl gately_backup::MailSender for NoMail {
-            fn send(&self, _: &str, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
-                panic!("加密降级时不得发送明文配置")
+        struct CapturingMail(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl gately_backup::MailSender for CapturingMail {
+            fn send(&self, _: &str, _: &str, _: &str, _: &str, data: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().push(data.to_vec());
+                Ok(())
             }
         }
+        let sent = Arc::new(Mutex::new(Vec::new()));
         let status = gately_backup::run_backup(
             &dir,
             &settings,
             &[target],
             "",
             None,
-            Some(&NoMail),
+            Some(&CapturingMail(Arc::clone(&sent))),
             SystemTime::now(),
         );
-        assert!(status.results.iter().any(|result| {
-            result.warning == "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送"
-        }));
+        assert!(status
+            .results
+            .iter()
+            .all(|result| result.warning.is_empty()));
         let local = status
             .results
             .iter()
@@ -16586,10 +16636,31 @@ mod tests {
             .expect("口令非空时文件名仍为 .zip.enc");
         assert!(local.ok);
         let bytes = fs::read(gately_backup::local_dir(&dir).join(&local.file)).unwrap();
-        assert!(bytes.starts_with(b"PK\x03\x04"));
-        assert!(!bytes.starts_with(BACKUP_MAGIC));
-        let files = parse_backup_zip(&bytes, "").unwrap();
+        assert!(bytes.starts_with(BACKUP_MAGIC));
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(sent.lock().unwrap()[0], bytes);
+
+        let files = parse_backup_zip(&bytes, "secret").unwrap();
         assert!(files["account.json"].is_object());
+        assert_eq!(
+            parse_backup_zip(&bytes, "").unwrap_err(),
+            (422, "备份已加密，需要提供备份口令".to_owned())
+        );
+        assert_eq!(
+            parse_backup_zip(&bytes, "wrong").unwrap_err(),
+            (400, "备份口令错误或文件已损坏".to_owned())
+        );
+        let mut tampered = bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            parse_backup_zip(&tampered, "secret").unwrap_err(),
+            (400, "备份口令错误或文件已损坏".to_owned())
+        );
+
+        let handler = AppHandler::new(App::new(Options::new(&dir)).unwrap());
+        let response = handler.handle(&multipart_request(bytes, &[("password", "secret")]));
+        assert_eq!(response.status, 200);
+        assert_eq!(json_body(&response)["restored"], 1);
     }
 
     // ---------- /api/system/nettraffic ----------
@@ -20519,7 +20590,7 @@ mod tests {
         .unwrap();
         assert_eq!(webservice["listeners"][0]["name"], "web");
 
-        // 非 `{` 开头视为加密配置。
+        // 非 `{` 开头按 Lucky V1/V2 加密格式解析，损坏内容返回对齐 Go 的错误。
         let body = lucky_multipart(&[("files", "encrypted.lkcf", b"LKCF\x02encrypted")]);
         let request = lucky_request(
             "/api/import/lucky",
@@ -20531,7 +20602,10 @@ mod tests {
         let response = fixture.handler.handle(&request);
         assert_eq!(response.status, 200);
         let body = json_body(&response);
-        assert!(body[0]["error"].as_str().unwrap().contains("暂不支持加密"));
+        assert_eq!(
+            body[0]["error"].as_str().unwrap(),
+            "文件太短，不是有效的 lkcf"
+        );
     }
 
     #[test]

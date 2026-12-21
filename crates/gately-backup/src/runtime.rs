@@ -5,12 +5,47 @@ use crate::config::{
     backup_name, format_time, is_backup_name, pick, BackupResult, BackupStatus, LocalFile,
     Settings, Target, KIND_MAIL, LOCAL_DIR_NAME, MAX_MAIL_BYTES,
 };
+use aes_gcm::aead::{Aead, Nonce, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit};
 use gately_config::valid_name;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// 加密备份魔数，与 Go `internal/backup` 的 `magic` 一致。
+pub const BACKUP_MAGIC: &[u8] = b"GATELYBK1";
+const BACKUP_SALT_LEN: usize = 16;
+const BACKUP_NONCE_LEN: usize = 12;
+const SCRYPT_LOG_N: u8 = 15;
+const SCRYPT_R: u32 = 8;
+const SCRYPT_P: u32 = 1;
+const SCRYPT_LEN: usize = 32;
+
+/// 备份解密失败原因；调用方据此映射 HTTP 状态与 Go 错误文案。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecryptError {
+    /// 备份已加密但未提供口令（Go `ErrPasswordRequired`）。
+    PasswordRequired,
+    /// 口令错误或文件已损坏（Go `ErrBadPassword`）。
+    BadPassword,
+    /// 其他派生/实现错误，文案直接透传。
+    Other(String),
+}
+
+#[allow(dead_code)]
+impl DecryptError {
+    /// 与 Go 对齐的错误文案。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::PasswordRequired => "备份已加密，需要提供备份口令",
+            Self::BadPassword => "备份口令错误或文件已损坏",
+            Self::Other(message) => message,
+        }
+    }
+}
 
 /// 存储挂载写入端口；与 Go `backup.Storage` 接口同形。
 pub trait StorageBridge: Send + Sync {
@@ -127,6 +162,78 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; SCRYPT_LEN], String> {
+    let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, SCRYPT_LEN)
+        .map_err(|error| format!("派生备份密钥失败: {error}"))?;
+    let mut key = [0u8; SCRYPT_LEN];
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key)
+        .map_err(|error| format!("派生备份密钥失败: {error}"))?;
+    Ok(key)
+}
+
+/// 判断归档是否为加密备份。
+#[allow(dead_code)]
+pub fn is_encrypted(data: &[u8]) -> bool {
+    data.starts_with(BACKUP_MAGIC)
+}
+
+/// 用口令把明文 ZIP 加密成 `GATELYBK1` + salt + nonce + AES-256-GCM 密文。
+pub fn encrypt_archive(data: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    let mut salt = [0u8; BACKUP_SALT_LEN];
+    let mut nonce = [0u8; BACKUP_NONCE_LEN];
+    getrandom::getrandom(&mut salt).map_err(|error| format!("生成备份盐失败: {error}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|error| format!("生成备份随机数失败: {error}"))?;
+    let key = derive_key(password, &salt)?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|error| format!("创建备份加密器失败: {error}"))?;
+    let sealed = cipher
+        .encrypt(
+            Nonce::<Aes256Gcm>::from_slice(&nonce),
+            Payload {
+                msg: data,
+                aad: BACKUP_MAGIC,
+            },
+        )
+        .map_err(|error| format!("加密备份失败: {error}"))?;
+    let mut out = Vec::with_capacity(BACKUP_MAGIC.len() + salt.len() + nonce.len() + sealed.len());
+    out.extend_from_slice(BACKUP_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+/// 解密 `encrypt_archive` 的输出；明文输入原样返回。
+#[allow(dead_code)]
+pub fn decrypt_archive(data: &[u8], password: &str) -> Result<Vec<u8>, DecryptError> {
+    if !is_encrypted(data) {
+        return Ok(data.to_vec());
+    }
+    if password.is_empty() {
+        return Err(DecryptError::PasswordRequired);
+    }
+    let header = BACKUP_MAGIC.len() + BACKUP_SALT_LEN + BACKUP_NONCE_LEN;
+    if data.len() <= header {
+        return Err(DecryptError::BadPassword);
+    }
+    let rest = &data[BACKUP_MAGIC.len()..];
+    let salt = &rest[..BACKUP_SALT_LEN];
+    let nonce = &rest[BACKUP_SALT_LEN..header - BACKUP_MAGIC.len()];
+    let sealed = &rest[header - BACKUP_MAGIC.len()..];
+    let key = derive_key(password, salt).map_err(DecryptError::Other)?;
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|error| DecryptError::Other(format!("创建备份解密器失败: {error}")))?;
+    cipher
+        .decrypt(
+            Nonce::<Aes256Gcm>::from_slice(nonce),
+            Payload {
+                msg: sealed,
+                aad: BACKUP_MAGIC,
+            },
+        )
+        .map_err(|_| DecryptError::BadPassword)
+}
+
 fn push_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -213,6 +320,21 @@ fn build_archive_with_warnings(
 pub fn build_archive(config_dir: &Path, now: SystemTime) -> Result<Vec<u8>, String> {
     let mut warnings = Vec::new();
     build_archive_with_warnings(config_dir, now, &mut warnings)
+}
+
+/// 生成归档；`password` 非空时按 Go 的 `backup.Build` 输出加密备份。
+#[allow(dead_code)]
+pub fn build_archive_with_password(
+    config_dir: &Path,
+    now: SystemTime,
+    password: &str,
+) -> Result<Vec<u8>, String> {
+    let data = build_archive(config_dir, now)?;
+    if password.is_empty() {
+        Ok(data)
+    } else {
+        encrypt_archive(&data, password)
+    }
 }
 
 /// 简化的下次执行时间：仅覆盖描述符与 `m h * * *`，其余情况留空由上层 cron 决定。
@@ -376,7 +498,7 @@ pub fn run_backup(
 ) -> BackupStatus {
     let encrypted = !settings.password.is_empty();
     let mut warnings = Vec::new();
-    let data = match build_archive_with_warnings(config_dir, now, &mut warnings) {
+    let mut data = match build_archive_with_warnings(config_dir, now, &mut warnings) {
         Ok(data) => data,
         Err(error) => {
             return BackupStatus {
@@ -389,6 +511,21 @@ pub fn run_backup(
             }
         }
     };
+    if encrypted {
+        data = match encrypt_archive(&data, &settings.password) {
+            Ok(data) => data,
+            Err(error) => {
+                return BackupStatus {
+                    results: vec![BackupResult {
+                        target: "加密".into(),
+                        error,
+                        ..BackupResult::default()
+                    }],
+                    ..BackupStatus::default()
+                }
+            }
+        };
+    }
     let name = backup_name(label, now, encrypted);
     let mut results: Vec<BackupResult> = warnings
         .into_iter()
@@ -398,15 +535,6 @@ pub fn run_backup(
             ..BackupResult::default()
         })
         .collect();
-    if encrypted {
-        // scrypt/AES-GCM 未在本 crate vendored，恢复侧也不解密：生成未加密归档，
-        // 但绝不把明文配置交给邮件目的地；文件名后缀仍按口令状态保持 .zip.enc。
-        results.push(BackupResult {
-            target: "加密降级".into(),
-            warning: "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送".into(),
-            ..BackupResult::default()
-        });
-    }
     if settings.local_enable {
         results.push(write_local(
             config_dir,
@@ -417,9 +545,6 @@ pub fn run_backup(
     }
     for target in targets.iter().filter(|target| target.enable) {
         if target.kind == KIND_MAIL {
-            if encrypted {
-                continue;
-            }
             results.push(write_mail(target, mail, label, &name, &data, encrypted));
         } else {
             results.push(write_target(
@@ -575,7 +700,9 @@ mod tests {
     }
 
     #[test]
-    fn mail_requires_encryption_and_is_skipped_when_password_set() {
+    fn mail_requires_encryption_and_sends_encrypted_attachment() {
+        use std::sync::Mutex;
+
         let dir = std::env::temp_dir().join(format!("gately-backup-mail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -587,14 +714,21 @@ mod tests {
             channel: "smtp1".into(),
             ..Target::default()
         };
-        struct Sender(AtomicUsize);
+        struct Sender {
+            calls: AtomicUsize,
+            payloads: Mutex<Vec<Vec<u8>>>,
+        }
         impl MailSender for Sender {
-            fn send(&self, _: &str, _: &str, _: &str, _: &str, _: &[u8]) -> Result<(), String> {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            fn send(&self, _: &str, _: &str, _: &str, _: &str, data: &[u8]) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.payloads.lock().unwrap().push(data.to_vec());
                 Ok(())
             }
         }
-        let sender = Sender(AtomicUsize::new(0));
+        let sender = Sender {
+            calls: AtomicUsize::new(0),
+            payloads: Mutex::new(Vec::new()),
+        };
         let plain = Settings {
             local_enable: false,
             ..Settings::default()
@@ -609,7 +743,11 @@ mod tests {
             UNIX_EPOCH,
         );
         assert!(!status.results[0].ok);
-        assert_eq!(sender.0.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            sender.calls.load(Ordering::SeqCst),
+            0,
+            "明文配置不得发送邮件"
+        );
 
         let mut encrypted = plain;
         encrypted.local_enable = true;
@@ -623,10 +761,17 @@ mod tests {
             Some(&sender),
             UNIX_EPOCH,
         );
-        assert_eq!(sender.0.load(Ordering::SeqCst), 0, "明文配置不得发送邮件");
-        assert!(status.results.iter().any(|result| {
-            result.warning == "Rust 暂不支持备份加密，已生成未加密归档，未通过邮件发送"
-        }));
+        assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
+        assert!(!status
+            .results
+            .iter()
+            .any(|result| !result.warning.is_empty()));
+        let sent = sender.payloads.lock().unwrap()[0].clone();
+        assert!(is_encrypted(&sent));
+        assert_eq!(
+            decrypt_archive(&sent, "secret").unwrap(),
+            build_archive(&dir, UNIX_EPOCH).unwrap()
+        );
         let local = status
             .results
             .iter()
@@ -634,8 +779,37 @@ mod tests {
             .expect("应保留 .zip.enc 文件名");
         assert!(local.ok);
         let bytes = fs::read(local_dir(&dir).join(&local.file)).unwrap();
-        assert!(bytes.starts_with(b"PK\x03\x04"));
-        assert!(!bytes.starts_with(b"GATELYBK1"));
+        assert!(is_encrypted(&bytes));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_archive_round_trip_rejects_missing_wrong_and_tampered_password() {
+        let dir = std::env::temp_dir().join(format!("gately-backup-crypto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("account.json"), br#"{"user":"admin"}"#).unwrap();
+        let plain = build_archive(&dir, UNIX_EPOCH).unwrap();
+        let encrypted = build_archive_with_password(&dir, UNIX_EPOCH, "right").unwrap();
+
+        assert!(is_encrypted(&encrypted));
+        assert!(!is_encrypted(&plain));
+        assert_eq!(decrypt_archive(&encrypted, "right").unwrap(), plain);
+        assert_eq!(decrypt_archive(&plain, "").unwrap(), plain);
+        assert_eq!(
+            decrypt_archive(&encrypted, ""),
+            Err(DecryptError::PasswordRequired)
+        );
+        assert_eq!(
+            decrypt_archive(&encrypted, "wrong"),
+            Err(DecryptError::BadPassword)
+        );
+        let mut tampered = encrypted.clone();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            decrypt_archive(&tampered, "right"),
+            Err(DecryptError::BadPassword)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

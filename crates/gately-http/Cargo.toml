@@ -5,6 +5,8 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+brotli = "3"
+flate2 = "1"
 gately-core = { path = "../gately-core" }
 gately-i18n = { path = "../gately-i18n" }
 gately-module = { path = "../gately-module" }
